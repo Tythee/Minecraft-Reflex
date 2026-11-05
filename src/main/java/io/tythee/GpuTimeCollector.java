@@ -51,11 +51,6 @@ public class GpuTimeCollector {
     public boolean endQueryInserted = false;
     public boolean isReady = false;
 
-    // 26+ 分支由驱动直接提供 timestampPeriod, 不走 span 标定, 但 ReflexScheduler 会统一调用本方法,
-    // 因此保留一个空实现(接口一致性), 避免三分支编译差异。
-    public void setRenderSubmitCpuWindow(long startCpuNs, long endCpuNs) {
-    }
-
     private static GpuQueryPool queryPool = null;
     private static boolean loggedInit = false;
     private static MethodHandle getTimestampNowHandle = null;
@@ -280,104 +275,28 @@ public class GpuTimeCollector {
     public boolean endQueryInserted = false;
     public boolean isReady = false;
 
-    // 本帧起始的原始 GPU tick(未换算), 供 end 就绪后做 span 标定。
-    private long rawStartTick = 0;
-    // 本帧 renderSubmit 段的 CPU 时刻, 作为"这段命令流耗时"的参照(与 GPU tick 差同段)。
-    private long renderSubmitStartCpu = 0;
-    private long renderSubmitEndCpu = 0;
-
-    // 由 ReflexScheduler 在 afterRenderSubmit 时告知 CPU 侧的提交段起止, 供 span 标定使用。
-    public void setRenderSubmitCpuWindow(long startCpuNs, long endCpuNs) {
-        this.renderSubmitStartCpu = startCpuNs;
-        this.renderSubmitEndCpu = endCpuNs;
-    }
-
     private static long cachedOffset = 0;
     private static long lastCalibrateNs = 0;
 
-    // ===== tick→纳秒 换算系数(机会式标定) =====
+    // ===== GPU tick → 纳秒: 固定 1:1, 不做标定 =====
     //
-    // 问题: GL_TIMESTAMP 返回的是 GPU 计数器的原始 tick, 不是纳秒。tick 频率因厂商而异:
-    //   - NVIDIA / Intel: 1 tick = 1ns (period=1.0), 直接当纳秒是恒等变换, 所以该缺陷长期隐形
-    //   - AMD Radeon (含 APU): 计数器约 2GHz, 1 tick = 0.5ns
-    // 若一律按 1.0 处理, 换算出的绝对时刻会以墙钟 2 倍速前进, 误差无界累积。
-    // 实测证据(#22): age 从 -91s 漂到 -181s, 每 30 秒墙钟恰好漂移约 30 秒, 比值 1.000。
+    // 曾经这里有一整套"自动标定 tick 频率"的逻辑, 现已全部删除。原因:
+    //   1) 实测两台机器结论一致 —— NVIDIA (dNs/dTick = 1.0011) 与用户那台 AMD APU
+    //      (从日志反推 endTimeGpu 与 nanoTime 同数值、仅起点差恒定) 都是 1 tick = 1ns;
+    //   2) 更关键: 对齐的基准点已改为"查询结果就绪时刻"的 System.nanoTime(),
+    //      tick 差值只用于估算"这一帧在 GPU 上跑了多久", 而该估算只跨一帧(几毫秒),
+    //      即便某台机器的比例不是 1.0, 误差也只是这一帧内的固定偏差, 不会逐帧累积;
+    //   3) 1.1.5 的事故正是这套标定造成的 —— 它从坏接口取系数, 把一个本应恒为 1.0 的
+    //      值算成 0.5, 反而把误差放大了 60 倍。少一套自动状态机 = 少一个出错来源。
     //
-    // GL 规范不暴露 timestampPeriod(Vulkan/WebGPU 才有), Mojang 的 DeviceInfo 也要 26+ 才有,
-    // 所以 1.13~1.21.11 只能自己测。
-    //
-    // 标定方法: 复用每秒一次的 offset 重标点 —— 记下相邻两次读 GPU 计数器时的
-    // (tick, nanoTime) 对, 两点即可解出斜率。不额外插入 glFinish/sleep, 对帧时间零开销;
-    // 两点间隔约 1 秒, 量化误差可忽略。
-    private static double tickToNanos = 1.0;      // 默认 1.0(即 NVIDIA/Intel 的行为)
-    private static boolean tickScaleCalibrated = false;
-    private static long calibTickA = 0, calibNsA = 0;
-    private static long calibTickB = 0, calibNsB = 0;
-
-    // 标定一次 tick→ns 斜率; 数据不足或结果离谱时保持默认 1.0。
-    private static void calibrateTickScale(long rawTick, long nanoTime) {
-        calibTickB = calibTickA;
-        calibNsB = calibNsA;
-        calibTickA = rawTick;
-        calibNsA = nanoTime;
-        if (calibTickB == 0 || calibTickA == calibTickB) {
-            return;
-        }
-        long dTick = calibTickA - calibTickB;
-        long dNs = calibNsA - calibNsB;
-        if (dTick <= 0 || dNs <= 0) {
-            return;   // 计数器回绕 / 数据异常
-        }
-        double scale = (double) dNs / (double) dTick;
-        // 合理性: 常见显卡 tick 在 0.25ns(4GHz) ~ 1ns(1GHz) 之间。留宽到 [0.1, 10] 以容忍
-        // 低于 1GHz 的计数器; 超出说明采样点被污染, 宁可保留旧值。
-        if (scale < 0.1 || scale > 10.0) {
-            return;
-        }
-        tickToNanos = scale;
-        tickScaleCalibrated = true;
-    }
-
-    // 把原始 tick 换算成纳秒(按已标定的斜率)。
+    // 因此: 原始读数直接当纳秒用(tickToNs 变为恒等), 保留方法名以免大范围改动调用点。
     private static long tickToNs(long rawTick) {
-        if (tickToNanos == 1.0) {
-            return rawTick;
-        }
-        return Math.round(rawTick * tickToNanos);
+        return rawTick;
     }
 
-    // 用一帧的 "GPU tick 差" 与 "CPU 侧观测到的同段耗时" 拟合 tick→ns 斜率。
-    //
-    // 为什么改用它: 原来靠 glGetInteger64v 取"此刻"的 GPU 时钟来标定, 但该 API 在
-    // AMD APU 上恒返回 0, 标定永远不生效。而 glQueryCounter/glGetQueryObjecti64 这条
-    // 路径是可信的(span 与实际渲染耗时相符), 所以改为从可信的差值反推。
-    //
-    // 参数 wallSpanNs 是本帧从 renderSubmitStart 到 renderSubmitEnd 的 CPU 实测耗时,
-    // 它近似等于 GPU 执行这批命令的时长(同一段命令流), 因此
-    //     tickToNanos ≈ wallSpanNs / rawTickSpan
-    // 只用已就绪的样本, 不阻塞; 结果落在合理区间才采纳, 否则保留旧值。
-    private static void calibrateTickScaleFromSpan(long rawTickSpan, long wallSpanNs) {
-        if (rawTickSpan <= 0 || wallSpanNs <= 0) {
-            return;
-        }
-        double scale = (double) wallSpanNs / (double) rawTickSpan;
-        // 正常显卡 tick 在 0.25ns(4GHz) ~ 1ns(1GHz); 留宽到 [0.1, 10]
-        if (scale < 0.1 || scale > 10.0) {
-            return;
-        }
-        // EMA 平滑: 单帧测量噪声大, 收敛到稳定值再采纳
-        if (!tickScaleCalibrated) {
-            tickToNanos = scale;
-            tickScaleCalibrated = true;
-        } else {
-            tickToNanos = tickToNanos * 0.9 + scale * 0.1;
-        }
-    }
-
-    // 诊断用: 当前 tick→ns 斜率与是否已标定。
+    // 诊断用: 固定 1.0, 保留方法以兼容 ReflexScheduler 的诊断行。
     public static String tickScaleDebug() {
-        return String.format(Locale.ROOT, "%.6f%s", tickToNanos,
-                tickScaleCalibrated ? "" : "(default)");
+        return "1.000000(fixed)";
     }
 
     // ===== 保留但停用: 基于 glGetInteger64v 的偏移换算 =====
@@ -391,8 +310,7 @@ public class GpuTimeCollector {
         if (now - lastCalibrateNs >= 1_000_000_000L || lastCalibrateNs == 0) {
             long[] t = new long[1];
             GL33C.glGetInteger64v(GL33C.GL_TIMESTAMP, t);
-            calibrateTickScale(t[0], now);
-            cachedOffset = System.nanoTime() - tickToNs(t[0]);
+            cachedOffset = System.nanoTime() - t[0];
             lastCalibrateNs = now;
             logRawTickDiagnostic(t[0], now);
         }
@@ -456,14 +374,13 @@ public class GpuTimeCollector {
         // 1. Independently fetch start timestamp
         if (startTimeSystem == null && startTimeQuery != null) {
             if (GL33C.glGetQueryObjecti64(startTimeQuery, GL33C.GL_QUERY_RESULT_AVAILABLE) == GL_TRUE) {
-                // 先存原始 tick, 等 end 就绪后用差值标定系数再换算(见 calibrateTickScaleFromSpan)
-                rawStartTick = GL33C.glGetQueryObjecti64(startTimeQuery, GL33C.GL_QUERY_RESULT);
-                startTimeGpu = tickToNs(rawStartTick);
+                // 读数直接当纳秒(tick:ns = 1:1, 见 tickToNs 的说明)
+                startTimeGpu = GL33C.glGetQueryObjecti64(startTimeQuery, GL33C.GL_QUERY_RESULT);
                 GL32C.glDeleteQueries(startTimeQuery);
                 startTimeQuery = null;
 
                 // 起始时刻不再由 GPU 绝对时钟换算(该路径在 AMD APU 上不可用, 见下方 end 分支的说明)。
-                // 这里只记下 tick 供差值使用; 系统时刻等 end 就绪后由"锚点 - span"反推。
+                // 这里只记下时间戳供差值使用; 系统时刻等 end 就绪后由"锚点 - span"反推。
             }
         }
 
@@ -471,11 +388,6 @@ public class GpuTimeCollector {
         if (endQueryInserted && endTimeSystem == null && endTimeQuery != null) {
             if (GL33C.glGetQueryObjecti64(endTimeQuery, GL33C.GL_QUERY_RESULT_AVAILABLE) == GL_TRUE) {
                 long rawEndTick = GL33C.glGetQueryObjecti64(endTimeQuery, GL33C.GL_QUERY_RESULT);
-                // 用本帧的原始 tick 差与 CPU 观测耗时拟合系数(零阻塞、只用可信数据)
-                if (rawStartTick > 0 && renderSubmitStartCpu > 0 && renderSubmitEndCpu > renderSubmitStartCpu) {
-                    calibrateTickScaleFromSpan(rawEndTick - rawStartTick,
-                            renderSubmitEndCpu - renderSubmitStartCpu);
-                }
                 endTimeGpu = tickToNs(rawEndTick);
                 GL32C.glDeleteQueries(endTimeQuery);
                 endTimeQuery = null;
@@ -577,54 +489,21 @@ public class GpuTimeCollector {
     public boolean endQueryInserted = false;
     public boolean isReady = false;
 
-    // LWJGL2 分支保留空实现(接口一致性; 该分支已改为"结果就绪即锚点", 不需要 CPU 侧窗口)。
-    public void setRenderSubmitCpuWindow(long startCpuNs, long endCpuNs) {
-    }
-
     private static Boolean supported = null;
     private static long cachedOffset = 0;
     private static long lastCalibrateNs = 0;
     private static int clockQuery = -1;
     private static boolean loggedWarn = false;
 
-    // 1.12.2 及更早(LWJGL2)的 tick→ns 换算, 与 LWJGL3 分支同构:
-    // AMD 的 ARB_timer_query 同样是 2GHz 计数器, 不换算照样会以 2 倍速漂移。
-    private static double tickToNanos1712 = 1.0;
-    private static boolean tickScaleCalibrated1712 = false;
-    private static long calibTickA1712 = 0, calibNsA1712 = 0;
-    private static long calibTickB1712 = 0, calibNsB1712 = 0;
-
-    private static void calibrateTickScale1712(long rawTick, long nanoTime) {
-        calibTickB1712 = calibTickA1712;
-        calibNsB1712 = calibNsA1712;
-        calibTickA1712 = rawTick;
-        calibNsA1712 = nanoTime;
-        if (calibTickB1712 == 0 || calibTickA1712 == calibTickB1712) {
-            return;
-        }
-        long dTick = calibTickA1712 - calibTickB1712;
-        long dNs = calibNsA1712 - calibNsB1712;
-        if (dTick <= 0 || dNs <= 0) {
-            return;
-        }
-        double scale = (double) dNs / (double) dTick;
-        if (scale < 0.1 || scale > 10.0) {
-            return;
-        }
-        tickToNanos1712 = scale;
-        tickScaleCalibrated1712 = true;
-    }
-
+    // 1.12.2 及更早(LWJGL2): tick 与纳秒同样按 1:1 处理, 不做标定。
+    // 理由与 LWJGL3 分支一致 —— 对齐锚点已改为"结果就绪时刻"的 nanoTime,
+    // 原始读数只用于算本帧 span(只跨一帧, 误差不累积)。
     private static long tickToNs1712(long rawTick) {
-        if (tickToNanos1712 == 1.0) {
-            return rawTick;
-        }
-        return Math.round(rawTick * tickToNanos1712);
+        return rawTick;
     }
 
     public static String tickScaleDebug() {
-        return String.format(Locale.ROOT, "%.6f%s", tickToNanos1712,
-                tickScaleCalibrated1712 ? "" : "(default)");
+        return "1.000000(fixed)";
     }
 
     public static boolean isSupported() {
@@ -662,7 +541,6 @@ public class GpuTimeCollector {
                 ARBTimerQuery.glQueryCounter(clockQuery, ARBTimerQuery.GL_TIMESTAMP);
                 // GL_QUERY_RESULT 会阻塞到结果就绪, 读回来就是"此刻"的 GPU 时钟
                 long rawTick = ARBTimerQuery.glGetQueryObjecti64(clockQuery, GL15.GL_QUERY_RESULT);
-                calibrateTickScale1712(rawTick, now);
                 cachedOffset = System.nanoTime() - tickToNs1712(rawTick);
                 lastCalibrateNs = now;
             } catch (Throwable t) {
