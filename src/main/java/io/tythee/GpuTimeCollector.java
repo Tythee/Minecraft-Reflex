@@ -237,6 +237,8 @@ import org.lwjgl.opengl.GL33C;
 
 import java.util.Locale;
 
+import io.tythee.config.ModConfig;
+
 // GL_TRUE 恒为 1; 用 LWJGL 常量可避开 blaze3d 在 1.21.5 把 GlConst 从
 // com.mojang.blaze3d.platform 搬到 com.mojang.blaze3d.opengl 的包名变化。
 import static org.lwjgl.opengl.GL11.GL_TRUE;
@@ -342,8 +344,37 @@ public class GpuTimeCollector {
             calibrateTickScale(t[0], now);
             cachedOffset = System.nanoTime() - tickToNs(t[0]);
             lastCalibrateNs = now;
+            logRawTickDiagnostic(t[0], now);
         }
         return cachedOffset;
+    }
+
+    // ===== 原始时间戳诊断(#22 定位用) =====
+    //
+    // 目的: 区分两种截然不同的病因 ——
+    //   A) rawTick 在正常增长, 只是"每秒涨多少"与 nanoTime 不成比例  => 纯换算系数问题, 标定可救
+    //   B) rawTick 增长极慢 / 不增长 / 跳变                       => 驱动的时间域根本不与 GPU 时钟同步, 必须放弃绝对时刻
+    // 只看 age 分不出来(两种都会表现为 age 漂移), 所以必须把 rawTick 与 nanoTime 并排打出来。
+    //
+    // 输出频率: 每秒一次(与 offset 重标同频), 且只在诊断日志开启时打, 避免刷屏生产日志。
+    private static long dbgLastRawTick = 0;
+    private static long dbgLastNs = 0;
+
+    private static void logRawTickDiagnostic(long rawTick, long now) {
+        if (!ModConfig.INSTANCE.isEnableDiagnosticLogging()) {
+            return;
+        }
+        long dTick = (dbgLastRawTick == 0) ? 0 : (rawTick - dbgLastRawTick);
+        long dNs = (dbgLastNs == 0) ? 0 : (now - dbgLastNs);
+        // 每秒 nanoTime 应前进约 1e9; 若 dTick 与之严重不成比例, 即上面情形 A/B
+        String ratio = (dNs > 0 && dTick > 0)
+                ? String.format(Locale.ROOT, "%.4f", (double) dNs / (double) dTick)
+                : "n/a";
+        LOGGER.info("[Reflex GPURaw] rawTick={} nowNs={} | dTick={} dNs={} | nsPerTick={} (期望 1.0=1GHz, 0.5=2GHz) | tickScale={} offset={}ms",
+                rawTick, now, dTick, dNs, ratio, tickScaleDebug(),
+                String.format(Locale.ROOT, "%.2f", cachedOffset / 1_000_000.0));
+        dbgLastRawTick = rawTick;
+        dbgLastNs = now;
     }
 
     public GpuTimeCollector() {
