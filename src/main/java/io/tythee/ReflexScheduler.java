@@ -469,6 +469,10 @@ public class ReflexScheduler {
     public void afterRenderSubmit() {
         if (currentCollector != null) {
             currentCollector.renderSubmitEndTime = System.nanoTime();
+            // 告知采集器这一段命令流在 CPU 侧的起止, 供 tick→ns 系数标定(零阻塞)。
+            // 起止必须与 GPU 侧 glQueryCounter 打点覆盖的是同一段命令, 否则斜率会算歪。
+            currentCollector.setRenderSubmitCpuWindow(
+                    currentCollector.renderSubmitStartTime, currentCollector.renderSubmitEndTime);
             currentCollector.endQueryInsert();
         }
     }

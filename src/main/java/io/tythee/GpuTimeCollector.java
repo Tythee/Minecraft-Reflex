@@ -51,6 +51,11 @@ public class GpuTimeCollector {
     public boolean endQueryInserted = false;
     public boolean isReady = false;
 
+    // 26+ 分支由驱动直接提供 timestampPeriod, 不走 span 标定, 但 ReflexScheduler 会统一调用本方法,
+    // 因此保留一个空实现(接口一致性), 避免三分支编译差异。
+    public void setRenderSubmitCpuWindow(long startCpuNs, long endCpuNs) {
+    }
+
     private static GpuQueryPool queryPool = null;
     private static boolean loggedInit = false;
     private static MethodHandle getTimestampNowHandle = null;
@@ -275,6 +280,18 @@ public class GpuTimeCollector {
     public boolean endQueryInserted = false;
     public boolean isReady = false;
 
+    // 本帧起始的原始 GPU tick(未换算), 供 end 就绪后做 span 标定。
+    private long rawStartTick = 0;
+    // 本帧 renderSubmit 段的 CPU 时刻, 作为"这段命令流耗时"的参照(与 GPU tick 差同段)。
+    private long renderSubmitStartCpu = 0;
+    private long renderSubmitEndCpu = 0;
+
+    // 由 ReflexScheduler 在 afterRenderSubmit 时告知 CPU 侧的提交段起止, 供 span 标定使用。
+    public void setRenderSubmitCpuWindow(long startCpuNs, long endCpuNs) {
+        this.renderSubmitStartCpu = startCpuNs;
+        this.renderSubmitEndCpu = endCpuNs;
+    }
+
     private static long cachedOffset = 0;
     private static long lastCalibrateNs = 0;
 
@@ -329,18 +346,51 @@ public class GpuTimeCollector {
         return Math.round(rawTick * tickToNanos);
     }
 
+    // 用一帧的 "GPU tick 差" 与 "CPU 侧观测到的同段耗时" 拟合 tick→ns 斜率。
+    //
+    // 为什么改用它: 原来靠 glGetInteger64v 取"此刻"的 GPU 时钟来标定, 但该 API 在
+    // AMD APU 上恒返回 0, 标定永远不生效。而 glQueryCounter/glGetQueryObjecti64 这条
+    // 路径是可信的(span 与实际渲染耗时相符), 所以改为从可信的差值反推。
+    //
+    // 参数 wallSpanNs 是本帧从 renderSubmitStart 到 renderSubmitEnd 的 CPU 实测耗时,
+    // 它近似等于 GPU 执行这批命令的时长(同一段命令流), 因此
+    //     tickToNanos ≈ wallSpanNs / rawTickSpan
+    // 只用已就绪的样本, 不阻塞; 结果落在合理区间才采纳, 否则保留旧值。
+    private static void calibrateTickScaleFromSpan(long rawTickSpan, long wallSpanNs) {
+        if (rawTickSpan <= 0 || wallSpanNs <= 0) {
+            return;
+        }
+        double scale = (double) wallSpanNs / (double) rawTickSpan;
+        // 正常显卡 tick 在 0.25ns(4GHz) ~ 1ns(1GHz); 留宽到 [0.1, 10]
+        if (scale < 0.1 || scale > 10.0) {
+            return;
+        }
+        // EMA 平滑: 单帧测量噪声大, 收敛到稳定值再采纳
+        if (!tickScaleCalibrated) {
+            tickToNanos = scale;
+            tickScaleCalibrated = true;
+        } else {
+            tickToNanos = tickToNanos * 0.9 + scale * 0.1;
+        }
+    }
+
     // 诊断用: 当前 tick→ns 斜率与是否已标定。
     public static String tickScaleDebug() {
         return String.format(Locale.ROOT, "%.6f%s", tickToNanos,
                 tickScaleCalibrated ? "" : "(default)");
     }
 
+    // ===== 保留但停用: 基于 glGetInteger64v 的偏移换算 =====
+    //
+    // 该路径在 AMD 5600G APU 上实测失效: glGetInteger64v(GL_TIMESTAMP) 恒返回 0,
+    // 于是 cachedOffset 退化成整段 nanoTime, 换算出的 GPU 时刻永远远小于当前时刻
+    // (age 跑到 -500 万毫秒)。对齐锚点已改走"查询结果就绪时刻"(见 checkQuery),
+    // 故此方法不再参与对齐, 仅保留给需要读原始 tick 的诊断场景。
     public static long getGpuToSystemOffset() {
         long now = System.nanoTime();
         if (now - lastCalibrateNs >= 1_000_000_000L || lastCalibrateNs == 0) {
             long[] t = new long[1];
             GL33C.glGetInteger64v(GL33C.GL_TIMESTAMP, t);
-            // 先标定斜率, 再做偏移换算(顺序无关, 但斜率会立即影响本次 offset)
             calibrateTickScale(t[0], now);
             cachedOffset = System.nanoTime() - tickToNs(t[0]);
             lastCalibrateNs = now;
@@ -406,29 +456,50 @@ public class GpuTimeCollector {
         // 1. Independently fetch start timestamp
         if (startTimeSystem == null && startTimeQuery != null) {
             if (GL33C.glGetQueryObjecti64(startTimeQuery, GL33C.GL_QUERY_RESULT_AVAILABLE) == GL_TRUE) {
-                // 原始 tick 必须按标定斜率换算成纳秒, 不能直接当 ns 用(见 tickToNanos 的说明)
-                startTimeGpu = tickToNs(GL33C.glGetQueryObjecti64(startTimeQuery, GL33C.GL_QUERY_RESULT));
+                // 先存原始 tick, 等 end 就绪后用差值标定系数再换算(见 calibrateTickScaleFromSpan)
+                rawStartTick = GL33C.glGetQueryObjecti64(startTimeQuery, GL33C.GL_QUERY_RESULT);
+                startTimeGpu = tickToNs(rawStartTick);
                 GL32C.glDeleteQueries(startTimeQuery);
                 startTimeQuery = null;
 
-                long offset = getGpuToSystemOffset();
-                this.clockOffset = offset;
-                startTimeSystem = startTimeGpu + offset;
+                // 起始时刻不再由 GPU 绝对时钟换算(该路径在 AMD APU 上不可用, 见下方 end 分支的说明)。
+                // 这里只记下 tick 供差值使用; 系统时刻等 end 就绪后由"锚点 - span"反推。
             }
         }
 
         // 2. Independently fetch end timestamp
         if (endQueryInserted && endTimeSystem == null && endTimeQuery != null) {
             if (GL33C.glGetQueryObjecti64(endTimeQuery, GL33C.GL_QUERY_RESULT_AVAILABLE) == GL_TRUE) {
-                endTimeGpu = tickToNs(GL33C.glGetQueryObjecti64(endTimeQuery, GL33C.GL_QUERY_RESULT));
+                long rawEndTick = GL33C.glGetQueryObjecti64(endTimeQuery, GL33C.GL_QUERY_RESULT);
+                // 用本帧的原始 tick 差与 CPU 观测耗时拟合系数(零阻塞、只用可信数据)
+                if (rawStartTick > 0 && renderSubmitStartCpu > 0 && renderSubmitEndCpu > renderSubmitStartCpu) {
+                    calibrateTickScaleFromSpan(rawEndTick - rawStartTick,
+                            renderSubmitEndCpu - renderSubmitStartCpu);
+                }
+                endTimeGpu = tickToNs(rawEndTick);
                 GL32C.glDeleteQueries(endTimeQuery);
                 endTimeQuery = null;
 
-                long offset = (this.clockOffset != 0) ? this.clockOffset : getGpuToSystemOffset();
-                this.clockOffset = offset;
-                endTimeSystem = endTimeGpu + offset;
+                // ===== 系统时钟锚点(不依赖 GPU 绝对时钟) =====
+                //
+                // 走到这里意味着 GL_QUERY_RESULT_AVAILABLE 刚刚变为就绪 => GPU 已经执行完这批命令。
+                // 因此"现在"这个 System.nanoTime() 就是 GPU 空闲时刻在系统时钟上的锚点。
+                //
+                // 为什么不沿用 GPU 时钟换算: 实测(#22, AMD 5600G APU) glGetInteger64v(GL_TIMESTAMP)
+                // 在该驱动上恒返回 0, 导致 offset 退化成整段 nanoTime, 任何换算出来的 GPU 时刻
+                // 都远小于当前时刻, age 直接跑到 -500 万毫秒。而 glQueryCounter + glGetQueryObjecti64
+                // 这条路径在同一台机器上是正常的(span 0.47~2.77ms 与实际渲染耗时相符)。
+                // 所以锚点改走"结果就绪的时刻", 只用可信 API, 且全程非阻塞、不插入 glFinish。
+                //
+                // 代价: 锚点精度受轮询粒度限制(每帧一次, 约一帧时间), 属偏晚的上界。
+                // 对"GPU 何时空闲"这个量级在十几毫秒的目标来说够用, 且永远不会把时刻锚到过去。
+                long anchorNs = System.nanoTime();
+                this.clockOffset = 0;                 // 不再使用 GPU 绝对时钟换算
+                endTimeSystem = anchorNs;
                 if (startTimeSystem == null) {
-                    startTimeSystem = Math.max(0, endTimeSystem - 15_000_000L);
+                    // 起始时刻由本帧的 GPU 工作跨度反推(差值可信, 见 span 的实测记录)
+                    long spanNs = Math.max(0, endTimeGpu - (startTimeGpu != null ? startTimeGpu : endTimeGpu));
+                    startTimeSystem = endTimeSystem - spanNs;
                 }
                 isReady = true;
                 return true;
@@ -505,6 +576,10 @@ public class GpuTimeCollector {
     public boolean startQueryInserted = false;
     public boolean endQueryInserted = false;
     public boolean isReady = false;
+
+    // LWJGL2 分支保留空实现(接口一致性; 该分支已改为"结果就绪即锚点", 不需要 CPU 侧窗口)。
+    public void setRenderSubmitCpuWindow(long startCpuNs, long endCpuNs) {
+    }
 
     private static Boolean supported = null;
     private static long cachedOffset = 0;
@@ -642,10 +717,8 @@ public class GpuTimeCollector {
                     startTimeGpu = tickToNs1712(ARBTimerQuery.glGetQueryObjecti64(startTimeQuery, GL15.GL_QUERY_RESULT));
                     GL15.glDeleteQueries(startTimeQuery);
                     startTimeQuery = null;
-
-                    long offset = getGpuToSystemOffset();
-                    this.clockOffset = offset;
-                    startTimeSystem = startTimeGpu + offset;
+                    // 与 LWJGL3 分支同理: 起始时刻不再由 GPU 绝对时钟换算,
+                    // 只记下 tick 供差值; 系统时刻等 end 就绪后由"锚点 - span"反推。
                 }
             }
 
@@ -656,11 +729,13 @@ public class GpuTimeCollector {
                     GL15.glDeleteQueries(endTimeQuery);
                     endTimeQuery = null;
 
-                    long offset = (this.clockOffset != 0) ? this.clockOffset : getGpuToSystemOffset();
-                    this.clockOffset = offset;
-                    endTimeSystem = endTimeGpu + offset;
+                    // 锚点 = 查询结果刚就绪的时刻(GPU 已执行完这批命令), 全程非阻塞。
+                    long anchorNs = System.nanoTime();
+                    this.clockOffset = 0;
+                    endTimeSystem = anchorNs;
                     if (startTimeSystem == null) {
-                        startTimeSystem = Math.max(0, endTimeSystem - 15_000_000L);
+                        long spanNs = Math.max(0, endTimeGpu - (startTimeGpu != null ? startTimeGpu : endTimeGpu));
+                        startTimeSystem = endTimeSystem - spanNs;
                     }
                     isReady = true;
                     return true;
