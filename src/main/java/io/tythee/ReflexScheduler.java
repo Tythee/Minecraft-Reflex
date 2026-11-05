@@ -61,16 +61,16 @@ public class ReflexScheduler {
     /** 被健全性过滤丢弃的 GPU 样本计数(诊断用: 非 0 说明该机器的时间戳不可信)。 */
     private long dbgRejectedSamples = 0L;
 
-    // ---- GPU 时间戳不可用的告警状态(见 maybeWarnGpuSampling) ----
-    /** 连续丢弃到这个数量才告警一次: 偶发一两帧不可信是正常的, 不必打扰用户。 */
-    private static final int DEGRADED_REJECT_THRESHOLD = 60;
-    /** 两次告警之间的最小间隔, 防止长时间不可用时刷屏。 */
-    private static final long DEGRADED_WARN_INTERVAL_NS = 30_000_000_000L;
+    // ---- GPU 时间戳异常的告警状态 ----
+    // 策略已改为"立即暴露": 第一个异常样本就报警, 不再有"连续丢满 N 个才报"的延迟。
+    // 唯一的节流是每条 WARN 每秒最多一次, 纯粹为防刷屏(高帧率下同秒内可能丢几十个样本)。
     private long samplesRejectedRun = 0L;   // 本轮连续丢弃数(恢复时清零)
     private boolean degradedWarned = false;
     private long lastDegradedWarnNs = 0L;
     private boolean cappedWarned = false;
     private long lastCappedWarnNs = 0L;
+    private boolean anchorWarned = false;
+    private long lastAnchorWarnNs = 0L;
     private boolean overflowWarned = false;
     private long lastOverflowWarnNs = 0L;
 
@@ -263,15 +263,16 @@ public class ReflexScheduler {
      * 帧照常渲染, 只是调度退化为纯 CPU 侧推理(延迟优化打折)。这不是故障, 是降级,
      * 用 ERROR 会让用户以为 mod 坏了。但也不能静默: 用户只会觉得"还是有点卡"而无从反馈。
      *
-     * 冷却策略: 连续丢满 DEGRADED_REJECT_THRESHOLD 个才告警, 且两条之间至少隔 30s;
+     * 策略(按用户要求改为"立即暴露"): 不再等连续丢满阈值、不再有 30s 冷却 ——
+     * 第一个异常样本就立刻打 WARN, 让问题第一时间出现在日志里, 而不是被藏起来。
+     * 唯一的节流是"同一条 WARN 每秒最多一条", 防止高帧率下刷屏把日志淹掉
+     * (那会反而更难排查), 但绝不减少"是否报警"的判定。
      * 恢复可用时由调用方补一条 INFO, 让日志能自证故障区间。
      */
     private void maybeWarnGpuSampling(GpuTimeCollector col, long age, long gpuSpan) {
-        if (samplesRejectedRun < DEGRADED_REJECT_THRESHOLD) {
-            return;
-        }
         long now = System.nanoTime();
-        if (degradedWarned && (now - lastDegradedWarnNs) < DEGRADED_WARN_INTERVAL_NS) {
+        // 只做 1 秒节流(防刷屏), 不做"丢满 N 个才报"的延迟暴露
+        if (degradedWarned && (now - lastDegradedWarnNs) < 1_000_000_000L) {
             return;
         }
         degradedWarned = true;
@@ -289,13 +290,16 @@ public class ReflexScheduler {
         // 补充一条 INFO 打全上下文: 单靠 WARN 里的两个数不足以判断是"时钟换算错"还是"查询滞留"
         ReflexClient.LOGGER.info(
                 "[Reflex] 采样诊断 | deque={} | estGpu={}ms | lastGpuEndAge={}ms"
-                        + " | clockOffset 每秒重标一次, 若本机时间戳可用则 dropped 应保持为 0",
+                        + " | offsetSource={} clockOffset={}ms"
+                        + " | 若本机时间戳可用则 dropped 应保持为 0",
                 gpuTimeCollectorDeque.size(),
                 getEstimateGpuTime() == null ? "n/a"
                         : String.format(Locale.ROOT, "%.2f", getEstimateGpuTime() / 1_000_000.0),
                 lastFrameGpuEndTimeSystem == null ? "n/a"
                         : String.format(Locale.ROOT, "%.2f",
-                                (System.nanoTime() - lastFrameGpuEndTimeSystem) / 1_000_000.0));
+                                (System.nanoTime() - lastFrameGpuEndTimeSystem) / 1_000_000.0),
+                GpuTimeCollector.offsetSourceDebug(),
+                String.format(Locale.ROOT, "%.3f", GpuTimeCollector.offsetValueNs() / 1_000_000.0));
     }
 
     /**
@@ -306,9 +310,32 @@ public class ReflexScheduler {
      * 所以这条更可能是【投影逻辑自己算歪】而不是硬件问题 —— 因此文案里把投影的输入全打出来,
      * 让排查者能直接看出是哪一项把 gpuFree 推远了。
      */
+    private void warnAnchorSuspect(long gpuFreeAheadNs, long leadNs) {
+        long now = System.nanoTime();
+        if (anchorWarned && (now - lastAnchorWarnNs) < 1_000_000_000L) {
+            return;
+        }
+        anchorWarned = true;
+        lastAnchorWarnNs = now;
+        ReflexClient.LOGGER.warn(
+                "[Reflex] 锚点可疑: 投影的 GPU 空闲时刻在未来 {}ms(上限 {}ms), 本帧放弃对齐"
+                        + " | lead={}ms offsetSource={} clockOffset={}ms deque={} gpuEndAge={}ms"
+                        + " | 说明 GPU 时刻→系统时刻的换算已失真, 请把本行反馈给作者",
+                String.format(Locale.ROOT, "%.1f", gpuFreeAheadNs / 1_000_000.0),
+                String.format(Locale.ROOT, "%.0f", MAX_SLEEP_PER_FRAME_NS / 1_000_000.0),
+                String.format(Locale.ROOT, "%.2f", leadNs / 1_000_000.0),
+                GpuTimeCollector.offsetSourceDebug(),
+                String.format(Locale.ROOT, "%.3f", GpuTimeCollector.offsetValueNs() / 1_000_000.0),
+                gpuTimeCollectorDeque.size(),
+                lastFrameGpuEndTimeSystem == null ? "n/a"
+                        : String.format(Locale.ROOT, "%.2f",
+                                (System.nanoTime() - lastFrameGpuEndTimeSystem) / 1_000_000.0));
+    }
+
     private void warnSleepCapped(long sleepTimeNs) {
         long now = System.nanoTime();
-        if (cappedWarned && (now - lastCappedWarnNs) < DEGRADED_WARN_INTERVAL_NS) {
+        // 同样只做 1 秒节流(防刷屏), 不在"是否报警"上做任何延迟或抑制
+        if (cappedWarned && (now - lastCappedWarnNs) < 1_000_000_000L) {
             return;
         }
         cappedWarned = true;
@@ -351,8 +378,8 @@ public class ReflexScheduler {
                             && gpuSpan <= MAX_SLEEP_PER_FRAME_NS;
                     if (plausible) {
                         processCompletedFrame(col);
-                        // 从"持续丢样本"恢复到正常: 补一条 INFO, 让日志能自证故障已结束
-                        if (samplesRejectedRun >= DEGRADED_REJECT_THRESHOLD && degradedWarned) {
+                        // 从"丢样本"恢复到正常: 补一条 INFO, 让日志能自证故障已结束
+                        if (samplesRejectedRun > 0 && degradedWarned) {
                             degradedWarned = false;
                             ReflexClient.LOGGER.info(
                                     "[Reflex] GPU 时间戳恢复正常: 累计丢弃 {} 个样本后重新可用, 调度恢复对齐",
@@ -398,7 +425,7 @@ public class ReflexScheduler {
      */
     private void maybeWarnInFlightOverflow(int dropped) {
         long now = System.nanoTime();
-        if (overflowWarned && (now - lastOverflowWarnNs) < DEGRADED_WARN_INTERVAL_NS) {
+        if (overflowWarned && (now - lastOverflowWarnNs) < 1_000_000_000L) {
             return;
         }
         overflowWarned = true;
@@ -672,6 +699,8 @@ public class ReflexScheduler {
         long gpuFreeAhead = gpuFree - now;
         if (gpuFreeAhead > MAX_SLEEP_PER_FRAME_NS) {
             recordSleepDebug(now, lead, Long.MIN_VALUE, 0L, "anchor-suspect");
+            // 按用户要求: 这种情况必须立刻暴露, 不能只写进 Internals 静默跳过
+            warnAnchorSuspect(gpuFreeAhead, lead);
             return null;
         }
 

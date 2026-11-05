@@ -129,6 +129,16 @@ public class GpuTimeCollector {
         return "n/a";
     }
 
+    // 诊断用: 26+ 分支同样保留, 供 ReflexScheduler 统一调用。
+    // 该分支的 offset 来自 getGpuToSystemOffset26(驱动 period + getTimestampNow), 不走两级回退。
+    public static String offsetSourceDebug() {
+        return "timestampPeriod";
+    }
+
+    public static long offsetValueNs() {
+        return cachedOffset26;
+    }
+
     public GpuTimeCollector() {
         this.slotId = (nextCollectorId++) % 32;
         this.startSlot = this.slotId * 2;
@@ -396,6 +406,11 @@ public class GpuTimeCollector {
         }
     }
 
+    // 诊断用: 当前缓存的 offset(纳秒), 供调度器诊断行展示。
+    public static long offsetValueNs() {
+        return cachedOffset;
+    }
+
     // ===== GPU 时钟 offset 诊断 =====
     //
     // 每次重标 offset 后打一行, 说明:
@@ -578,6 +593,15 @@ public class GpuTimeCollector {
 
     public static String tickScaleDebug() {
         return "1.000000(fixed)";
+    }
+
+    // 诊断用: LWJGL2 分支保留, 供 ReflexScheduler 统一调用。
+    public static String offsetSourceDebug() {
+        return "ARB_timer_query";
+    }
+
+    public static long offsetValueNs() {
+        return cachedOffset;
     }
 
     public static boolean isSupported() {
