@@ -236,6 +236,15 @@ public class ReflexMetrics {
                 "§6[Reflex Pipeline] %sPC: %.1fms §7(Sleep: §e%.1fms§7 | %sAlignErr: %s§7 | %s§7)",
                 pcColor, smoothPcMs, smoothSleepMs, alignColor, alignErrText("%+.1fms"), status));
 
+        // 回退状态行: 仅当 GPU 时钟不能直接读(位数为 0, 如 AMD APU)时显示。
+        // 这一段很重要: 走回退意味着 offset 靠 glFinish 标定, 且用漂移补偿外推,
+        // 精度与"直接读"不同。不显示的话, 用户看到数字偏了会以为是 bug。
+        // 快路径(NVIDIA/Intel)不显示这一行, 保持面板干净。
+        String fbLine = GpuTimeCollector.fallbackStatusForF3();
+        if (fbLine != null) {
+            list.add(fbLine);
+        }
+
         // 行标签的补白按 MC 默认字体【实测 advance】算出, 不是按字符数猜:
         // 空格=4px, Last=22, Input=26, Sim=14, Submit=30, GPU=18, Present=40 (实测自 ascii.png)。
         // 统一补到 38px: 前五行的词宽与 38 之差都是 4 的整数倍, 全部精确命中;

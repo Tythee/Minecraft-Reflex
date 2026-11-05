@@ -139,6 +139,11 @@ public class GpuTimeCollector {
         return cachedOffset26;
     }
 
+    // F3 面板用: 26+ 由驱动直接给 timestampPeriod, 不存在回退, 故永不显示回退行。
+    public static String fallbackStatusForF3() {
+        return null;
+    }
+
     public GpuTimeCollector() {
         this.slotId = (nextCollectorId++) % 32;
         this.startSlot = this.slotId * 2;
@@ -518,6 +523,23 @@ public class GpuTimeCollector {
         return cachedOffset;
     }
 
+    // F3 面板用的回退状态行; 只有走 glFinish 回退时才返回内容, 快路径返回 null 以保持面板简洁。
+    public static String fallbackStatusForF3() {
+        if (offsetSource != 2) {
+            return null;
+        }
+        int n = Math.min(driftCount, driftCapacity);
+        // 斜率未建立(samples<2)时明确说出来, 免得用户以为补偿已生效
+        String slopeText = n < 2
+                ? "未建立(等下次标定)"
+                : String.format(Locale.ROOT, "%+.1fus/s", driftPerSecNs / 1000.0);
+        return String.format(Locale.ROOT,
+                "§6[Reflex GPU Clock] §e回退模式 §7(位数为0, 走 glFinish 标定)"
+                        + " §7| drift: §e%s §7[%d/%d] §7| 每 %ds 重标",
+                slopeText, n, driftCapacity,
+                (int) (FALLBACK_REBASE_INTERVAL_NS / 1_000_000_000L));
+    }
+
     // ===== GPU 时钟 offset 诊断 =====
     //
     // 每次重标 offset 后打一行, 说明:
@@ -722,6 +744,11 @@ public class GpuTimeCollector {
     // 诊断用: LWJGL2 分支保留, 供 ReflexScheduler 统一调用。
     public static String offsetSourceDebug() {
         return "ARB_timer_query";
+    }
+
+    // F3 面板用: LWJGL2 分支的 ARB_timer_query 不存在"位数为 0"的回退分支, 故不显示。
+    public static String fallbackStatusForF3() {
+        return null;
     }
 
     public static long offsetValueNs() {
