@@ -71,6 +71,11 @@ public class ReflexScheduler {
     private long lastDegradedWarnNs = 0L;
     private boolean cappedWarned = false;
     private long lastCappedWarnNs = 0L;
+    private boolean overflowWarned = false;
+    private long lastOverflowWarnNs = 0L;
+
+    /** 在途帧(已提交请求、结果未回)的队列上限。超过即丢最旧的, 防止驱动卡住查询时无限堆积。 */
+    private static final int MAX_IN_FLIGHT_FRAMES = 10;
     // 停车过冲的运行时自适应: parkNanos 的实际时长取决于 OS 定时器分辨率
     // (Windows 默认 15.6ms, 若 JVM 未提升分辨率, "睡 1ms"可能实睡 15ms, Oversleep 直接爆炸)。
     // 用【实测过冲】自旋阈值自适应: 过冲大就多自旋, 精度不依赖系统配置。无拍脑盐藏数。
@@ -270,19 +275,35 @@ public class ReflexScheduler {
         }
         degradedWarned = true;
         lastDegradedWarnNs = now;
+        // 文案刻意不归因到"核显": Intel UHD 实测时间戳完全正常, 把锅甩给核显会误导排查方向。
+        // 只陈述观测到的事实(哪个判据不成立), 让日志自己能定位, 不做硬件猜测。
         ReflexClient.LOGGER.warn(
-                "[Reflex] GPU 时间戳不可信, 已暂停用其对齐(游戏不受影响, 仅延迟优化降级)"
-                        + " | 连续丢弃 {} 个样本, 累计 {} | 本样本 age={}ms span={}ms"
-                        + " | 常见于核显/共享内存 GPU 或驱动未正确上报时间戳;"
-                        + " 如需彻底关闭本项, 把 config/reflex.json 的 reflexEnabled 设为 false",
+                "[Reflex] GPU 时间戳样本被判为不可信, 已忽略(游戏不受影响, 仅延迟对齐降级)"
+                        + " | 连续丢弃 {} 个, 累计 {}"
+                        + " | 本样本: age={}ms(允许 -250~1000) span={}ms(要求 >0 且 <=250)"
+                        + " | 判据不满足项会随本行一并列出, 便于反馈时定位",
                 samplesRejectedRun, dbgRejectedSamples,
                 String.format(Locale.ROOT, "%.2f", age / 1_000_000.0),
                 String.format(Locale.ROOT, "%.2f", gpuSpan / 1_000_000.0));
+        // 补充一条 INFO 打全上下文: 单靠 WARN 里的两个数不足以判断是"时钟换算错"还是"查询滞留"
+        ReflexClient.LOGGER.info(
+                "[Reflex] 采样诊断 | deque={} | estGpu={}ms | lastGpuEndAge={}ms"
+                        + " | clockOffset 每秒重标一次, 若本机时间戳可用则 dropped 应保持为 0",
+                gpuTimeCollectorDeque.size(),
+                getEstimateGpuTime() == null ? "n/a"
+                        : String.format(Locale.ROOT, "%.2f", getEstimateGpuTime() / 1_000_000.0),
+                lastFrameGpuEndTimeSystem == null ? "n/a"
+                        : String.format(Locale.ROOT, "%.2f",
+                                (System.nanoTime() - lastFrameGpuEndTimeSystem) / 1_000_000.0));
     }
 
     /**
-     * 帧内等待撞到硬上限(说明投影出的 GPU 空闲时刻离谱)时打一条 WARN, 同样带冷却。
-     * 与采样告警分开计数: 二者的成因不同(一个是样本脏, 一个是投影失真)。
+     * 帧内等待撞到硬上限时打一条 WARN, 同样带冷却。
+     *
+     * 这是比"样本被丢弃"更值得注意的信号: 它说明投影出的 GPU 空闲时刻落在未来很远,
+     * 而样本本身可能是干净的。实测(Intel UHD / RTX 4080)两者的时间戳都正常,
+     * 所以这条更可能是【投影逻辑自己算歪】而不是硬件问题 —— 因此文案里把投影的输入全打出来,
+     * 让排查者能直接看出是哪一项把 gpuFree 推远了。
      */
     private void warnSleepCapped(long sleepTimeNs) {
         long now = System.nanoTime();
@@ -292,10 +313,19 @@ public class ReflexScheduler {
         cappedWarned = true;
         lastCappedWarnNs = now;
         ReflexClient.LOGGER.warn(
-                "[Reflex] 单帧等待触顶被截断({}ms > {}ms 上限), 本帧不再继续等待"
-                        + " | 说明 GPU 空闲时刻的投影已不可信, 已按保护策略放弃本帧对齐",
+                "[Reflex] 单帧等待触顶被截断: 需要等 {}ms, 超过 {}ms 上限, 本帧放弃继续等待"
+                        + " | 已丢弃样本数={} (=0 说明样本本身干净, 问题在投影)"
+                        + " | 投影输入: estGpu={}ms lead={}ms deque={} gpuEndAge={}ms",
                 String.format(Locale.ROOT, "%.2f", sleepTimeNs / 1_000_000.0),
-                String.format(Locale.ROOT, "%.0f", MAX_SLEEP_PER_FRAME_NS / 1_000_000.0));
+                String.format(Locale.ROOT, "%.0f", MAX_SLEEP_PER_FRAME_NS / 1_000_000.0),
+                dbgRejectedSamples,
+                getEstimateGpuTime() == null ? "n/a"
+                        : String.format(Locale.ROOT, "%.2f", getEstimateGpuTime() / 1_000_000.0),
+                String.format(Locale.ROOT, "%.2f", dbgLeadTimeNs / 1_000_000.0),
+                gpuTimeCollectorDeque.size(),
+                lastFrameGpuEndTimeSystem == null ? "n/a"
+                        : String.format(Locale.ROOT, "%.2f",
+                                (now - lastFrameGpuEndTimeSystem) / 1_000_000.0));
     }
 
     public void checkCompletedQueries() {
@@ -342,13 +372,41 @@ public class ReflexScheduler {
             }
         }
 
-        // Defensive cleanup: prevent unbounded queue growth if queries are dropped
-        while (gpuTimeCollectorDeque.size() > 10) {
+        // Defensive cleanup: 查询迟迟不就绪时丢弃最旧的在途帧, 防队列无限增长。
+        // 这条路径原来是完全静默的 —— 但它恰恰是"驱动不回查询结果"的唯一证据, 必须留痕,
+        // 否则用户反馈"卡顿"时我们会误以为时间戳完全正常。
+        int droppedInFlight = 0;
+        while (gpuTimeCollectorDeque.size() > MAX_IN_FLIGHT_FRAMES) {
             GpuTimeCollector old = gpuTimeCollectorDeque.pollFirst();
             if (old != null) {
                 collectorPool.returnObject(old);
+                droppedInFlight++;
             }
         }
+        if (droppedInFlight > 0) {
+            samplesRejectedRun += droppedInFlight;
+            dbgRejectedSamples += droppedInFlight;
+            maybeWarnInFlightOverflow(droppedInFlight);
+        }
+    }
+
+    /**
+     * 在途帧超过上限被强删时的告警(带冷却)。
+     * 与采样告警区分: 采样告警是"结果回来了但不可信", 这里是"结果压根没回来",
+     * 后者更像驱动/查询池问题(例如查询槽位被复用覆盖)。
+     */
+    private void maybeWarnInFlightOverflow(int dropped) {
+        long now = System.nanoTime();
+        if (overflowWarned && (now - lastOverflowWarnNs) < DEGRADED_WARN_INTERVAL_NS) {
+            return;
+        }
+        overflowWarned = true;
+        lastOverflowWarnNs = now;
+        ReflexClient.LOGGER.warn(
+                "[Reflex] GPU 查询结果迟迟未返回, 已丢弃 {} 个在途帧(队列上限 {}), 累计丢弃 {} 个"
+                        + " | 说明 GL_QUERY_RESULT 长时间不就绪, 大概率是驱动/查询池问题而非时间戳数值问题"
+                        + " | 游戏不受影响, 但这些帧不参与 GPU 耗时估计",
+                dropped, MAX_IN_FLIGHT_FRAMES, dbgRejectedSamples);
     }
 
     // ===== 帧钩子(mixin 调用面) =====
