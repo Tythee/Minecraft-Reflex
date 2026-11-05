@@ -316,21 +316,17 @@ public class GpuTimeCollector {
     // (age 跑到 -500 万毫秒)。对齐锚点已改走"查询结果就绪时刻"(见 checkQuery),
     // 故此方法不再参与对齐, 仅保留给需要读原始 tick 的诊断场景。
     public static long getGpuToSystemOffset() {
-        long now = System.nanoTime();
-        // 只在【从未取得】或【每隔 60 秒】时重标。
-        // 关键: glFinish 回退路径会阻塞, 绝不能每秒都走 —— 否则就是每秒卡一帧。
-        // 取得一次后 offset 长期有效(GPU 与 CPU 振荡器漂移很慢), 60 秒重标足够跟上。
-        boolean neverCalibrated = (offsetSource == 0);
-        boolean due = (now - lastCalibrateNs >= 60_000_000_000L) && lastCalibrateNs != 0;
-        if (neverCalibrated || lastCalibrateNs == 0 || due) {
-            int scratch = GL32C.glGenQueries();
-            try {
-                computeGpuToSystemOffset(scratch);
-            } finally {
-                GL32C.glDeleteQueries(scratch);
-            }
-            lastCalibrateNs = now;
-            logRawTickDiagnostic(0, now);
+        // 每次调用都交给 computeGpuToSystemOffset 自己判断要不要真正重标 ——
+        // 它内部已按"快路径零阻塞 / 回退路径 120s"分别设好了节奏。
+        // 外层不再加额外门限: 否则 120s 的回退节奏会被外层的 60s 门限挡住。
+        //
+        // 代价说明: 快路径(位数为 0 以外的驱动)每次调用都会做一次 glGetInteger64v,
+        // 那是零阻塞的, 与原来每秒一次的频率同量级, 不构成负担。
+        int scratch = GL32C.glGenQueries();
+        try {
+            computeGpuToSystemOffset(scratch);
+        } finally {
+            GL32C.glDeleteQueries(scratch);
         }
         return cachedOffset;
     }
@@ -353,6 +349,22 @@ public class GpuTimeCollector {
     private static long lastFinishCalibNs = 0;
     // 按规范查到的 TIMESTAMP 计数器位数; 0 表示该 target 无有用信息(结果恒为 0)。
     private static int counterBits = -1;
+
+    // ===== 回退路径的漂移补偿 =====
+    // 只有走 glFinish 的机器(位数为 0 的驱动)才用得上, 快路径完全不受影响。
+    // 原理: 两次 glFinish 样本即可解出 offset 随时间变化的斜率, 之后按时间线性推算,
+    // 从而把"卡一帧"的重标间隔从 60s 放宽到 120s。
+    // 边界: 补偿只消除趋势, 消不掉残差(本机实测残差约 343us), 详见 computeGpuToSystemOffset 注释。
+    private static final long FALLBACK_REBASE_INTERVAL_NS = 120_000_000_000L;   // 120 秒
+    private static long driftBaseOffset = 0;   // 上一次 glFinish 标定得到的 offset 基准
+    private static long driftBaseNs = 0;       // 上述基准对应的系统时刻
+    private static double driftPerSecNs = 0.0; // 滑窗回归得到的漂移斜率(纳秒/秒)
+    // 斜率滑窗: 每次重标压入一个样本, 用窗内多点最小二乘重算斜率 => 斜率持续更新且抗噪。
+    private static final int driftCapacity = 8;
+    private static final long[] driftNs = new long[driftCapacity];
+    private static final long[] driftOffset = new long[driftCapacity];
+    private static int driftCount = 0;
+    private static long lastFastLogNs = 0;     // 快路径日志限频用的上次输出时刻
 
     // 尝试用 glGetInteger64v 读当前 GPU 时钟; 返回 0 表示该接口在本机不可用。
     private static long readGpuClockFast() {
@@ -403,31 +415,93 @@ public class GpuTimeCollector {
             tick = readGpuClockFast();
             if (tick != 0) {
                 offsetSource = 1;
-                cachedOffset = System.nanoTime() - tick;
+                long nowFast = System.nanoTime();
+                cachedOffset = nowFast - tick;
                 lastFinishCalibNs = 0;
+                driftPerSecNs = 0.0;
+                // 快路径每次调用都会重算, 日志要限频(每 10 秒最多一行), 否则刷屏
+                if (lastFastLogNs == 0 || nowFast - lastFastLogNs >= 10_000_000_000L) {
+                    lastFastLogNs = nowFast;
+                    logRawTickDiagnostic(tick, nowFast);
+                }
                 return cachedOffset;
             }
         }
-        // 位数为 0(或读出来仍是 0): 走 glQueryCounter + glFinish 回退。
-        // 该路径会阻塞, 因此: 首次必须做一次, 得到有效 offset;
-        // 之后每 60 秒最多重标一次(漂移补偿), 而不是每次调用都做。
+
+        // ===== 回退路径(位数为 0, 即 AMD 这类驱动): glQueryCounter + glFinish =====
+        //
+        // 该路径会阻塞, 所以尽量减少调用次数。办法是测出漂移斜率后按时间线性推算,
+        // 把重标间隔从 60s 放宽到 120s(每次重标卡一帧)。
+        //
+        // 斜率不是"测一次就固定"—— 每次重标都会把新的 (时间, offset) 样本压进滑窗,
+        // 再用窗内多点做最小二乘, 让斜率持续跟随。理由:
+        //   - 单看相邻两点噪声极大(几百 us 的残差平摊到 120s 仍会歪)
+        //   - GPU 电源管理会随负载改变时钟, 斜率本身会缓慢变化
+        // 窗内点数上限 8(约 16 分钟历史), 既平滑又能跟上慢漂。
         long now2 = System.nanoTime();
         boolean firstEver = (lastFinishCalibNs == 0);
-        boolean finishDue = !firstEver && (now2 - lastFinishCalibNs >= 60_000_000_000L);
+        boolean finishDue = !firstEver && (now2 - lastFinishCalibNs >= FALLBACK_REBASE_INTERVAL_NS);
+
         if (firstEver || finishDue) {
             tick = readGpuClockViaFinish(scratchQuery);
             lastFinishCalibNs = now2;
             if (tick != 0) {
                 offsetSource = 2;
-                cachedOffset = System.nanoTime() - tick;
+                long newOffset = System.nanoTime() - tick;
+                pushDriftSample(now2, newOffset);
+                driftBaseOffset = newOffset;
+                driftBaseNs = now2;
+                cachedOffset = newOffset;
+                // 每次真正重标后打一行(含当前斜率与样本数), 便于判断补偿是否正常
+                logRawTickDiagnostic(tick, now2);
                 return cachedOffset;
             }
             offsetSource = 0;
             cachedOffset = 0;
             return 0;
         }
-        // 未到重标时间: 沿用上次用 glFinish 取得的 offset
+
+        // 未到重标时间: 用基准 offset + 斜率 × 已经过的时间推算。
+        // 斜率来自滑窗回归(见 pushDriftSample), 并随每次重标持续更新。
+        cachedOffset = driftBaseOffset + (long) (driftPerSecNs * ((now2 - driftBaseNs) / 1e9));
         return cachedOffset;
+    }
+
+    // 把一次 glFinish 标定结果压入滑窗, 并用窗内全部样本重算斜率(最小二乘)。
+    // 这是"斜率持续更新"的实现: 每次重标都会调用, 而不是只在第二次调用时算一次。
+    private static void pushDriftSample(long ns, long offset) {
+        int slot = driftCount % driftCapacity;
+        driftNs[slot] = ns;
+        driftOffset[slot] = offset;
+        driftCount++;
+
+        int n = Math.min(driftCount, driftCapacity);
+        if (n < 2) {
+            return;
+        }
+        // 最小二乘: slope = Σ(t-t̄)(o-ō) / Σ(t-t̄)²
+        double meanT = 0, meanO = 0;
+        for (int i = 0; i < n; i++) {
+            meanT += driftNs[i];
+            meanO += driftOffset[i];
+        }
+        meanT /= n;
+        meanO /= n;
+        double num = 0, den = 0;
+        for (int i = 0; i < n; i++) {
+            double dt = driftNs[i] - meanT;
+            num += dt * (driftOffset[i] - meanO);
+            den += dt * dt;
+        }
+        if (den <= 0) {
+            return;
+        }
+        // den 单位是 ns², num 是 ns·ns => 得到的单位是 ns/ns, 再乘 1e9 换成 ns/s
+        double slopePerSec = num / den * 1e9;
+        // 合理区间: ±500 us/s(±500ppm)。超出多半是样本污染, 保留旧值。
+        if (Math.abs(slopePerSec) <= 500_000.0) {
+            driftPerSecNs = slopePerSec;
+        }
     }
 
     // 诊断用: offset 的来源。
@@ -455,14 +529,30 @@ public class GpuTimeCollector {
         if (!ModConfig.INSTANCE.isEnableDiagnosticLogging()) {
             return;
         }
-        LOGGER.info("[Reflex GPUOffset] source={} | counterBits={} | offset={}ms ({}) | gpuTick={} nowNs={} | 换算校验: gpuTick+offset={} vs now={} 差={}us",
+        // 换算校验只在拿到真实 GPU tick 时有意义: offset 的定义就是 now - gpuTick,
+        // 所以 gpuTick + offset 必然等于 now, 这一步实际是自检(差应≈0)。
+        // rawTick 为 0 表示本次没抓到 tick(例如走了快路径但只记 offset), 此时标 n/a,
+        // 不要打出 0 + offset 这种无意义数字误导排查。
+        String verify;
+        String gpuTickText;
+        if (rawTick != 0) {
+            gpuTickText = String.valueOf(rawTick);
+            verify = String.format(Locale.ROOT,
+                    "%d vs %d 差=%.1fus", rawTick + cachedOffset, now,
+                    Math.abs(rawTick + cachedOffset - now) / 1000.0);
+        } else {
+            gpuTickText = "n/a";
+            verify = "n/a(本次未捕获 tick)";
+        }
+        LOGGER.info("[Reflex GPUOffset] source={} | counterBits={} | offset={}ms | gpuTick={} nowNs={}"
+                        + " | 校验:{} | drift{slope={}us/s samples={}}",
                 offsetSourceDebug(),
                 counterBits < 0 ? "query-failed" : (counterBits + (counterBits == 0 ? "(规范:无有用信息)" : "")),
                 String.format(Locale.ROOT, "%.3f", cachedOffset / 1_000_000.0),
-                cachedOffset,
-                rawTick, now,
-                rawTick + cachedOffset, now,
-                String.format(Locale.ROOT, "%.1f", Math.abs(rawTick + cachedOffset - now) / 1000.0));
+                gpuTickText, now,
+                verify,
+                String.format(Locale.ROOT, "%+.3f", driftPerSecNs / 1000.0),
+                Math.min(driftCount, driftCapacity));
     }
 
     public GpuTimeCollector() {
