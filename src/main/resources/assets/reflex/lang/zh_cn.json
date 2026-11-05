@@ -1,0 +1,19 @@
+{
+  "reflex.config.title": "Reflex AntiLag 设置",
+  "reflex.config.category.general": "常规设置",
+
+  "reflex.config.reflexEnabled": "启用 Reflex",
+  "reflex.config.reflexEnabled.tooltip": "开启或关闭基于 Reflex 原理的帧对齐低延迟调度",
+
+  "reflex.config.timelineDiagram": "时序流程图展示 (Timeline Diagram)",
+  "reflex.config.timelineDiagram.tooltip": "在 F3 调试面板中以多行甘特图逐帧展示各标记的实测位置与对齐质量",
+
+  "reflex.config.showLatencyMetrics": "显示实时延迟指标 (Reflex Metrics)",
+  "reflex.config.showLatencyMetrics.tooltip": "在 F3 调试面板中显示 PC 总延迟、Sleep 时长、对齐误差与各标记区间的实测耗时",
+
+  "reflex.config.enableDiagnosticLogging": "启用诊断日志 (Diagnostic Logging)",
+  "reflex.config.enableDiagnosticLogging.tooltip": "每秒向游戏控制台输出 Summary 总览与 Internals 休眠决策全过程; GPU 时间戳就绪后另加 Timestamps 逐标记时刻（开发环境默认开启，生产环境默认关闭）",
+
+  "reflex.config.manualSleepOffsetMs": "手动休眠偏置 (毫秒)",
+  "reflex.config.manualSleepOffsetMs.tooltip": "在算出的休眠时长上叠加手动偏置：正数推迟唤醒，负数提前唤醒（提前量以完全不休眠为下限）"
+}

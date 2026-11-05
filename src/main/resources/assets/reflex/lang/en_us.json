@@ -1,0 +1,19 @@
+{
+  "reflex.config.title": "Reflex AntiLag Settings",
+  "reflex.config.category.general": "General",
+
+  "reflex.config.reflexEnabled": "Enable Reflex",
+  "reflex.config.reflexEnabled.tooltip": "Turn Reflex-style frame-alignment low-latency scheduling on or off.",
+
+  "reflex.config.timelineDiagram": "Timeline Diagram",
+  "reflex.config.timelineDiagram.tooltip": "Show a per-frame Gantt chart of marker positions and alignment quality in the F3 debug overlay.",
+
+  "reflex.config.showLatencyMetrics": "Show Live Latency Metrics",
+  "reflex.config.showLatencyMetrics.tooltip": "Show total PC latency, sleep duration, alignment error and per-marker timings in the F3 debug overlay.",
+
+  "reflex.config.enableDiagnosticLogging": "Diagnostic Logging",
+  "reflex.config.enableDiagnosticLogging.tooltip": "Log a Summary and the Internals sleep-decision trace once per second. Once GPU timestamps are ready, a per-marker Timestamps line is added too. (On by default in a dev environment, off in production.)",
+
+  "reflex.config.manualSleepOffsetMs": "Manual Sleep Offset (ms)",
+  "reflex.config.manualSleepOffsetMs.tooltip": "Add a manual bias to the computed sleep duration: positive wakes later, negative wakes earlier (limited by never sleeping at all)."
+}

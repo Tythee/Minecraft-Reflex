@@ -8,6 +8,27 @@ import net.minecraft.network.chat.Component;
 
 public class ConfigScreen {
 
+    /**
+     * 取本地化文本, 但以 String 形态返回。
+     *
+     * 只有 1.16+ 的 Cloth Config 才接受 Component; 1.14/1.15 的 2.x 只收 String。
+     * 所以这里统一产出 String, 由 label()/tooltip() 按版本决定要不要再包成 Component。
+     *
+     * 翻译键的解析方式也分版本:
+     *   - 1.19+ : Component.translatable(key).getString()  (getString 在 1.19 才有)
+     *   - 1.16~1.18: new TranslatableComponent(key).getString()  (1.18 及更早有 getString)
+     *   - 1.14/1.15: I18n.exists/get 都是 String 通道, 直接用
+     */
+    private static String raw(String key) {
+        //? if gte_1_19 {
+        return Component.translatable(key).getString();
+        //?} elif gte_1_16 {
+        /*return new net.minecraft.network.chat.TranslatableComponent(key).getString();
+        *///?} else {
+        /*return net.minecraft.client.resources.language.I18n.get(key);
+        *///?}
+    }
+
     /** 构造纯文本 Component: 1.19 起才有 Component.literal, 更早只有 TextComponent。 */
     private static Component text(String literal) {
         //? if lt_1_19 {
@@ -23,87 +44,87 @@ public class ConfigScreen {
      * 不必把整个界面按版本复制两份 (复制出来的两份迟早会改歪一份)。
      */
     @SuppressWarnings("unchecked")
-    private static <T> T label(String literal) {
+    private static <T> T label(String key) {
         //? if !gte_1_16 {
-        /*return (T) literal;
+        /*return (T) raw(key);
         *///?} else {
-        return (T) text(literal);
+        return (T) text(raw(key));
         //?}
     }
 
     public static Screen create(Screen parent) {
         ConfigBuilder builder = ConfigBuilder.create()
                 .setParentScreen(parent)
-                .setTitle(label("Reflex AntiLag 设置"));
+                .setTitle(label("reflex.config.title"));
 
         builder.setSavingRunnable(ModConfig::save);
 
-        ConfigCategory generalCategory = builder.getOrCreateCategory(label("常规设置"));
+        ConfigCategory generalCategory = builder.getOrCreateCategory(label("reflex.config.category.general"));
         ConfigEntryBuilder entryBuilder = builder.entryBuilder();
 
         generalCategory.addEntry(
                 entryBuilder.startBooleanToggle(
-                                label("启用 Reflex"),
+                                label("reflex.config.reflexEnabled"),
                                 ModConfig.INSTANCE.isReflexEnabled())
                         .setDefaultValue(true)
                         //? if !gte_1_16 {
-                        /*.setTooltip("开启或关闭基于 Reflex 原理的帧对齐低延迟调度")
+                        /*.setTooltip(raw("reflex.config.reflexEnabled.tooltip"))
                         *///?} else {
-                        .setTooltip(text("开启或关闭基于 Reflex 原理的帧对齐低延迟调度"))
+                        .setTooltip(text(raw("reflex.config.reflexEnabled.tooltip")))
                         //?}
                         .setSaveConsumer(ModConfig.INSTANCE::setReflexEnabled)
                         .build());
 
         generalCategory.addEntry(
                 entryBuilder.startBooleanToggle(
-                                label("时序流程图展示 (Timeline Diagram)"),
+                                label("reflex.config.timelineDiagram"),
                                 ModConfig.INSTANCE.isTimelineDiagram())
                         .setDefaultValue(true)
                         //? if !gte_1_16 {
-                        /*.setTooltip("在 F3 调试面板中以多行甘特图逐帧展示各标记的实测位置与对齐质量")
+                        /*.setTooltip(raw("reflex.config.timelineDiagram.tooltip"))
                         *///?} else {
-                        .setTooltip(text("在 F3 调试面板中以多行甘特图逐帧展示各标记的实测位置与对齐质量"))
+                        .setTooltip(text(raw("reflex.config.timelineDiagram.tooltip")))
                         //?}
                         .setSaveConsumer(ModConfig.INSTANCE::setTimelineDiagram)
                         .build());
 
         generalCategory.addEntry(
                 entryBuilder.startBooleanToggle(
-                                label("显示实时延迟指标 (Reflex Metrics)"),
+                                label("reflex.config.showLatencyMetrics"),
                                 ModConfig.INSTANCE.isShowLatencyMetrics())
                         .setDefaultValue(true)
                         //? if !gte_1_16 {
-                        /*.setTooltip("在 F3 调试面板中显示 PC 总延迟、Sleep 时长、对齐误差与各标记区间的实测耗时")
+                        /*.setTooltip(raw("reflex.config.showLatencyMetrics.tooltip"))
                         *///?} else {
-                        .setTooltip(text("在 F3 调试面板中显示 PC 总延迟、Sleep 时长、对齐误差与各标记区间的实测耗时"))
+                        .setTooltip(text(raw("reflex.config.showLatencyMetrics.tooltip")))
                         //?}
                         .setSaveConsumer(ModConfig.INSTANCE::setShowLatencyMetrics)
                         .build());
 
         generalCategory.addEntry(
                 entryBuilder.startBooleanToggle(
-                                label("启用诊断日志 (Diagnostic Logging)"),
+                                label("reflex.config.enableDiagnosticLogging"),
                                 ModConfig.INSTANCE.isEnableDiagnosticLogging())
                         .setDefaultValue(ModConfig.isDevEnvironment())
                         //? if !gte_1_16 {
-                        /*.setTooltip("每秒向游戏控制台输出 Summary 总览与 Internals 休眠决策全过程; GPU 时间戳就绪后另加 Timestamps 逐标记时刻（开发环境默认开启，生产环境默认关闭）")
+                        /*.setTooltip(raw("reflex.config.enableDiagnosticLogging.tooltip"))
                         *///?} else {
-                        .setTooltip(text("每秒向游戏控制台输出 Summary 总览与 Internals 休眠决策全过程; GPU 时间戳就绪后另加 Timestamps 逐标记时刻（开发环境默认开启，生产环境默认关闭）"))
+                        .setTooltip(text(raw("reflex.config.enableDiagnosticLogging.tooltip")))
                         //?}
                         .setSaveConsumer(ModConfig.INSTANCE::setEnableDiagnosticLogging)
                         .build());
 
         generalCategory.addEntry(
                 entryBuilder.startDoubleField(
-                                label("手动休眠偏置 (毫秒)"),
+                                label("reflex.config.manualSleepOffsetMs"),
                                 ModConfig.INSTANCE.getManualSleepOffsetMs())
                         .setDefaultValue(0.0d)
                         .setMin(-5.0d)
                         .setMax(5.0d)
                         //? if !gte_1_16 {
-                        /*.setTooltip("在算出的休眠时长上叠加手动偏置：正数推迟唤醒，负数提前唤醒（提前量以完全不休眠为下限）")
+                        /*.setTooltip(raw("reflex.config.manualSleepOffsetMs.tooltip"))
                         *///?} else {
-                        .setTooltip(text("在算出的休眠时长上叠加手动偏置：正数推迟唤醒，负数提前唤醒（提前量以完全不休眠为下限）"))
+                        .setTooltip(text(raw("reflex.config.manualSleepOffsetMs.tooltip")))
                         //?}
                         .setSaveConsumer(ModConfig.INSTANCE::setManualSleepOffsetMs)
                         .build());
