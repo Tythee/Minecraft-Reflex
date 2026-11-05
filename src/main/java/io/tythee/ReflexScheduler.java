@@ -60,6 +60,17 @@ public class ReflexScheduler {
 
     /** 被健全性过滤丢弃的 GPU 样本计数(诊断用: 非 0 说明该机器的时间戳不可信)。 */
     private long dbgRejectedSamples = 0L;
+
+    // ---- GPU 时间戳不可用的告警状态(见 maybeWarnGpuSampling) ----
+    /** 连续丢弃到这个数量才告警一次: 偶发一两帧不可信是正常的, 不必打扰用户。 */
+    private static final int DEGRADED_REJECT_THRESHOLD = 60;
+    /** 两次告警之间的最小间隔, 防止长时间不可用时刷屏。 */
+    private static final long DEGRADED_WARN_INTERVAL_NS = 30_000_000_000L;
+    private long samplesRejectedRun = 0L;   // 本轮连续丢弃数(恢复时清零)
+    private boolean degradedWarned = false;
+    private long lastDegradedWarnNs = 0L;
+    private boolean cappedWarned = false;
+    private long lastCappedWarnNs = 0L;
     // 停车过冲的运行时自适应: parkNanos 的实际时长取决于 OS 定时器分辨率
     // (Windows 默认 15.6ms, 若 JVM 未提升分辨率, "睡 1ms"可能实睡 15ms, Oversleep 直接爆炸)。
     // 用【实测过冲】自旋阈值自适应: 过冲大就多自旋, 精度不依赖系统配置。无拍脑盐藏数。
@@ -239,6 +250,54 @@ public class ReflexScheduler {
                 projErrStat.isInit() ? ms((long) projErrStat.sigma()) : "n/a");
     }
 
+    /**
+     * GPU 采样持续不可信时打一条 WARN。
+     *
+     * 为什么是 WARN 而不是 ERROR: 走到这里说明护栏已经生效——样本被丢弃、锚点不被污染、
+     * 帧照常渲染, 只是调度退化为纯 CPU 侧推理(延迟优化打折)。这不是故障, 是降级,
+     * 用 ERROR 会让用户以为 mod 坏了。但也不能静默: 用户只会觉得"还是有点卡"而无从反馈。
+     *
+     * 冷却策略: 连续丢满 DEGRADED_REJECT_THRESHOLD 个才告警, 且两条之间至少隔 30s;
+     * 恢复可用时由调用方补一条 INFO, 让日志能自证故障区间。
+     */
+    private void maybeWarnGpuSampling(GpuTimeCollector col, long age, long gpuSpan) {
+        if (samplesRejectedRun < DEGRADED_REJECT_THRESHOLD) {
+            return;
+        }
+        long now = System.nanoTime();
+        if (degradedWarned && (now - lastDegradedWarnNs) < DEGRADED_WARN_INTERVAL_NS) {
+            return;
+        }
+        degradedWarned = true;
+        lastDegradedWarnNs = now;
+        ReflexClient.LOGGER.warn(
+                "[Reflex] GPU 时间戳不可信, 已暂停用其对齐(游戏不受影响, 仅延迟优化降级)"
+                        + " | 连续丢弃 {} 个样本, 累计 {} | 本样本 age={}ms span={}ms"
+                        + " | 常见于核显/共享内存 GPU 或驱动未正确上报时间戳;"
+                        + " 如需彻底关闭本项, 把 config/reflex.json 的 reflexEnabled 设为 false",
+                samplesRejectedRun, dbgRejectedSamples,
+                String.format(Locale.ROOT, "%.2f", age / 1_000_000.0),
+                String.format(Locale.ROOT, "%.2f", gpuSpan / 1_000_000.0));
+    }
+
+    /**
+     * 帧内等待撞到硬上限(说明投影出的 GPU 空闲时刻离谱)时打一条 WARN, 同样带冷却。
+     * 与采样告警分开计数: 二者的成因不同(一个是样本脏, 一个是投影失真)。
+     */
+    private void warnSleepCapped(long sleepTimeNs) {
+        long now = System.nanoTime();
+        if (cappedWarned && (now - lastCappedWarnNs) < DEGRADED_WARN_INTERVAL_NS) {
+            return;
+        }
+        cappedWarned = true;
+        lastCappedWarnNs = now;
+        ReflexClient.LOGGER.warn(
+                "[Reflex] 单帧等待触顶被截断({}ms > {}ms 上限), 本帧不再继续等待"
+                        + " | 说明 GPU 空闲时刻的投影已不可信, 已按保护策略放弃本帧对齐",
+                String.format(Locale.ROOT, "%.2f", sleepTimeNs / 1_000_000.0),
+                String.format(Locale.ROOT, "%.0f", MAX_SLEEP_PER_FRAME_NS / 1_000_000.0));
+    }
+
     public void checkCompletedQueries() {
         Iterator<GpuTimeCollector> iterator = gpuTimeCollectorDeque.iterator();
         long nowForSanity = System.nanoTime();
@@ -261,8 +320,18 @@ public class ReflexScheduler {
                             && gpuSpan <= MAX_SLEEP_PER_FRAME_NS;
                     if (plausible) {
                         processCompletedFrame(col);
+                        // 从"持续丢样本"恢复到正常: 补一条 INFO, 让日志能自证故障已结束
+                        if (samplesRejectedRun >= DEGRADED_REJECT_THRESHOLD && degradedWarned) {
+                            degradedWarned = false;
+                            ReflexClient.LOGGER.info(
+                                    "[Reflex] GPU 时间戳恢复正常: 累计丢弃 {} 个样本后重新可用, 调度恢复对齐",
+                                    samplesRejectedRun);
+                            samplesRejectedRun = 0L;
+                        }
                     } else {
                         dbgRejectedSamples++;
+                        samplesRejectedRun++;
+                        maybeWarnGpuSampling(col, age, gpuSpan);
                     }
                     iterator.remove();
                     collectorPool.returnObject(col);
@@ -581,6 +650,7 @@ public class ReflexScheduler {
             // 超时保护: 估计链不可信时(核显/时间戳异常)宁可不再睡, 也不能把渲染线程钉死在这里。
             if (System.nanoTime() >= sleepDeadline) {
                 dbgSleepReason = "capped";
+                warnSleepCapped(MAX_SLEEP_PER_FRAME_NS);
                 break;
             }
 
@@ -591,6 +661,8 @@ public class ReflexScheduler {
             // 目标再大也不越过本帧截止时刻
             long remainingNs = sleepDeadline - System.nanoTime();
             if (sleepTime > remainingNs) {
+                // 投影出的等待远超一帧量级: 打一条带冷却的 WARN, 然后本帧到此为止
+                warnSleepCapped(sleepTime);
                 sleepTime = remainingNs;
             }
             if (sleepTime <= 0) {
