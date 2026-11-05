@@ -233,7 +233,7 @@ public class ReflexScheduler {
                 "[Reflex Internals] cfg{%s} | res:%s | est={gpu:%s cpu:%s sim:%s sub:%s}ms | deque:%d gpuEndAge:%sms"
                         + " | align{err:%s lead:%s gpuFree:%s}"
                         + " | sleep{estFinishNow:%s -> sleep:%s [%s]}"
-                        + " | deadband{os:%s}ms | gpuSample{dropped:%d} | projErr{%s mean:%s+/-%sms}",
+                        + " | deadband{os:%s}ms | gpuSample{dropped:%d tickScale:%s} | projErr{%s mean:%s+/-%sms}",
                 ModConfig.INSTANCE.toShortLogString(),
                 frameBufferSize(),
                 estGpu != null ? ms(estGpu) : "n/a",
@@ -250,6 +250,7 @@ public class ReflexScheduler {
                 dbgSleepReason,
                 ms(dbgOversleepDeadbandNs),
                 dbgRejectedSamples,
+                GpuTimeCollector.tickScaleDebug(),
                 dbgProjErrValid ? msSigned(dbgProjErrNs) : "n/a",
                 projErrStat.isInit() ? msSigned((long) projErrStat.mean()) : "n/a",
                 projErrStat.isInit() ? ms((long) projErrStat.sigma()) : "n/a");
