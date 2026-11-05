@@ -4,7 +4,6 @@ import io.tythee.config.ModConfig;
 import static io.tythee.ReflexClient.LOGGER;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
@@ -222,7 +221,19 @@ public class ReflexMetrics {
 
     public synchronized List<String> getMetricsLines() {
         if (!ModConfig.INSTANCE.isTimelineDiagram()) {
-            return Collections.singletonList(getMetricsString());
+            // 即使关闭时间轴, 异常与回退状态也必须显示 —— 它们是"出问题时才出现"的提示,
+            // 不应该因为用户关了甘特图就看不到。
+            List<String> single = new ArrayList<>(3);
+            single.add(getMetricsString());
+            String abn = ReflexClient.getScheduler().getAbnormalStatusForF3();
+            if (abn != null) {
+                single.add(abn);
+            }
+            String fb = GpuTimeCollector.fallbackStatusForF3();
+            if (fb != null) {
+                single.add(fb);
+            }
+            return single;
         }
 
         List<String> list = new ArrayList<>();
@@ -235,6 +246,14 @@ public class ReflexMetrics {
         list.add(String.format(Locale.ROOT,
                 "§6[Reflex Pipeline] %sPC: %.1fms §7(Sleep: §e%.1fms§7 | %sAlignErr: %s§7 | %s§7)",
                 pcColor, smoothPcMs, smoothSleepMs, alignColor, alignErrText("%+.1fms"), status));
+
+        // 异常状态行: 有任何 WARN 级别的异常时显示。
+        // 放在最前面, 因为这是用户最需要立刻看到的信息 —— 日志里的 WARN 玩家看不到,
+        // 面板上显示出来, 截图反馈时就能直接带上。
+        String abnormalLine = ReflexClient.getScheduler().getAbnormalStatusForF3();
+        if (abnormalLine != null) {
+            list.add(abnormalLine);
+        }
 
         // 回退状态行: 仅当 GPU 时钟不能直接读(位数为 0, 如 AMD APU)时显示。
         // 这一段很重要: 走回退意味着 offset 靠 glFinish 标定, 且用漂移补偿外推,

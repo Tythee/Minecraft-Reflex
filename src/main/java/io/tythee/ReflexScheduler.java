@@ -74,6 +74,57 @@ public class ReflexScheduler {
     private boolean overflowWarned = false;
     private long lastOverflowWarnNs = 0L;
 
+    // ---- F3 用的"当前是否处于异常状态"(与上面的日志冷却状态分开) ----
+    // 日志有节流, 但面板要反映【此刻】的状态, 所以单独记录最近一次异常的时刻,
+    // 超过 STALE 窗口视为已恢复正常, 面板不再显示。
+    private static final long ABNORMAL_STALE_NS = 10_000_000_000L;   // 10 秒无新异常即视为恢复
+    private long lastDegradedAtNs = 0L;    // 最近一次丢弃 GPU 样本
+    private long lastCappedAtNs = 0L;      // 最近一次等待撞上限
+    private long lastAnchorAtNs = 0L;      // 最近一次锚点可疑
+    private long lastOverflowAtNs = 0L;    // 最近一次在途帧溢出
+
+    /**
+     * 供 F3 面板调用: 返回当前异常状态的一行描述; 一切正常时返回 null。
+     *
+     * 为什么要显示: 这些异常会写 WARN 到日志, 但玩家在游戏里看不到日志。
+     * 面板上直接显示, 用户截图反馈时就能带上关键信息, 不必再去翻文件。
+     */
+    public String getAbnormalStatusForF3() {
+        long now = System.nanoTime();
+        StringBuilder sb = new StringBuilder();
+        if (now - lastAnchorAtNs <= ABNORMAL_STALE_NS) {
+            appendStatus(sb, "§c锚点可疑");
+        }
+        if (now - lastCappedAtNs <= ABNORMAL_STALE_NS) {
+            appendStatus(sb, "§c等待被截断");
+        }
+        if (now - lastDegradedAtNs <= ABNORMAL_STALE_NS) {
+            appendStatus(sb, String.format(Locale.ROOT, "§cGPU样本丢弃(%d)", dbgRejectedSamples));
+        }
+        if (now - lastOverflowAtNs <= ABNORMAL_STALE_NS) {
+            appendStatus(sb, "§c查询滞留");
+        }
+        if (sb.length() == 0) {
+            return null;
+        }
+        return "§6[Reflex Status] " + sb + " §7| 详见日志中的 [Reflex] WARN 行";
+    }
+
+    private static void appendStatus(StringBuilder sb, String text) {
+        if (sb.length() > 0) {
+            sb.append(" §7| ");
+        }
+        sb.append(text);
+    }
+
+    /** 全部状态清零(供切换配置或复位时使用; 目前仅在诊断场景需要)。 */
+    public void clearAbnormalStatus() {
+        lastDegradedAtNs = 0L;
+        lastCappedAtNs = 0L;
+        lastAnchorAtNs = 0L;
+        lastOverflowAtNs = 0L;
+    }
+
     /** 在途帧(已提交请求、结果未回)的队列上限。超过即丢最旧的, 防止驱动卡住查询时无限堆积。 */
     private static final int MAX_IN_FLIGHT_FRAMES = 10;
     // 停车过冲的运行时自适应: parkNanos 的实际时长取决于 OS 定时器分辨率
@@ -271,6 +322,8 @@ public class ReflexScheduler {
      */
     private void maybeWarnGpuSampling(GpuTimeCollector col, long age, long gpuSpan) {
         long now = System.nanoTime();
+        // 面板状态必须先记 —— 即使下面的日志被节流跳过, F3 也要能反映"此刻异常"
+        lastDegradedAtNs = now;
         // 只做 1 秒节流(防刷屏), 不做"丢满 N 个才报"的延迟暴露
         if (degradedWarned && (now - lastDegradedWarnNs) < 1_000_000_000L) {
             return;
@@ -312,6 +365,7 @@ public class ReflexScheduler {
      */
     private void warnAnchorSuspect(long gpuFreeAheadNs, long leadNs) {
         long now = System.nanoTime();
+        lastAnchorAtNs = now;   // 面板状态优先于日志节流
         if (anchorWarned && (now - lastAnchorWarnNs) < 1_000_000_000L) {
             return;
         }
@@ -334,6 +388,7 @@ public class ReflexScheduler {
 
     private void warnSleepCapped(long sleepTimeNs) {
         long now = System.nanoTime();
+        lastCappedAtNs = now;   // 面板状态优先于日志节流
         // 同样只做 1 秒节流(防刷屏), 不在"是否报警"上做任何延迟或抑制
         if (cappedWarned && (now - lastCappedWarnNs) < 1_000_000_000L) {
             return;
@@ -425,6 +480,7 @@ public class ReflexScheduler {
      */
     private void maybeWarnInFlightOverflow(int dropped) {
         long now = System.nanoTime();
+        lastOverflowAtNs = now;   // 面板状态优先于日志节流
         if (overflowWarned && (now - lastOverflowWarnNs) < 1_000_000_000L) {
             return;
         }
