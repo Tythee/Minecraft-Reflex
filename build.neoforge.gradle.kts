@@ -86,7 +86,10 @@ tasks {
             )
         }
 
+        // mcmod.info 是 Forge 1.12.2 及更早的元数据, 其它 loader 不能带
+        // (否则会被原样打进 jar, 留下未展开的 ${version} 字面量)
         exclude("fabric.mod.json")
+        exclude("mcmod.info")
     }
 
     named("createMinecraftArtifacts") {
