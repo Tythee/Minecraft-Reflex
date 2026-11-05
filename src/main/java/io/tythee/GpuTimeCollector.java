@@ -351,12 +351,37 @@ public class GpuTimeCollector {
     private static long offsetSource = 0;   // 0=未取得 1=glGetInteger64v 2=glFinish 回退
     // 上次走 glFinish 回退的时刻; 0 表示尚未走过。用于限制阻塞路径的频率。
     private static long lastFinishCalibNs = 0;
+    // 按规范查到的 TIMESTAMP 计数器位数; 0 表示该 target 无有用信息(结果恒为 0)。
+    private static int counterBits = -1;
 
     // 尝试用 glGetInteger64v 读当前 GPU 时钟; 返回 0 表示该接口在本机不可用。
     private static long readGpuClockFast() {
         long[] t = new long[1];
         GL33C.glGetInteger64v(GL33C.GL_TIMESTAMP, t);
         return t[0];
+    }
+
+    // 按规范查询 TIMESTAMP target 的计数器位数。
+    //
+    // ARB_timer_query 规范原文:
+    //   "If <pname> is QUERY_COUNTER_BITS, the implementation-dependent number of bits used to
+    //    hold the query result for <target> will be placed in <params>. The number of query
+    //    counter bits may be zero, in which case the counter contains no useful information."
+    //   "For timer queries (TIME_ELAPSED and TIMESTAMP), if the number of bits is non-zero,
+    //    the minimum number of bits allowed is 30."
+    //   "If the number of query counter bits for target is zero, then the result is returned
+    //    as a single integer with the value zero."
+    //
+    // 也就是说: 位数为 0 => 结果必然恒为 0, 这是驱动【合规】的行为, 不是 bug。
+    // 因此这里按规范先问能力, 而不是靠"读出来是 0 就猜它坏了"。
+    private static int queryTimestampCounterBits() {
+        try {
+            int[] bits = new int[1];
+            GL33C.glGetQueryiv(GL33C.GL_TIMESTAMP, GL33C.GL_QUERY_COUNTER_BITS, bits);
+            return bits[0];
+        } catch (Throwable t) {
+            return -1;   // 查询本身失败(极老驱动/上下文异常), 按不可用处理
+        }
     }
 
     // 回退路径: 打桩 + glFinish + 读回, 拿到一个精确的 GPU 时刻(会阻塞到 GPU 执行完)。
@@ -369,14 +394,22 @@ public class GpuTimeCollector {
     // 计算并缓存 GPU→系统时钟的 offset。
     // 返回值 0 表示两条路都失败(本机无法取得 GPU 时钟), 此时调用方应放弃 GPU 对齐。
     private static long computeGpuToSystemOffset(int scratchQuery) {
-        long tick = readGpuClockFast();
-        if (tick != 0) {
-            offsetSource = 1;
-            cachedOffset = System.nanoTime() - tick;
-            lastFinishCalibNs = 0;
-            return cachedOffset;
+        // 先按规范问能力: 位数为 0 表示该 target "contains no useful information",
+        // 此时任何读取都必然返回 0, 不必浪费一次调用去试。
+        counterBits = queryTimestampCounterBits();
+
+        long tick = 0;
+        if (counterBits > 0) {
+            tick = readGpuClockFast();
+            if (tick != 0) {
+                offsetSource = 1;
+                cachedOffset = System.nanoTime() - tick;
+                lastFinishCalibNs = 0;
+                return cachedOffset;
+            }
         }
-        // 首选接口不可用。该路径会阻塞, 因此: 首次必须做一次, 得到有效 offset;
+        // 位数为 0(或读出来仍是 0): 走 glQueryCounter + glFinish 回退。
+        // 该路径会阻塞, 因此: 首次必须做一次, 得到有效 offset;
         // 之后每 60 秒最多重标一次(漂移补偿), 而不是每次调用都做。
         long now2 = System.nanoTime();
         boolean firstEver = (lastFinishCalibNs == 0);
@@ -422,8 +455,9 @@ public class GpuTimeCollector {
         if (!ModConfig.INSTANCE.isEnableDiagnosticLogging()) {
             return;
         }
-        LOGGER.info("[Reflex GPUOffset] source={} | offset={}ms ({}) | gpuTick={} nowNs={} | 换算校验: gpuTick+offset={} vs now={} 差={}us",
+        LOGGER.info("[Reflex GPUOffset] source={} | counterBits={} | offset={}ms ({}) | gpuTick={} nowNs={} | 换算校验: gpuTick+offset={} vs now={} 差={}us",
                 offsetSourceDebug(),
+                counterBits < 0 ? "query-failed" : (counterBits + (counterBits == 0 ? "(规范:无有用信息)" : "")),
                 String.format(Locale.ROOT, "%.3f", cachedOffset / 1_000_000.0),
                 cachedOffset,
                 rawTick, now,
