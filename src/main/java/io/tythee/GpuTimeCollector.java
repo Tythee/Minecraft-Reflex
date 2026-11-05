@@ -325,7 +325,7 @@ public class GpuTimeCollector {
         // 它内部已按"快路径零阻塞 / 回退路径 120s"分别设好了节奏。
         // 外层不再加额外门限: 否则 120s 的回退节奏会被外层的 60s 门限挡住。
         //
-        // 代价说明: 快路径(位数为 0 以外的驱动)每次调用都会做一次 glGetInteger64v,
+        // 代价说明: 快路径(glGetInteger64v 可用的驱动)每次调用都会做一次读取,
         // 那是零阻塞的, 与原来每秒一次的频率同量级, 不构成负担。
         int scratch = GL32C.glGenQueries();
         try {
@@ -352,11 +352,12 @@ public class GpuTimeCollector {
     private static long offsetSource = 0;   // 0=未取得 1=glGetInteger64v 2=glFinish 回退
     // 上次走 glFinish 回退的时刻; 0 表示尚未走过。用于限制阻塞路径的频率。
     private static long lastFinishCalibNs = 0;
-    // 按规范查到的 TIMESTAMP 计数器位数; 0 表示该 target 无有用信息(结果恒为 0)。
+    // 按规范查到的 TIMESTAMP 计数器位数。仅作诊断: 实测存在"报 64 位但恒读回 0"的驱动,
+    // 所以它不能当可用性判据, 见 queryTimestampCounterBits 的说明。
     private static int counterBits = -1;
 
     // ===== 回退路径的漂移补偿 =====
-    // 只有走 glFinish 的机器(位数为 0 的驱动)才用得上, 快路径完全不受影响。
+    // 只有走 glFinish 回退的机器(glGetInteger64v 读回 0)才用得上, 快路径完全不受影响。
     // 原理: 两次 glFinish 样本即可解出 offset 随时间变化的斜率, 之后按时间线性推算,
     // 从而把"卡一帧"的重标间隔从 60s 放宽到 120s。
     // 边界: 补偿只消除趋势, 消不掉残差(本机实测残差约 343us), 详见 computeGpuToSystemOffset 注释。
@@ -378,26 +379,31 @@ public class GpuTimeCollector {
         return t[0];
     }
 
-    // 按规范查询 TIMESTAMP target 的计数器位数。
+    // 查询 TIMESTAMP target 的计数器位数(诊断用, 帮助判断该驱动属于哪种情况)。
     //
-    // ARB_timer_query 规范原文:
-    //   "If <pname> is QUERY_COUNTER_BITS, the implementation-dependent number of bits used to
-    //    hold the query result for <target> will be placed in <params>. The number of query
-    //    counter bits may be zero, in which case the counter contains no useful information."
-    //   "For timer queries (TIME_ELAPSED and TIMESTAMP), if the number of bits is non-zero,
-    //    the minimum number of bits allowed is 30."
+    // ARB_timer_query 规范:
+    //   "The number of query counter bits may be zero, in which case the counter contains
+    //    no useful information."
     //   "If the number of query counter bits for target is zero, then the result is returned
     //    as a single integer with the value zero."
+    //   "For timer queries (TIME_ELAPSED and TIMESTAMP), if the number of bits is non-zero,
+    //    the minimum number of bits allowed is 30."
     //
-    // 也就是说: 位数为 0 => 结果必然恒为 0, 这是驱动【合规】的行为, 不是 bug。
-    // 因此这里按规范先问能力, 而不是靠"读出来是 0 就猜它坏了"。
+    // 实测更正(2026-11, 用户 #22 用自己的诊断 mod 测得):
+    //   该 AMD 驱动报 QUERY_COUNTER_BITS = 64, 且 glGetError() 全程 GL_NO_ERROR,
+    //   但 glGetInteger64v(GL_TIMESTAMP) 恒返回 0。
+    //   也就是说这【不是】"规范允许位数为 0"的情形, 而是驱动在该路径上返回了与
+    //   自己上报的能力不符的值 —— 按规范 64 位非零就应该给有效值。
+    //
+    // 因此: counterBits 只能作为诊断信息, 不能作为"是否可用"的判据。
+    // 真正的判据永远是"读一次看它是否为 0"。
     private static int queryTimestampCounterBits() {
         try {
             int[] bits = new int[1];
             GL33C.glGetQueryiv(GL33C.GL_TIMESTAMP, GL33C.GL_QUERY_COUNTER_BITS, bits);
             return bits[0];
         } catch (Throwable t) {
-            return -1;   // 查询本身失败(极老驱动/上下文异常), 按不可用处理
+            return -1;   // 查询本身失败(极老驱动/上下文异常)
         }
     }
 
@@ -411,29 +417,28 @@ public class GpuTimeCollector {
     // 计算并缓存 GPU→系统时钟的 offset。
     // 返回值 0 表示两条路都失败(本机无法取得 GPU 时钟), 此时调用方应放弃 GPU 对齐。
     private static long computeGpuToSystemOffset(int scratchQuery) {
-        // 先按规范问能力: 位数为 0 表示该 target "contains no useful information",
-        // 此时任何读取都必然返回 0, 不必浪费一次调用去试。
+        // counterBits 只作诊断记录, 【不参与】可用性判断。
+        // 实测(#22): AMD 报 64 位、GL_NO_ERROR, 但 glGetInteger64v 仍返回 0 ——
+        // 所以"看位数决定要不要读"是错的, 必须真的读一次看结果。
         counterBits = queryTimestampCounterBits();
 
-        long tick = 0;
-        if (counterBits > 0) {
-            tick = readGpuClockFast();
-            if (tick != 0) {
-                offsetSource = 1;
-                long nowFast = System.nanoTime();
-                cachedOffset = nowFast - tick;
-                lastFinishCalibNs = 0;
-                driftPerSecNs = 0.0;
-                // 快路径每次调用都会重算, 日志要限频(每 10 秒最多一行), 否则刷屏
-                if (lastFastLogNs == 0 || nowFast - lastFastLogNs >= 10_000_000_000L) {
-                    lastFastLogNs = nowFast;
-                    logRawTickDiagnostic(tick, nowFast);
-                }
-                return cachedOffset;
+        // 快路径: 读一次, 非 0 就用
+        long tick = readGpuClockFast();
+        if (tick != 0) {
+            offsetSource = 1;
+            long nowFast = System.nanoTime();
+            cachedOffset = nowFast - tick;
+            lastFinishCalibNs = 0;
+            driftPerSecNs = 0.0;
+            // 快路径每次调用都会重算, 日志要限频(每 10 秒最多一行), 否则刷屏
+            if (lastFastLogNs == 0 || nowFast - lastFastLogNs >= 10_000_000_000L) {
+                lastFastLogNs = nowFast;
+                logRawTickDiagnostic(tick, nowFast);
             }
+            return cachedOffset;
         }
 
-        // ===== 回退路径(位数为 0, 即 AMD 这类驱动): glQueryCounter + glFinish =====
+        // ===== 回退路径(glGetInteger64v 读回 0, 如 AMD 这类驱动): glQueryCounter + glFinish =====
         //
         // 该路径会阻塞, 所以尽量减少调用次数。办法是测出漂移斜率后按时间线性推算,
         // 把重标间隔从 60s 放宽到 120s(每次重标卡一帧)。
@@ -534,10 +539,25 @@ public class GpuTimeCollector {
                 ? "未建立(等下次标定)"
                 : String.format(Locale.ROOT, "%+.1fus/s", driftPerSecNs / 1000.0);
         return String.format(Locale.ROOT,
-                "§6[Reflex GPU Clock] §e回退模式 §7(位数为0, 走 glFinish 标定)"
+                "§6[Reflex GPU Clock] §e回退模式 §7(glGetInteger64v 读回0, 走 glFinish 标定)"
                         + " §7| drift: §e%s §7[%d/%d] §7| 每 %ds 重标",
                 slopeText, n, driftCapacity,
                 (int) (FALLBACK_REBASE_INTERVAL_NS / 1_000_000_000L));
+    }
+
+    // 描述 counterBits 的观测结果, 并把"报的位数"与"实际读回值"的矛盾直接标出来。
+    // 这个矛盾本身就是判断驱动异常的强证据(#22: AMD 报 64 位却恒返回 0, GL 无错误)。
+    private static String counterBitsDesc() {
+        if (counterBits < 0) {
+            return "query-failed";
+        }
+        if (counterBits == 0) {
+            return "0(规范允许, 此时读回0属正常)";
+        }
+        if (offsetSource == 2) {
+            return counterBits + "(驱动报非0但读回0, 属该驱动异常)";
+        }
+        return String.valueOf(counterBits);
     }
 
     // ===== GPU 时钟 offset 诊断 =====
@@ -569,7 +589,7 @@ public class GpuTimeCollector {
         LOGGER.info("[Reflex GPUOffset] source={} | counterBits={} | offset={}ms | gpuTick={} nowNs={}"
                         + " | 校验:{} | drift{slope={}us/s samples={}}",
                 offsetSourceDebug(),
-                counterBits < 0 ? "query-failed" : (counterBits + (counterBits == 0 ? "(规范:无有用信息)" : "")),
+                counterBitsDesc(),
                 String.format(Locale.ROOT, "%.3f", cachedOffset / 1_000_000.0),
                 gpuTickText, now,
                 verify,
@@ -746,7 +766,7 @@ public class GpuTimeCollector {
         return "ARB_timer_query";
     }
 
-    // F3 面板用: LWJGL2 分支的 ARB_timer_query 不存在"位数为 0"的回退分支, 故不显示。
+    // F3 面板用: LWJGL2 分支的 ARB_timer_query 路径不存在该回退分支, 故不显示。
     public static String fallbackStatusForF3() {
         return null;
     }
