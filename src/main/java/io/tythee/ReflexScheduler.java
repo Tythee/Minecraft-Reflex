@@ -37,6 +37,29 @@ public class ReflexScheduler {
 
     private static final double FRAC_OVERSLEEP_DEADBAND = 0.02;  // Oversleep 死区 = 2% estGpu(帧间空转计数用)
     private static final long PARK_QUANTUM_NS = 1_000_000L;      // 休眠轮询粒度; 自旋阈值亦由它推导
+
+    /**
+     * 单帧等待的总时长上限(硬保护)。
+     *
+     * 为什么必须有: sleep() 是 while(true) 循环, 每轮只 park 一个粒度, 循环退出条件完全依赖
+     * calculateSleepTime() 返回 null/<=0。一旦锚点(lastFrameGpuEndTimeSystem)被算到一个过去时刻,
+     * 或者 GPU 时间戳在这台机器上不可靠(核显/驱动不回时间戳、查询迟迟不就绪), 目标会持续为正,
+     * 循环就永远退不出去 —— 表现为游戏彻底卡死(渲染线程被钉在 sleep 里)。
+     * 1.0.4 用的是带超时的 condition.await(), 结构上不可能无限等; 1.1.x 重构成自旋+park 后丢了这个保证。
+     *
+     * 取 250ms 的理由: 60FPS 一帧 16.7ms、20FPS 也只有 50ms, 任何正常的单帧等待都远低于此;
+     * 真到 250ms 说明估计链已经不可信, 此时【宁可不睡】也要让帧继续跑(牺牲延迟而非卡死)。
+     */
+    private static final long MAX_SLEEP_PER_FRAME_NS = 250_000_000L;
+
+    /**
+     * GPU 采样可接受的"完成时刻有多旧"上限。正常路径下 checkQuery 在帧末就被调用, 年龄只有几毫秒;
+     * 超过 1s 说明这个查询/时钟换算已经失去意义, 宁可丢弃也不要用它锚定时序。
+     */
+    private static final long MAX_SAMPLE_AGE_NS = 1_000_000_000L;
+
+    /** 被健全性过滤丢弃的 GPU 样本计数(诊断用: 非 0 说明该机器的时间戳不可信)。 */
+    private long dbgRejectedSamples = 0L;
     // 停车过冲的运行时自适应: parkNanos 的实际时长取决于 OS 定时器分辨率
     // (Windows 默认 15.6ms, 若 JVM 未提升分辨率, "睡 1ms"可能实睡 15ms, Oversleep 直接爆炸)。
     // 用【实测过冲】自旋阈值自适应: 过冲大就多自旋, 精度不依赖系统配置。无拍脑盐藏数。
@@ -194,7 +217,7 @@ public class ReflexScheduler {
                 "[Reflex Internals] cfg{%s} | res:%s | est={gpu:%s cpu:%s sim:%s sub:%s}ms | deque:%d gpuEndAge:%sms"
                         + " | align{err:%s lead:%s gpuFree:%s}"
                         + " | sleep{estFinishNow:%s -> sleep:%s [%s]}"
-                        + " | deadband{os:%s}ms | projErr{%s mean:%s+/-%sms}",
+                        + " | deadband{os:%s}ms | gpuSample{dropped:%d} | projErr{%s mean:%s+/-%sms}",
                 ModConfig.INSTANCE.toShortLogString(),
                 frameBufferSize(),
                 estGpu != null ? ms(estGpu) : "n/a",
@@ -210,6 +233,7 @@ public class ReflexScheduler {
                 msSigned(dbgSleepTimeNs),
                 dbgSleepReason,
                 ms(dbgOversleepDeadbandNs),
+                dbgRejectedSamples,
                 dbgProjErrValid ? msSigned(dbgProjErrNs) : "n/a",
                 projErrStat.isInit() ? msSigned((long) projErrStat.mean()) : "n/a",
                 projErrStat.isInit() ? ms((long) projErrStat.sigma()) : "n/a");
@@ -217,13 +241,29 @@ public class ReflexScheduler {
 
     public void checkCompletedQueries() {
         Iterator<GpuTimeCollector> iterator = gpuTimeCollectorDeque.iterator();
+        long nowForSanity = System.nanoTime();
         while (iterator.hasNext()) {
             GpuTimeCollector col = iterator.next();
             if (col.startQueryInserted) {
                 col.checkQuery();
                 // 当 end 取到就判定该帧在 GPU 上彻底完成，处理并踢出队列
                 if (col.endTimeSystem != null) {
-                    processCompletedFrame(col);
+                    // 采样健全性: 时间戳"就绪"不等于"可信"。核显 / 共享内存架构下,
+                    // 驱动可能回一个换算后远离当前时刻的值(时钟域不同或偏移失真), 此时该帧样本
+                    // 会把 lastFrameGpuEndTimeSystem 锚到错误位置, 进而让后续每帧都算出巨大等待。
+                    // 只接受"完成时刻落在最近一小段时间内"的样本, 其余丢弃(不更新锚点、不进估计)。
+                    long age = nowForSanity - col.endTimeSystem;
+                    long gpuSpan = col.startTimeSystem != null
+                            ? (col.endTimeSystem - col.startTimeSystem) : 0L;
+                    boolean plausible = age >= -MAX_SLEEP_PER_FRAME_NS
+                            && age <= MAX_SAMPLE_AGE_NS
+                            && gpuSpan > 0L
+                            && gpuSpan <= MAX_SLEEP_PER_FRAME_NS;
+                    if (plausible) {
+                        processCompletedFrame(col);
+                    } else {
+                        dbgRejectedSamples++;
+                    }
                     iterator.remove();
                     collectorPool.returnObject(col);
                 }
@@ -497,6 +537,16 @@ public class ReflexScheduler {
             return null;
         }
 
+        // 锚点健全性: GPU 时间戳经由 clockOffset 换算到系统时钟, 一旦偏移估计失真,
+        // gpuFree 可能落在【未来很远】或【过去】。过去由下面的 sleepTime<=0 自然处理;
+        // 未来很远则会每帧都算出一个巨大的等待值 —— 这正是核显(改由 CPU 共享/驱动不回时间戳)
+        // 上出现整局卡死的成因。超过一个帧量级的投影一律视为不可信, 本帧不对齐。
+        long gpuFreeAhead = gpuFree - now;
+        if (gpuFreeAhead > MAX_SLEEP_PER_FRAME_NS) {
+            recordSleepDebug(now, lead, Long.MIN_VALUE, 0L, "anchor-suspect");
+            return null;
+        }
+
         long sleepTime = gpuFree - lead + getManualOffsetNs() - now;
 
         recordSleepDebug(now, lead, gpuFree - now, sleepTime,
@@ -519,6 +569,8 @@ public class ReflexScheduler {
         }
 
         long startSleep = System.nanoTime();
+        // 硬截止时刻: 无论目标算成多大, 本帧最多等这么久(见 MAX_SLEEP_PER_FRAME_NS 的说明)。
+        final long sleepDeadline = startSleep + MAX_SLEEP_PER_FRAME_NS;
         boolean aligned = false;
 
         // 采用轮询方式，每次睡1ms，因为gpuTimeCollectorDeque随时可能更新
@@ -526,8 +578,23 @@ public class ReflexScheduler {
             // 计算 sleep 前，先更新一遍gpuTimeCollectorDeque
             checkCompletedQueries();
 
+            // 超时保护: 估计链不可信时(核显/时间戳异常)宁可不再睡, 也不能把渲染线程钉死在这里。
+            if (System.nanoTime() >= sleepDeadline) {
+                dbgSleepReason = "capped";
+                break;
+            }
+
             Long sleepTime = calculateSleepTime();
             if (sleepTime == null || sleepTime <= 0) {
+                break;
+            }
+            // 目标再大也不越过本帧截止时刻
+            long remainingNs = sleepDeadline - System.nanoTime();
+            if (sleepTime > remainingNs) {
+                sleepTime = remainingNs;
+            }
+            if (sleepTime <= 0) {
+                dbgSleepReason = "capped";
                 break;
             }
             // 拿到过正目标 = 本帧的提交结束时刻确实是被调度器摆出来的。
