@@ -52,7 +52,6 @@ base.archivesName = "reflex-forge"
 
 repositories {
     maven("https://maven.wagyourtail.xyz/releases")
-    maven("https://repo.spongepowered.org/repository/maven-public/")
     maven("https://maven.minecraftforge.net/")
     mavenCentral()
 }
