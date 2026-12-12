@@ -1,0 +1,79 @@
+name: Sync Modrinth Project
+
+on:
+  workflow_dispatch:
+    inputs:
+      sync_description:
+        description: 'Sync Modrinth project summary & body from STORE_DESCRIPTION.md'
+        type: boolean
+        default: true
+      delete_version_ids:
+        description: 'Optional comma-separated Modrinth version IDs to delete'
+        type: string
+        required: false
+        default: ''
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Sync Modrinth Description & Clean Duplicate Versions
+        env:
+          MODRINTH_ID: ${{ vars.MODRINTH_PROJECT_ID || secrets.MODRINTH_PROJECT_ID }}
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          SYNC_DESCRIPTION: ${{ inputs.sync_description }}
+          DELETE_VERSION_IDS: ${{ inputs.delete_version_ids }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+
+          project_id = os.environ.get("MODRINTH_ID", "").strip()
+          token = os.environ.get("MODRINTH_TOKEN", "").strip()
+          sync_desc = os.environ.get("SYNC_DESCRIPTION", "true").lower() == "true"
+          delete_ids = [s.strip() for s in os.environ.get("DELETE_VERSION_IDS", "").replace(",", " ").split() if s.strip()]
+
+          if not project_id or not token:
+              print("Missing MODRINTH_ID or MODRINTH_TOKEN", file=sys.stderr)
+              sys.exit(1)
+
+          headers = {
+              "Authorization": token,
+              "User-Agent": "Tythee/Minecraft-Reflex-sync-ci",
+          }
+
+          if sync_desc:
+              with open("STORE_DESCRIPTION.md", "r", encoding="utf-8") as f:
+                  body = f.read()
+              payload = json.dumps({
+                  "description": "Native NVIDIA Reflex & AMD Anti-Lag 2 (Vulkan 26.2+) plus vendor-neutral low-latency frame pacing for ANY GPU!",
+                  "body": body,
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  f"https://api.modrinth.com/v2/project/{project_id}",
+                  data=payload,
+                  method="PATCH",
+                  headers={**headers, "Content-Type": "application/json"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      print(f"Modrinth project description updated: HTTP {resp.status}")
+              except urllib.error.HTTPError as e:
+                  print(f"Modrinth description update failed: HTTP {e.code} {e.read().decode('utf-8', 'replace')}", file=sys.stderr)
+                  sys.exit(1)
+
+          for vid in delete_ids:
+              req = urllib.request.Request(
+                  f"https://api.modrinth.com/v2/version/{vid}",
+                  method="DELETE",
+                  headers=headers,
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      print(f"Deleted Modrinth version {vid}: HTTP {resp.status}")
+              except urllib.error.HTTPError as e:
+                  print(f"Delete Modrinth version {vid} failed: HTTP {e.code} {e.read().decode('utf-8', 'replace')}", file=sys.stderr)
+                  sys.exit(1)
+          PY
