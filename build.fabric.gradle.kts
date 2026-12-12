@@ -124,12 +124,34 @@ tasks {
         }
 
         val mixinJava = "JAVA_${requiredJava.majorVersion}"
-        // 1.12.2 用另一套注入实现(Legacy 后缀), 由各 loaders 的构建脚本给出对应清单
+        // 1.12.2 用另一套注入实现(Legacy 后缀), 由各 loaders 的构建脚本给出对应清单；
+        // 26.2+ 追加 Vulkan 原生厂家抗延迟 Mixin（26.2 挂 VulkanBackend，26.3+ 挂 RenderPearl VulkanFeatureSets，26.4 另挂 D3D12GpuSurface）
+        val clientMixins = buildList {
+            add("MinecraftClientMixin")
+            add("DebugOverlayMixin")
+            if (sc.current.parsed >= "26.2") {
+                if (sc.current.parsed < "26.3") {
+                    add("VulkanBackendMixin")
+                } else {
+                    add("VulkanFeatureSetsMixin")
+                }
+                add("VulkanDeviceMixin")
+                add("VulkanGpuSurfaceMixin")
+                add("VulkanCommandEncoderMixin")
+                add("GlCommandEncoderMixin")
+            }
+            if (sc.current.parsed >= "26.4") {
+                add("D3D12GpuSurfaceMixin")
+                add("DebugColumnMixin")
+            }
+        }.joinToString(prefix = "[", postfix = "]") { "\"$it\"" }
+        inputs.property("mixins_client", clientMixins)
+        inputs.property("mixin_java", mixinJava)
         filesMatching("*.mixins.json") {
             expand(
                 mapOf(
                     "java" to mixinJava,
-                    "mixins_client" to """["MinecraftClientMixin","DebugOverlayMixin"]"""
+                    "mixins_client" to clientMixins
                 )
             )
         }

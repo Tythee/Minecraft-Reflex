@@ -15,13 +15,12 @@ public class ReflexScheduler {
     private Long estimateSimTime = null;
     private Long estimateSubmissionTime = null;
 
-    // GPU 单帧工作时长估计: 加权环形窗口(最新帧权重 0.333, 有效记忆约 3-4 帧)
-    private final int gpuWindowSize = 60;
-    private final float weightBase = 1.5f;
-    private final float[] gpuWeights;
-    private final long[] gpuTimeRingBuffer = new long[gpuWindowSize];
-    private int ringBufferIndex = 0;
-    private int validSamples = 0;
+    // GPU 单帧工作时长估计: 与旧 60 帧几何加权(base=1.5)稳态等价的 EWMA (alpha = 1/3, 有效记忆 ~3 帧),
+    // 同时根除环形数组冷启动未按已采样本权重归一化导致的低估 Bug（首帧即可直接对齐真值）
+    private static final double GPU_EWMA_ALPHA = 1.0 / 3.0;
+    private static final double CPU_STAGE_EWMA_ALPHA = 0.2;
+    private static final long CPU_STAGE_CLAMP_FLOOR_NS = 2_000_000L; // 2ms 钳制下限，防止 0ms 非 tick 帧锁死
+    private Double estimateGpuTimeNs = null;
 
     // 命令缓冲采集器池 + 在途帧队列
     private final ObjectPool<GpuTimeCollector> collectorPool = new ObjectPool<>(
@@ -32,11 +31,20 @@ public class ReflexScheduler {
     private GpuTimeCollector currentCollector = null;
     private long currentFrameId = 0L;
 
+    /** 按帧号缓存每帧的真实休眠耗时（供原厂异步延迟报告回填对应帧的 Sleep 时长）。 */
+    private static final int SLEEP_HISTORY_MASK = 63;
+    private final long[] sleepHistoryFrameIds = new long[SLEEP_HISTORY_MASK + 1];
+    private final long[] sleepHistoryDurationNs = new long[SLEEP_HISTORY_MASK + 1];
+    private boolean pendingNativeSleep = false;
+    /** 26.2+ 标记: 已进入帧末 CommandEncoder#submit()，等待队列实际提交后立即落 RENDERSUBMIT_END（避开 awaitSubmitCompletion 阻塞）。 */
+    private boolean awaitingCommandSubmit = false;
+
     // 上一帧(已测)的 GPU 结束时刻 —— 新控制律的对齐锚点
     private Long lastFrameGpuEndTimeSystem = null;
 
     private static final double FRAC_OVERSLEEP_DEADBAND = 0.02;  // Oversleep 死区 = 2% estGpu(帧间空转计数用)
     private static final long PARK_QUANTUM_NS = 1_000_000L;      // 休眠轮询粒度; 自旋阈值亦由它推导
+    private static final long MAX_PARK_OVERSHOOT_NS = 16_000_000L; // 单次 park 过冲上限(覆盖 Windows 15.6ms 定时器粒度，防 OS 抢占毛刺锁高自旋阈值)
 
     /**
      * 单帧等待的总时长上限(硬保护)。
@@ -185,58 +193,67 @@ public class ReflexScheduler {
     }
 
     public ReflexScheduler() {
-        this.gpuWeights = new float[gpuWindowSize];
-        float weightSum = 0;
-
-        for (int i = 0; i < gpuWindowSize; i++) {
-            gpuWeights[i] = (float) Math.pow(weightBase, gpuWindowSize - 1 - i);
-            weightSum += gpuWeights[i];
-        }
-
-        for (int i = 0; i < gpuWindowSize; i++) {
-            gpuWeights[i] /= weightSum;
-        }
     }
 
     public void updateCpuTime(long cpuTimeNs) {
+        long clamped = Math.max(0L, cpuTimeNs);
         if (estimateCpuTime == null) {
-            estimateCpuTime = cpuTimeNs;
+            estimateCpuTime = clamped;
         } else {
-            estimateCpuTime = (long) (alpha * cpuTimeNs + (1 - alpha) * estimateCpuTime);
+            estimateCpuTime = (long) (alpha * clamped + (1 - alpha) * estimateCpuTime);
         }
     }
 
+    private static long clampCpuStageOutlier(long sampleNs, long prevEstimateNs) {
+        long safe = Math.max(0L, sampleNs);
+        long lo = prevEstimateNs / 2L;
+        long hi = Math.max(prevEstimateNs * 2L, CPU_STAGE_CLAMP_FLOOR_NS);
+        return Math.max(lo, Math.min(hi, safe));
+    }
+
     public void updateSimTime(long simNs) {
+        long safe = Math.max(0L, simNs);
         if (estimateSimTime == null) {
-            estimateSimTime = simNs;
+            estimateSimTime = safe;
         } else {
-            estimateSimTime = (long) (0.2 * simNs + 0.8 * estimateSimTime);
+            long bounded = clampCpuStageOutlier(safe, estimateSimTime);
+            estimateSimTime = (long) (CPU_STAGE_EWMA_ALPHA * bounded + (1.0 - CPU_STAGE_EWMA_ALPHA) * estimateSimTime);
         }
     }
 
     public void updateSubmissionTime(long subNs) {
+        long safe = Math.max(0L, subNs);
         if (estimateSubmissionTime == null) {
-            estimateSubmissionTime = subNs;
+            estimateSubmissionTime = safe;
         } else {
-            estimateSubmissionTime = (long) (0.2 * subNs + 0.8 * estimateSubmissionTime);
+            long bounded = clampCpuStageOutlier(safe, estimateSubmissionTime);
+            estimateSubmissionTime = (long) (CPU_STAGE_EWMA_ALPHA * bounded + (1.0 - CPU_STAGE_EWMA_ALPHA) * estimateSubmissionTime);
         }
     }
 
     public void updateGpuTime(long gpuTimeNs) {
-        gpuTimeRingBuffer[ringBufferIndex] = gpuTimeNs;
-        ringBufferIndex = (ringBufferIndex + 1) % gpuWindowSize;
-        validSamples = Math.min(validSamples + 1, gpuWindowSize);
+        long safe = Math.max(0L, gpuTimeNs);
+        if (estimateGpuTimeNs == null) {
+            estimateGpuTimeNs = (double) safe;
+        } else {
+            estimateGpuTimeNs = GPU_EWMA_ALPHA * safe + (1.0 - GPU_EWMA_ALPHA) * estimateGpuTimeNs;
+        }
     }
 
     public Long getEstimateGpuTime() {
-        if (validSamples == 0) return null;
+        return estimateGpuTimeNs == null ? null : Math.round(estimateGpuTimeNs);
+    }
 
-        float weightedSum = 0;
-        for (int i = 0; i < validSamples; i++) {
-            int idx = (ringBufferIndex - 1 - i + gpuWindowSize) % gpuWindowSize;
-            weightedSum += gpuTimeRingBuffer[idx] * gpuWeights[i];
-        }
-        return (long) weightedSum;
+    /** 记录一次 {@code LockSupport.parkNanos(PARK_QUANTUM_NS)} 的实测耗时，更新纳秒级过冲 EMA。 */
+    void recordParkElapsedNs(long elapsedNs) {
+        long rawOverNs = Math.max(0L, elapsedNs - PARK_QUANTUM_NS);
+        double overNs = Math.min(rawOverNs, MAX_PARK_OVERSHOOT_NS);
+        parkOvershootNs = parkSeen ? (parkOvershootNs * 0.75 + overNs * 0.25) : overNs;
+        parkSeen = true;
+    }
+
+    long getSpinThresholdNs() {
+        return PARK_QUANTUM_NS + (long) parkOvershootNs;
     }
 
     /** 手动微调(可选): 用户在配置里给的固定等待偏置, 默认 0。正=提交更晚, 负=更早。 */
@@ -281,10 +298,11 @@ public class ReflexScheduler {
     public String getInternalsString() {
         Long estGpu = getEstimateGpuTime();
         return String.format(Locale.ROOT,
-                "[Reflex Internals] cfg{%s} | res:%s | est={gpu:%s cpu:%s sim:%s sub:%s}ms | deque:%d gpuEndAge:%sms"
+                "[Reflex Internals] %s | cfg{%s} | res:%s | est={gpu:%s cpu:%s sim:%s sub:%s}ms | deque:%d gpuEndAge:%sms"
                         + " | align{err:%s lead:%s gpuFree:%s}"
                         + " | sleep{estFinishNow:%s -> sleep:%s [%s]}"
                         + " | deadband{os:%s}ms | gpuSample{dropped:%d tickScale:%s} | projErr{%s mean:%s+/-%sms}",
+                NativeLatencyBridge.getInternalsTag(),
                 ModConfig.INSTANCE.toShortLogString(),
                 frameBufferSize(),
                 estGpu != null ? ms(estGpu) : "n/a",
@@ -497,8 +515,28 @@ public class ReflexScheduler {
     // 26+   : sleep() → startFrame → afterInputPoll → beforeSimulation → afterSimulation → beforeRenderSubmit → afterRenderSubmit → beforePresent → endFrame
     // pre-26: sleep() → startFrame(自身即 INPUT_SAMPLE) → beforeSimulation → afterSimulation → beforeRenderSubmit → ... → endFrame
 
+    private void rememberSleepForFrame(long frameId, long sleepNs) {
+        int idx = (int) (frameId & SLEEP_HISTORY_MASK);
+        sleepHistoryFrameIds[idx] = frameId;
+        sleepHistoryDurationNs[idx] = sleepNs;
+    }
+
+    private long lookupSleepForFrame(long frameId) {
+        int idx = (int) (frameId & SLEEP_HISTORY_MASK);
+        return (sleepHistoryFrameIds[idx] == frameId) ? sleepHistoryDurationNs[idx] : 0L;
+    }
+
+    private void pollNativeTelemetry() {
+        NativeFrameTimingReport report = NativeLatencyBridge.pollLatestTimingReport();
+        if (report != null) {
+            long frameSleepNs = lookupSleepForFrame(report.frameId);
+            ReflexMetrics.getInstance().recordNativeTimingReport(report, frameSleepNs);
+        }
+    }
+
     public void startFrame(long sleepReturnTime, long sleepNs) {
         currentFrameId++;
+        rememberSleepForFrame(currentFrameId, sleepNs);
         dbgRecordedThisFrame = false; // 每帧允许记录一次"首次等待决策"
         GpuTimeCollector collector = collectorPool.borrow();
         collector.frameId = currentFrameId;
@@ -509,10 +547,15 @@ public class ReflexScheduler {
         collector.sleepDurationNs = sleepNs;
         collector.projectedGpuFinishNs = pendingProjectionNs;
         pendingProjectionNs = null;
-        collector.alignmentPerformed = pendingAligned;
+        collector.alignmentPerformed = pendingAligned || pendingNativeSleep;
         pendingAligned = false;
+        pendingNativeSleep = false;
+        awaitingCommandSubmit = false;
         gpuTimeCollectorDeque.addLast(collector);
         currentCollector = collector;
+
+        // 按 VK_NV_low_latency2 规范: INPUT_SAMPLE 标记应在采集输入前(即 pollEvents 前)打下
+        NativeLatencyBridge.markInputSample(currentFrameId);
     }
 
     /** INPUT_SAMPLE: 输入事件轮询完成。仅 26+ 有独立注入点。 */
@@ -525,7 +568,11 @@ public class ReflexScheduler {
     /** SIMULATION_START: 游戏逻辑(tick)开始。该帧不 tick 时不会被调用, 下游按 0 兜底。 */
     public void beforeSimulation() {
         if (currentCollector != null) {
-            currentCollector.simulationStartTime = System.nanoTime();
+            boolean firstTickThisFrame = (currentCollector.simulationStartTime == 0L);
+            if (firstTickThisFrame) {
+                currentCollector.simulationStartTime = System.nanoTime();
+                NativeLatencyBridge.markSimulationStart(currentCollector.frameId);
+            }
         }
     }
 
@@ -537,28 +584,74 @@ public class ReflexScheduler {
     public void afterSimulation() {
         if (currentCollector != null) {
             currentCollector.simulationEndTime = System.nanoTime();
+            NativeLatencyBridge.markSimulationEnd(currentCollector.frameId);
         }
     }
 
     public void beforeRenderSubmit() {
         if (currentCollector != null) {
+            // 非 tick 帧（高帧率下每 20Hz 才 tick 一次）不会触发 Minecraft#tick()；
+            // 为保证原厂 VK_NV_low_latency2 每帧均收到完整的 7 阶段标记序列，此处补齐零长度的
+            // SIMULATION_START/END 标记（不修改软件侧 simulationStartTime，避免失真软件时间轴）。
+            if (currentCollector.simulationStartTime == 0L) {
+                NativeLatencyBridge.markSimulationStart(currentCollector.frameId);
+                NativeLatencyBridge.markSimulationEnd(currentCollector.frameId);
+            }
             currentCollector.renderSubmitStartTime = System.nanoTime();
+            NativeLatencyBridge.markRenderSubmitStart(currentCollector.frameId);
             if (!currentCollector.startQueryInserted) {
                 currentCollector.startQueryInsert();
             }
         }
     }
 
-    public void afterRenderSubmit() {
+    /**
+     * 26.2+ 专用: 在 {@code CommandEncoder#submit()} 之前落入 GPU 结束时间戳，
+     * 确保该时间戳随本帧命令缓冲一起通过 {@code vkQueueSubmit2KHR} 提交，而不落到下一帧。
+     */
+    public void beforeCommandSubmit() {
         if (currentCollector != null) {
+            if (!currentCollector.endQueryInserted) {
+                currentCollector.endQueryInsert();
+            }
+            awaitingCommandSubmit = true;
+        }
+    }
+
+    /**
+     * 26.2+ 专用: 在 {@code VulkanCommandEncoder#submit()} 调完 {@code Submission#close()}
+     * （或 {@code GlCommandEncoder#submit()} 调完 {@code glFenceSync}）之后、进入 {@code awaitSubmitCompletion}
+     * 阻塞等待之前立刻回调，把真实的命令提交完成点落到 {@code RENDERSUBMIT_END}，防止背压阻塞污染 {@code estSub}。
+     */
+    public void onCommandSubmitted() {
+        if (awaitingCommandSubmit) {
+            awaitingCommandSubmit = false;
+            afterRenderSubmit();
+        }
+    }
+
+    /** 26.2+ 兜底: 若运行在非 Vulkan/GL 后端导致 {@link #onCommandSubmitted()} 未触发，在 submit 返回处补齐。 */
+    public void afterCommandSubmitFallback() {
+        if (awaitingCommandSubmit) {
+            awaitingCommandSubmit = false;
+            afterRenderSubmit();
+        }
+    }
+
+    public void afterRenderSubmit() {
+        if (currentCollector != null && currentCollector.renderSubmitEndTime == 0L) {
             currentCollector.renderSubmitEndTime = System.nanoTime();
-            currentCollector.endQueryInsert();
+            NativeLatencyBridge.markRenderSubmitEnd(currentCollector.frameId);
+            if (!currentCollector.endQueryInserted) {
+                currentCollector.endQueryInsert();
+            }
         }
     }
 
     public void beforePresent() {
         if (currentCollector != null) {
             currentCollector.presentStartTime = System.nanoTime();
+            NativeLatencyBridge.markPresentStart(currentCollector.frameId);
             if (!currentCollector.endQueryInserted) {
                 currentCollector.endQueryInsert();
             }
@@ -568,6 +661,7 @@ public class ReflexScheduler {
     public void endFrame(long presentEndTime) {
         if (currentCollector != null) {
             currentCollector.presentEndTime = presentEndTime;
+            NativeLatencyBridge.markPresentEnd(currentCollector.frameId);
             long pureCpuTime = (currentCollector.renderSubmitEndTime > 0)
                     ? Math.max(0, currentCollector.renderSubmitEndTime - currentCollector.sleepReturnTime)
                     : Math.max(0, presentEndTime - currentCollector.sleepReturnTime);
@@ -575,6 +669,7 @@ public class ReflexScheduler {
             currentCollector = null;
         }
         checkCompletedQueries();
+        pollNativeTelemetry();
     }
 
     private void processCompletedFrame(GpuTimeCollector col) {
@@ -733,12 +828,20 @@ public class ReflexScheduler {
         Long gpuFree = lastFrameGpuEndTimeSystem;
 
         // deque 精化: 已开工帧用【实测】开工时刻 + estGpu(事实值优于估计链);
-        // 待开工帧(已提交未开工)排在队尾, 依次 +estGpu
+        // 待开工帧(已提交未开工)排在队尾，且物理上不可能早于其 CPU 提交时刻在 GPU 上开工:
+        //   earliestStart = max(gpuFree, submitTime)
+        // 若不取 max，在正向手动偏置或偶发 GPU 饿死帧之后，该帧的 GPU 空等空档会被漏算，
+        // 导致下一帧提早对齐、产生 D / 0 / D / 0 隔帧震荡（AlignErr 均值被折半）。
         for (GpuTimeCollector c : gpuTimeCollectorDeque) {
             if (c.startTimeSystem != null && c.startTimeSystem > 0) {
                 gpuFree = c.startTimeSystem + estGpu;
             } else if (gpuFree != null) {
-                gpuFree = gpuFree + estGpu;
+                long earliestStart = gpuFree;
+                long submitTime = (c.renderSubmitEndTime > 0L) ? c.renderSubmitEndTime : c.renderSubmitStartTime;
+                if (submitTime > earliestStart) {
+                    earliestStart = submitTime;
+                }
+                gpuFree = earliestStart + estGpu;
             }
         }
 
@@ -778,8 +881,34 @@ public class ReflexScheduler {
             // 显式标成 disabled —— 否则 Internals 会一直显示上一帧的冻结值(且 reason 仍是 sleep),
             // 让人误以为关闭后仍有等待决策。
             markSleepDebugDisabled();
+            pendingNativeSleep = false;
             return 0L;
         }
+
+        // 原生厂家抗延迟优先（仅 26.2+ Vulkan 后端且未强制软件模式时生效）:
+        // 由驱动执行精确帧首休眠，跳过软件侧 park/自旋对齐循环，避免双重休眠。
+        if (NativeLatencyBridge.isNativeSchedulingActive()) {
+            checkCompletedQueries();
+            long nextFrameId = currentFrameId + 1L;
+            long nativeSleepNs = NativeLatencyBridge.sleep(nextFrameId);
+            if (nativeSleepNs >= 0L) {
+                dbgRecordedThisFrame = true;
+                pendingProjectionNs = null;
+                pendingAligned = false;
+                pendingNativeSleep = true;
+                dbgLeadTimeNs = (estimateSimTime != null && estimateSubmissionTime != null)
+                        ? (estimateSimTime + estimateSubmissionTime) : 0L;
+                dbgEstFinishRelNs = Long.MIN_VALUE;
+                dbgGpuFreeNs = Long.MIN_VALUE;
+                dbgSleepTimeNs = nativeSleepNs;
+                dbgDequeSize = gpuTimeCollectorDeque.size();
+                dbgGpuEndAgeNs = (lastFrameGpuEndTimeSystem != null)
+                        ? (System.nanoTime() - lastFrameGpuEndTimeSystem) : -1L;
+                dbgSleepReason = "native";
+                return nativeSleepNs;
+            }
+        }
+        pendingNativeSleep = false;
 
         long startSleep = System.nanoTime();
         // 硬截止时刻: 无论目标算成多大, 本帧最多等这么久(见 MAX_SLEEP_PER_FRAME_NS 的说明)。
@@ -819,7 +948,7 @@ public class ReflexScheduler {
 
             // 剩余等待时间不大于一个休眠粒度时, 停车必定过冲, 改为精确自旋到目标点
             // (自旋阈值 = 休眠粒度 + 实测停车过冲: 过冲大就多自旋, 保证末段精度)
-            long spinThresholdNs = PARK_QUANTUM_NS + (long) parkOvershootNs;
+            long spinThresholdNs = getSpinThresholdNs();
             if (sleepTime <= spinThresholdNs) {
                 long targetTime = System.nanoTime() + sleepTime;
                 while (System.nanoTime() < targetTime) {
@@ -836,10 +965,8 @@ public class ReflexScheduler {
             // 采用轮询方式，每次睡一个粒度，随后重新 checkCompletedQueries() 并计算
             long parkStart = System.nanoTime();
             LockSupport.parkNanos(PARK_QUANTUM_NS);
-            // 实测本次停车过冲(EMA), 供上面的自旋阈值自适应
-            double over = Math.max(0.0, (System.nanoTime() - parkStart - PARK_QUANTUM_NS) / 1e6);
-            parkOvershootNs = parkSeen ? (parkOvershootNs * 0.75 + over * 0.25) : over;
-            parkSeen = true;
+            // 实测本次停车过冲(纳秒 EMA), 供上面的自旋阈值自适应
+            recordParkElapsedNs(System.nanoTime() - parkStart);
         }
 
         pendingAligned = aligned;

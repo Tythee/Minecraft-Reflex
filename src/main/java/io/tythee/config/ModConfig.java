@@ -41,6 +41,10 @@ public class ModConfig {
         INSTANCE = fresh;
         reloadCount++;
         try {
+            io.tythee.NativeLatencyBridge.onConfigChanged();
+        } catch (Throwable ignored) {
+        }
+        try {
             io.tythee.ReflexClient.LOGGER.info(
                     "[Reflex Config] hot-reloaded (#{}) from config/reflex.json: {}",
                     reloadCount, fresh.toLogString());
@@ -49,7 +53,20 @@ public class ModConfig {
         return true;
     }
 
+    /**
+     * 低延迟调度后端模式:
+     *   AUTO     - Vulkan 后端下优先使用原厂抗延迟（NVIDIA Reflex / AMD Anti-Lag 2），不支持时自动回退软件调度
+     *   SOFTWARE - 强制使用本 Mod 自研软件帧对齐调度器
+     */
+    public enum LatencyBackendMode {
+        AUTO,
+        SOFTWARE
+    }
+
     private boolean reflexEnabled = true;
+    private LatencyBackendMode latencyBackendMode = LatencyBackendMode.AUTO;
+    private boolean lowLatencyBoost = false;
+    private boolean syncNativeFpsLimit = true;
     private boolean showLatencyMetrics = true;
     private boolean timelineDiagram = true;
     private boolean enableDiagnosticLogging = isDevEnvironment();
@@ -61,6 +78,34 @@ public class ModConfig {
 
     public void setReflexEnabled(boolean enabled) {
         this.reflexEnabled = enabled;
+    }
+
+    public LatencyBackendMode getLatencyBackendMode() {
+        return latencyBackendMode != null ? latencyBackendMode : LatencyBackendMode.AUTO;
+    }
+
+    public void setLatencyBackendMode(LatencyBackendMode mode) {
+        this.latencyBackendMode = (mode != null) ? mode : LatencyBackendMode.AUTO;
+    }
+
+    public boolean isSoftwareBackendForced() {
+        return getLatencyBackendMode() == LatencyBackendMode.SOFTWARE;
+    }
+
+    public boolean isLowLatencyBoost() {
+        return lowLatencyBoost;
+    }
+
+    public void setLowLatencyBoost(boolean lowLatencyBoost) {
+        this.lowLatencyBoost = lowLatencyBoost;
+    }
+
+    public boolean isSyncNativeFpsLimit() {
+        return syncNativeFpsLimit;
+    }
+
+    public void setSyncNativeFpsLimit(boolean syncNativeFpsLimit) {
+        this.syncNativeFpsLimit = syncNativeFpsLimit;
     }
 
     public boolean isTimelineDiagram() {
@@ -129,6 +174,9 @@ public class ModConfig {
                         } catch (Throwable ignored) {
                         }
                     }
+                    if (config.latencyBackendMode == null) {
+                        config.latencyBackendMode = LatencyBackendMode.AUTO;
+                    }
                     return config;
                 }
             } catch (Exception e) {
@@ -141,26 +189,29 @@ public class ModConfig {
     /** 全部配置项的一行摘要: 启动时与每次改动后写入日志, 便于事后确认"当时是什么设置"。 */
     public String toLogString() {
         return String.format(Locale.ROOT,
-                "[Reflex Config] reflexEnabled=%s | manualSleepOffsetMs=%.3f | timelineDiagram=%s | showLatencyMetrics=%s | enableDiagnosticLogging=%s",
-                reflexEnabled, manualSleepOffsetMs,
-                timelineDiagram, showLatencyMetrics, enableDiagnosticLogging);
+                "[Reflex Config] reflexEnabled=%s | backendMode=%s | boost=%s | syncFpsLimit=%s | manualSleepOffsetMs=%.3f | timelineDiagram=%s | showLatencyMetrics=%s | enableDiagnosticLogging=%s",
+                reflexEnabled, getLatencyBackendMode(), lowLatencyBoost, syncNativeFpsLimit,
+                manualSleepOffsetMs, timelineDiagram, showLatencyMetrics, enableDiagnosticLogging);
     }
 
     /** 精简开关摘要: 只含影响调度行为的项, 随逐秒诊断日志输出。 */
     public String toShortLogString() {
         return String.format(Locale.ROOT,
-                "reflex:%s manualOffset:%+.3fms",
+                "reflex:%s mode:%s boost:%s manualOffset:%+.3fms",
                 reflexEnabled ? "on" : "off",
+                getLatencyBackendMode().name().toLowerCase(Locale.ROOT),
+                lowLatencyBoost ? "on" : "off",
                 manualSleepOffsetMs);
     }
 
-    public static boolean isDevEnvironment() {        try {
-            //? if gte_1_13 {
-            if (net.minecraft.SharedConstants.IS_RUNNING_IN_IDE) {
+    public static boolean isDevEnvironment() {
+        try {
+            // 1.13 ~ 26.3 有 SharedConstants.IS_RUNNING_IN_IDE；26.4 起该字段被移除。
+            // 用反射读取可避免版本差异导致编译失败，并自动兼容 1.12.2 与 26.4+。
+            Class<?> sc = Class.forName("net.minecraft.SharedConstants");
+            if (sc.getField("IS_RUNNING_IN_IDE").getBoolean(null)) {
                 return true;
             }
-            //?}
-            // 1.12.2 没有 SharedConstants, 该版本一律按生产环境处理(诊断日志默认关, 可在配置里打开)
         } catch (Throwable ignored) {
         }
         try {
@@ -205,7 +256,11 @@ public class ModConfig {
         } catch (Exception e) {
             e.printStackTrace();
         }
-        // 每次改动落盘后把完整配置写入日志, 便于事后确认当时的开关状态
+        // 每次改动落盘后同步通知原生驱动后端，并把完整配置写入日志
+        try {
+            io.tythee.NativeLatencyBridge.onConfigChanged();
+        } catch (Throwable ignored) {
+        }
         try {
             io.tythee.ReflexClient.LOGGER.info(INSTANCE.toLogString());
         } catch (Throwable ignored) {

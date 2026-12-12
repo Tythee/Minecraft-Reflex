@@ -19,8 +19,8 @@ public class ReflexClient {
     /*public static final org.apache.logging.log4j.Logger LOGGER = LogManager.getLogger(MOD_ID);
     *///?}
 
-    public static final String VERSION = /*$ mod_version*/ "1.1.2";
-    public static final String MINECRAFT = /*$ minecraft*/ "26.2";
+    public static final String VERSION = /*$ mod_version*/ "1.2.0";
+    public static final String MINECRAFT = /*$ minecraft*/ "26.4";
 
     public static void init() {
         LOGGER.info("[Reflex] Initialized on MC {} | Version: {}", MINECRAFT, VERSION);

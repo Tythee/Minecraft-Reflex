@@ -83,7 +83,50 @@ jobs:
           name: "Reflex v${{ steps.get_version.outputs.version }}"
           tag_name: "${{ github.ref_name }}"
           files: build/libs/${{ steps.get_version.outputs.version }}/*.jar
+          body_path: RELEASE_NOTES.md
           generate_release_notes: true
+
+      - name: Sync Modrinth Project Description
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        env:
+          MODRINTH_ID: ${{ vars.MODRINTH_PROJECT_ID || secrets.MODRINTH_PROJECT_ID }}
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: |
+          if [ -z "${MODRINTH_ID}" ] || [ -z "${MODRINTH_TOKEN}" ] || [ ! -f STORE_DESCRIPTION.md ]; then
+            echo "Skipping Modrinth project description sync (missing token/id/file)"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+
+          project_id = os.environ["MODRINTH_ID"]
+          token = os.environ["MODRINTH_TOKEN"]
+          with open("STORE_DESCRIPTION.md", "r", encoding="utf-8") as f:
+              body = f.read()
+
+          payload = json.dumps({
+              "description": "Native NVIDIA Reflex & AMD Anti-Lag 2 (Vulkan 26.2+) plus vendor-neutral low-latency frame pacing for ANY GPU!",
+              "body": body,
+          }).encode("utf-8")
+
+          req = urllib.request.Request(
+              f"https://api.modrinth.com/v2/project/{project_id}",
+              data=payload,
+              method="PATCH",
+              headers={
+                  "Authorization": token,
+                  "Content-Type": "application/json",
+                  "User-Agent": "Tythee/Minecraft-Reflex-release-ci",
+              },
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  print(f"Modrinth description updated: HTTP {resp.status}")
+          except urllib.error.HTTPError as e:
+              print(f"Modrinth description update failed: HTTP {e.code} {e.read().decode('utf-8', 'replace')}")
+              raise
+          PY
 
   publish:
     name: Publish ${{ matrix.loader_name }} ${{ matrix.display_version }}
@@ -148,15 +191,27 @@ jobs:
           - loader: "fabric"
             loader_name: "Fabric"
             target: "26.3"
-            display_version: "26.3+"
+            display_version: "26.3"
             game_versions: |
               26.3
           - loader: "neoforge"
             loader_name: "NeoForge"
             target: "26.3"
-            display_version: "26.3+"
+            display_version: "26.3"
             game_versions: |
               26.3
+          - loader: "fabric"
+            loader_name: "Fabric"
+            target: "26.4"
+            display_version: "26.4+"
+            game_versions: |
+              26.4
+          - loader: "neoforge"
+            loader_name: "NeoForge"
+            target: "26.4"
+            display_version: "26.4+"
+            game_versions: |
+              26.4
           # ==== 向下补齐的兼容组: 一个兼容组只出一个代表版本 ====
           # 1.21.2 起 Window#updateDisplay 收 TracyFrameCapture 形参, 故 1.21~1.21.1 与 1.21.2~1.21.4 分属两组
           - loader: "fabric"
@@ -383,6 +438,7 @@ jobs:
           name: "Reflex ${{ needs.build.outputs.version }} [${{ matrix.loader_name }} ${{ matrix.display_version }}]"
           version: "${{ needs.build.outputs.version }}+${{ matrix.loader }}-${{ matrix.target }}"
           version-type: "${{ inputs.version_type || 'release' }}"
+          changelog-file: RELEASE_NOTES.md
 
           loaders: ${{ matrix.loader }}
           game-versions: ${{ matrix.game_versions }}

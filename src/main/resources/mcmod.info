@@ -2,7 +2,7 @@
   {
     "modid": "${id}",
     "name": "${name}",
-    "description": "Implements NVIDIA Reflex style frame pacing in Minecraft to reduce render queue latency.",
+    "description": "Low-latency frame pacing for Minecraft that reduces render queue latency on any GPU.",
     "version": "${version}",
     "mcversion": "${mcversion}",
     "authorList": [ "Tythee" ],

@@ -3,7 +3,7 @@
 	"id": "${id}",
 	"version": "${version}",
 	"name": "${name}",
-	"description": "This mod implements Nvidia Reflex in Minecraft to reduce rendering latency.",
+	"description": "Low-latency frame pacing for Minecraft: native NVIDIA Reflex & AMD Anti-Lag 2 on Vulkan (26.2+), plus a vendor-neutral software scheduler for any GPU.",
 	"authors": [
 		"Tythee"
 	],

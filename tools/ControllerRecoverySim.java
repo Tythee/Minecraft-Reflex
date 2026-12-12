@@ -206,6 +206,16 @@ public class ControllerRecoverySim {
         report("E6c 1 已开工 + 1 未开工 => 开工时刻 + 2×estGpu (修复前后必须一致)",
                 s, startedAt + 2 * estGpu, estGpu);
 
+        // E) 正向偏置 / 饿死帧后: 未开工帧的提交时刻晚于上一帧完成时刻(+10ms),
+        //    GPU 不可能早于提交时刻开工, 必须计入这 10ms 空等空档, 避免 D / 0 隔帧震荡
+        long delayedSubmit = lastEnd + 10_000_000L;
+        clearDeque(s);
+        GpuTimeCollector delayed = inFlight(0L);
+        delayed.renderSubmitEndTime = delayedSubmit;
+        deque(s).add(delayed);
+        report("E6e 未开工帧晚交 +10ms => max(锚点,提交时刻) + estGpu (消除 D/2 折半震荡)",
+                s, delayedSubmit + estGpu, estGpu);
+
         // D) 完全没有锚点: 不猜, 放弃对齐
         fGpuEnd.set(s, null);
         clearDeque(s);

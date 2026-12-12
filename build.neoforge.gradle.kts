@@ -1,5 +1,5 @@
 plugins {
-    id("net.neoforged.moddev") version "2.0.142"
+    id("net.neoforged.moddev") version "2.0.150"
     id("neoforge-mutex")
     id("tools-regression")
 }
@@ -77,11 +77,32 @@ tasks {
         filesMatching("META-INF/neoforge.mods.toml") { expand(props) }
 
         val mixinJava = "JAVA_${requiredJava.majorVersion}"
+        val clientMixins = buildList {
+            add("MinecraftClientMixin")
+            add("DebugOverlayMixin")
+            if (sc.current.parsed >= "26.2") {
+                if (sc.current.parsed < "26.3") {
+                    add("VulkanBackendMixin")
+                } else {
+                    add("VulkanFeatureSetsMixin")
+                }
+                add("VulkanDeviceMixin")
+                add("VulkanGpuSurfaceMixin")
+                add("VulkanCommandEncoderMixin")
+                add("GlCommandEncoderMixin")
+            }
+            if (sc.current.parsed >= "26.4") {
+                add("D3D12GpuSurfaceMixin")
+                add("DebugColumnMixin")
+            }
+        }.joinToString(prefix = "[", postfix = "]") { "\"$it\"" }
+        inputs.property("mixins_client", clientMixins)
+        inputs.property("mixin_java", mixinJava)
         filesMatching("*.mixins.json") {
             expand(
                 mapOf(
                     "java" to mixinJava,
-                    "mixins_client" to """["MinecraftClientMixin","DebugOverlayMixin"]"""
+                    "mixins_client" to clientMixins
                 )
             )
         }

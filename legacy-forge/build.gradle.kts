@@ -159,7 +159,7 @@ tasks {
         inputs.property("mc", mc)
         // Unimined 产物: <name>-<version>-dev.jar(开发名空间) 与 <name>-<version>.jar(已 remap 到 SRG)
         from(layout.buildDirectory.dir("libs")) {
-            include("reflex-forge-*+$mc.jar")
+            include("reflex-forge-$modVersion+$mc.jar")
             exclude("*-dev.jar", "*-sources.jar")
         }
         into(rootProject.file("../build/libs/$modVersion"))

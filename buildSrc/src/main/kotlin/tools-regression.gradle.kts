@@ -29,4 +29,13 @@ plugins.withId("java") {
         classpath = tools.runtimeClasspath + main.runtimeClasspath
         mainClass.set("ControllerRecoverySim")
     }
+
+    tasks.register("nativeAndLayoutTest", JavaExec::class.java) {
+        group = "verification"
+        description = "Runs Layer-1 headless unit tests for native timing reports, bridge fallback, marker sequence, and F3 width bounds."
+        dependsOn(tools.compileJavaTaskName, main.compileJavaTaskName)
+        classpath = tools.runtimeClasspath + main.runtimeClasspath
+        mainClass.set("NativeAndLayoutTest")
+        jvmArgs("-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8")
+    }
 }

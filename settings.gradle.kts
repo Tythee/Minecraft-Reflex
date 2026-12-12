@@ -17,7 +17,7 @@ plugins {
     id("dev.kikugie.stonecutter") version "0.9.6"
 
     // Used for cross-compat for 26.1+ and older versions (https://codeberg.org/KikuGie/loom-back-compat)
-    id("dev.kikugie.loom-back-compat") version "0.4.1"
+    id("dev.kikugie.loom-back-compat") version "0.4.3"
 
     id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }
@@ -46,6 +46,7 @@ stonecutter {
         match("26.1.2", "fabric", "neoforge")
         match("26.2", "fabric", "neoforge")
         match("26.3", "fabric", "neoforge")
+        match("26.4", "fabric", "neoforge")
         // NeoForge 自 1.20.2 才存在, 故 1.20.1 及更早只有 fabric 节点
         match("1.20.6", "fabric", "neoforge")
         match("1.20.1", "fabric")

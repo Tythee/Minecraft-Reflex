@@ -1,8 +1,10 @@
 plugins {
     id("dev.kikugie.stonecutter")
+    id("net.fabricmc.fabric-loom") version "1.20.1" apply false
+    id("net.fabricmc.fabric-loom-remap") version "1.20.1" apply false
 }
 
-stonecutter active "26.2-fabric" /* [SC] DO NOT EDIT */
+stonecutter active "26.4-fabric" /* [SC] DO NOT EDIT */
 
 // See https://stonecutter.kikugie.dev/wiki/config/params
 stonecutter parameters {
@@ -18,6 +20,7 @@ stonecutter parameters {
         match(loader, "fabric", "neoforge", "forge")
         // 1.13 起才有 net.minecraft.SharedConstants (dev 环境判定用)
         put("gte_1_13", current.parsed >= "1.13")
+        put("gte_26_4", current.parsed >= "26.4")
         put("gte_26_3", current.parsed >= "26.3")
         put("gte_26_2", current.parsed >= "26.2")
         put("gte_26_1", current.parsed >= "26.1")
@@ -81,6 +84,16 @@ stonecutter parameters {
             current.parsed < "1.21" -> "Lnet/minecraft/client/renderer/GameRenderer;render(FJZ)V"
             current.parsed < "26.3" -> "Lnet/minecraft/client/renderer/GameRenderer;render(Lnet/minecraft/client/DeltaTracker;Z)V"
             else -> "Lnet/minecraft/client/renderer/GameRenderer;render()V"
+        }
+    }\";"
+
+    // 26.2+ 的 renderFrame 将命令录制(GameRenderer#render)与实际队列提交(CommandEncoder#submit)拆成两步。
+    // RENDERSUBMIT_END 必须落在 CommandEncoder#submit() 之后，才能把真正的 vkQueueSubmit2KHR 纳入提交窗口。
+    swaps["command_submit_target"] = "\"${
+        when {
+            current.parsed < "26.2" -> ""
+            current.parsed < "26.3" -> "Lcom/mojang/blaze3d/systems/CommandEncoder;submit()V"
+            else -> "Lcom/mojang/renderpearl/api/commands/CommandEncoder;submit()V"
         }
     }\";"
 }

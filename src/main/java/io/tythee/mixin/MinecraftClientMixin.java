@@ -17,15 +17,20 @@ public abstract class MinecraftClientMixin {
     // Call site immediately before input events are polled
     // Pre-26: runTick(Z)V; 26.0+: RenderSystem#pollEvents()V
     @Unique
-    private static final String FRAME_START_TARGET = /*$ frame_start_target*/ "Lcom/mojang/blaze3d/systems/RenderSystem;pollEvents()V";
+    private static final String FRAME_START_TARGET = /*$ frame_start_target*/ "Lcom/mojang/blaze3d/systems/RenderSystem;pollEvents(Lcom/mojang/blaze3d/platform/SDLEventHandler;)V";
 
     // The frame-present call site keeps getting renamed by Mojang release to release:
     // Window#updateDisplay (<26), RenderSystem#flipFrame (26.1.x), GpuSurface#present (26.2+).
     @Unique
-    private static final String FLIP_FRAME_TARGET = /*$ flip_frame_target*/ "Lcom/mojang/blaze3d/systems/GpuSurface;present()V";
+    private static final String FLIP_FRAME_TARGET = /*$ flip_frame_target*/ "Lcom/mojang/renderpearl/api/device/GpuSurface;present()V";
 
     @Unique
-    private static final String GAME_RENDERER_RENDER = /*$ game_renderer_render_target*/ "Lnet/minecraft/client/renderer/GameRenderer;render(Lnet/minecraft/client/DeltaTracker;Z)V";
+    private static final String GAME_RENDERER_RENDER = /*$ game_renderer_render_target*/ "Lnet/minecraft/client/renderer/GameRenderer;render()V";
+
+    //? if gte_26_2 {
+    @Unique
+    private static final String COMMAND_SUBMIT_TARGET = /*$ command_submit_target*/ "Lcom/mojang/renderpearl/api/commands/CommandEncoder;submit()V";
+    //?}
 
     @Inject(
             method = "run",
@@ -78,7 +83,33 @@ public abstract class MinecraftClientMixin {
         ReflexClient.getScheduler().beforeRenderSubmit();
     }
 
+    //? if gte_26_2 {
+    // 26.2+ 在 CommandEncoder#submit() 之前落 GPU 结束时间戳（使其随本帧命令缓冲一并提交），
+    // 在 submit() 返回之后再落 RENDERSUBMIT_END，保证真正的 vkQueueSubmit2KHR 落在 RENDERSUBMIT 区间内。
     @Inject(
+            method = RENDER_FRAME,
+            at = @At(
+                    value = "INVOKE",
+                    target = COMMAND_SUBMIT_TARGET
+            )
+    )
+    private void beforeCommandSubmit(CallbackInfo ci) {
+        ReflexClient.getScheduler().beforeCommandSubmit();
+    }
+
+    @Inject(
+            method = RENDER_FRAME,
+            at = @At(
+                    value = "INVOKE",
+                    target = COMMAND_SUBMIT_TARGET,
+                    shift = At.Shift.AFTER
+            )
+    )
+    private void afterRenderSubmit(CallbackInfo ci) {
+        ReflexClient.getScheduler().afterCommandSubmitFallback();
+    }
+    //?} else {
+    /*@Inject(
             method = RENDER_FRAME,
             at = @At(
                     value = "INVOKE",
@@ -88,7 +119,7 @@ public abstract class MinecraftClientMixin {
     )
     private void afterRenderSubmit(CallbackInfo ci) {
         ReflexClient.getScheduler().afterRenderSubmit();
-    }
+    }*///?}
 
     @Inject(
             method = RENDER_FRAME,

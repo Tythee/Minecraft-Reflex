@@ -4,17 +4,17 @@ import static io.tythee.ReflexClient.LOGGER;
 
 //? if gte_26_2 {
 //? if gte_26_3 {
-/*import com.mojang.renderpearl.api.commands.CommandEncoder;
+import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.device.DeviceInfo;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.commands.GpuQueryPool;
-*///?}
+//?}
 //? if !gte_26_3 {
-import com.mojang.blaze3d.systems.CommandEncoder;
+/*import com.mojang.blaze3d.systems.CommandEncoder;
 import com.mojang.blaze3d.systems.DeviceInfo;
 import com.mojang.blaze3d.systems.GpuDevice;
 import com.mojang.blaze3d.systems.GpuQueryPool;
-//?}
+*///?}
 import com.mojang.blaze3d.systems.RenderSystem;
 
 import java.lang.invoke.MethodHandle;
@@ -54,21 +54,38 @@ public class GpuTimeCollector {
     private static GpuQueryPool queryPool = null;
     private static boolean loggedInit = false;
     private static MethodHandle getTimestampNowHandle = null;
+    private static MethodHandle getCalibrationOffsetHandle = null;
     private static long cachedOffset26 = 0;
+    private static boolean hasValidOffset26 = false;
+    private static String offsetSource26 = "uncalibrated";
     private static long lastCalibrateNs26 = 0;
     private static int nextCollectorId = 0;
+    /** 校准偏移合理性窗口: 换算后的 GPU 样本时刻与当前 System.nanoTime() 偏差不得超过 2s。 */
+    private static final long CALIBRATION_SANITY_WINDOW_NS = 2_000_000_000L;
 
     private final int slotId;
     private final int startSlot;
     private final int endSlot;
 
     static {
+        //? if gte_26_3 {
+        // 26.3+ RenderPearl: GpuDevice 变为接口，校准偏移由 FrontendGpuDevice#getTimestampCalibrationOffset()
+        // 直接提供（Vulkan 下若支持 VK_EXT_calibrated_timestamps 则零阻塞且高精度）。
         try {
+            Class<?> frontendCls = Class.forName("com.mojang.renderpearl.frontend.FrontendGpuDevice");
+            Method m = frontendCls.getDeclaredMethod("getTimestampCalibrationOffset");
+            m.setAccessible(true);
+            getCalibrationOffsetHandle = MethodHandles.lookup().unreflect(m);
+        } catch (Throwable ignored) {
+        }
+        //?} else {
+        /*try {
             Method m = GpuDevice.class.getDeclaredMethod("getTimestampNow");
             m.setAccessible(true);
             getTimestampNowHandle = MethodHandles.lookup().unreflect(m);
         } catch (Throwable ignored) {
         }
+        *///?}
     }
 
     public static synchronized void ensureInitialized() {
@@ -88,30 +105,94 @@ public class GpuTimeCollector {
         }
     }
 
+    private static boolean isOffsetPlausible(long offset, long sampleGpuNs, long now) {
+        if (sampleGpuNs == 0L) {
+            return true;
+        }
+        long diff = Math.abs(now - (sampleGpuNs + offset));
+        return diff <= CALIBRATION_SANITY_WINDOW_NS;
+    }
+
     public static long getGpuToSystemOffset26(GpuDevice device) {
+        return getGpuToSystemOffset26(device, 0L);
+    }
+
+    public static long getGpuToSystemOffset26(GpuDevice device, long sampleGpuNs) {
         long now = System.nanoTime();
-        if (now - lastCalibrateNs26 >= 1_000_000_000L || lastCalibrateNs26 == 0) {
-            float period = device.getDeviceInfo().timestampPeriod();
-            try {
-                if (getTimestampNowHandle != null) {
-                    long rawGpu = (long) getTimestampNowHandle.invoke(device);
-                    long gpuNs = (period == 1.0f) ? rawGpu : Math.round(rawGpu * (double) period);
-                    cachedOffset26 = System.nanoTime() - gpuNs;
-                    lastCalibrateNs26 = now;
+        boolean cacheValid = hasValidOffset26
+                && lastCalibrateNs26 != 0
+                && (now - lastCalibrateNs26 < 1_000_000_000L)
+                && isOffsetPlausible(cachedOffset26, sampleGpuNs, now);
+        if (cacheValid) {
+            return cachedOffset26;
+        }
+
+        float period = device.getDeviceInfo().timestampPeriod();
+        lastCalibrateNs26 = now;
+
+        // 1. 首选: 跨平台零阻塞 Vulkan DEVICE 单域校准（避开 MC 26.3/26.4 在 Windows 上误用
+        //    VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT 且丢弃 VkResult 导致 offset = -gpuNow 的原版 Bug）
+        long vkOffset = io.tythee.vulkan.VulkanLatencyManager.INSTANCE.calibrateGpuToSystemOffset(period);
+        if (vkOffset != Long.MIN_VALUE && isOffsetPlausible(vkOffset, sampleGpuNs, System.nanoTime())) {
+            cachedOffset26 = vkOffset;
+            hasValidOffset26 = true;
+            offsetSource26 = "vkCalibratedDevice";
+            return cachedOffset26;
+        }
+
+        // 2. 次选: 26.3+ RenderPearl 原生校准（OpenGL 或未开启 calibrated_timestamps 的 Vulkan）
+        try {
+            if (getCalibrationOffsetHandle != null) {
+                long candidate = (long) getCalibrationOffsetHandle.invoke(device);
+                if (isOffsetPlausible(candidate, sampleGpuNs, System.nanoTime())) {
+                    cachedOffset26 = candidate;
+                    hasValidOffset26 = true;
+                    offsetSource26 = "frontendCalibration";
                     return cachedOffset26;
                 }
-            } catch (Throwable ignored) {
             }
-            if (device.getDeviceInfo().backendName().contains("OpenGL")) {
-                long[] t = new long[1];
-                org.lwjgl.opengl.GL33C.glGetInteger64v(org.lwjgl.opengl.GL33C.GL_TIMESTAMP, t);
+        } catch (Throwable ignored) {
+        }
+
+        // 3. 26.2 Blaze3D GpuDevice#getTimestampNow()
+        try {
+            if (getTimestampNowHandle != null) {
+                long rawGpu = (long) getTimestampNowHandle.invoke(device);
+                if (rawGpu != 0L) {
+                    long gpuNs = (period == 1.0f) ? rawGpu : Math.round(rawGpu * (double) period);
+                    long candidate = System.nanoTime() - gpuNs;
+                    if (isOffsetPlausible(candidate, sampleGpuNs, System.nanoTime())) {
+                        cachedOffset26 = candidate;
+                        hasValidOffset26 = true;
+                        offsetSource26 = "getTimestampNow";
+                        return cachedOffset26;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 4. OpenGL GL_TIMESTAMP 兜底
+        if (device.getDeviceInfo().backendName().contains("OpenGL")) {
+            long[] t = new long[1];
+            org.lwjgl.opengl.GL33C.glGetInteger64v(org.lwjgl.opengl.GL33C.GL_TIMESTAMP, t);
+            if (t[0] != 0L) {
                 long gpuNs = (period == 1.0f) ? t[0] : Math.round(t[0] * (double) period);
-                cachedOffset26 = System.nanoTime() - gpuNs;
-                lastCalibrateNs26 = now;
-                return cachedOffset26;
+                long candidate = System.nanoTime() - gpuNs;
+                if (isOffsetPlausible(candidate, sampleGpuNs, System.nanoTime())) {
+                    cachedOffset26 = candidate;
+                    hasValidOffset26 = true;
+                    offsetSource26 = "glTimestamp";
+                    return cachedOffset26;
+                }
             }
         }
-        return cachedOffset26;
+
+        // 全部校准路径不可用或未通过健全性校验: 返回 Long.MIN_VALUE，由 checkQuery() 走查询就绪锚点兜底
+        hasValidOffset26 = false;
+        cachedOffset26 = 0L;
+        offsetSource26 = "queryAnchor";
+        return Long.MIN_VALUE;
     }
 
     // 26+ 由 DeviceInfo.timestampPeriod() 直接给出换算系数, 不需要运行时标定。
@@ -129,10 +210,9 @@ public class GpuTimeCollector {
         return "n/a";
     }
 
-    // 诊断用: 26+ 分支同样保留, 供 ReflexScheduler 统一调用。
-    // 该分支的 offset 来自 getGpuToSystemOffset26(驱动 period + getTimestampNow), 不走两级回退。
+    // 诊断用: 返回当前实际生效的 GPU->系统时钟偏移来源。
     public static String offsetSourceDebug() {
-        return "timestampPeriod";
+        return offsetSource26;
     }
 
     public static long offsetValueNs() {
@@ -189,17 +269,16 @@ public class GpuTimeCollector {
         float period = device.getDeviceInfo().timestampPeriod();
 
         // 1. Independently fetch start timestamp
-        if (startTimeSystem == null) {
+        if (startTimeGpu == null) {
             OptionalLong startVal = queryPool.getValue(startSlot);
             if (startVal.isPresent()) {
                 long rawStart = startVal.getAsLong();
                 startTimeGpu = (period == 1.0f) ? rawStart : Math.round(rawStart * (double) period);
-                long offset = getGpuToSystemOffset26(device);
-                if (offset == 0) {
-                    offset = sleepReturnTime - startTimeGpu;
+                long offset = getGpuToSystemOffset26(device, startTimeGpu);
+                if (offset != Long.MIN_VALUE) {
+                    this.clockOffset = offset;
+                    startTimeSystem = startTimeGpu + offset;
                 }
-                this.clockOffset = offset;
-                startTimeSystem = startTimeGpu + offset;
             }
         }
 
@@ -209,9 +288,21 @@ public class GpuTimeCollector {
             if (endVal.isPresent()) {
                 long rawEnd = endVal.getAsLong();
                 endTimeGpu = (period == 1.0f) ? rawEnd : Math.round(rawEnd * (double) period);
-                long offset = (this.clockOffset != 0) ? this.clockOffset : getGpuToSystemOffset26(device);
-                this.clockOffset = offset;
-                endTimeSystem = endTimeGpu + offset;
+                long offset = (this.clockOffset != 0) ? this.clockOffset : getGpuToSystemOffset26(device, endTimeGpu);
+                if (offset != Long.MIN_VALUE) {
+                    this.clockOffset = offset;
+                    endTimeSystem = endTimeGpu + offset;
+                    if (startTimeSystem == null && startTimeGpu != null) {
+                        startTimeSystem = startTimeGpu + offset;
+                    }
+                } else {
+                    // 校准不可用时的兜底: 以结果就绪时刻为锚点，用同一时钟域的 gpuSpan 反推起点
+                    long anchorNs = System.nanoTime();
+                    this.clockOffset = 0L;
+                    endTimeSystem = anchorNs;
+                    long spanNs = (startTimeGpu != null) ? Math.max(0L, endTimeGpu - startTimeGpu) : 0L;
+                    startTimeSystem = endTimeSystem - spanNs;
+                }
                 if (startTimeSystem == null) {
                     startTimeSystem = Math.max(0, endTimeSystem - 15_000_000L);
                 }

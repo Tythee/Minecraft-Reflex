@@ -5,6 +5,17 @@
   "reflex.config.reflexEnabled": "Enable Reflex",
   "reflex.config.reflexEnabled.tooltip": "Turn Reflex-style frame-alignment low-latency scheduling on or off.",
 
+  "reflex.config.latencyBackendMode": "Low-Latency Backend (Vulkan)",
+  "reflex.config.latencyBackendMode.auto": "Auto (Prefer Native Vendor)",
+  "reflex.config.latencyBackendMode.software": "Force Software Scheduler",
+  "reflex.config.latencyBackendMode.tooltip": "Under the Vulkan backend, prefer native vendor low-latency extensions (NVIDIA VK_NV_low_latency2 / AMD VK_AMD_anti_lag) and automatically fall back to the software scheduler when unavailable.",
+
+  "reflex.config.lowLatencyBoost": "NVIDIA Reflex + Boost",
+  "reflex.config.lowLatencyBoost.tooltip": "Applies when native NVIDIA Reflex is active: keeps GPU clocks elevated to reduce CPU-bound latency at slightly higher power usage.",
+
+  "reflex.config.syncNativeFpsLimit": "Sync FPS Limit to Native Driver",
+  "reflex.config.syncNativeFpsLimit.tooltip": "Forward Minecraft's framerate limit to the native driver (minimumIntervalUs / maxFPS) for lower-latency frame pacing.",
+
   "reflex.config.timelineDiagram": "Timeline Diagram",
   "reflex.config.timelineDiagram.tooltip": "Show a per-frame Gantt chart of marker positions and alignment quality in the F3 debug overlay.",
 
@@ -14,6 +25,6 @@
   "reflex.config.enableDiagnosticLogging": "Diagnostic Logging",
   "reflex.config.enableDiagnosticLogging.tooltip": "Log a Summary and the Internals sleep-decision trace once per second. Once GPU timestamps are ready, a per-marker Timestamps line is added too. (On by default in a dev environment, off in production.)",
 
-  "reflex.config.manualSleepOffsetMs": "Manual Sleep Offset (ms)",
-  "reflex.config.manualSleepOffsetMs.tooltip": "Add a manual bias to the computed sleep duration: positive wakes later, negative wakes earlier (limited by never sleeping at all)."
+  "reflex.config.manualSleepOffsetMs": "Manual Alignment Offset (ms)",
+  "reflex.config.manualSleepOffsetMs.tooltip": "Shift the software scheduler's alignment target (directly offsets target AlignErr): positive submits later, negative submits earlier (floored at no sleep)."
 }

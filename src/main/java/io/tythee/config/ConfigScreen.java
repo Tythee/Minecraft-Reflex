@@ -75,6 +75,40 @@ public class ConfigScreen {
                         .setSaveConsumer(ModConfig.INSTANCE::setReflexEnabled)
                         .build());
 
+        //? if gte_26_2 {
+        generalCategory.addEntry(
+                entryBuilder.startEnumSelector(
+                                label("reflex.config.latencyBackendMode"),
+                                ModConfig.LatencyBackendMode.class,
+                                ModConfig.INSTANCE.getLatencyBackendMode())
+                        .setDefaultValue(ModConfig.LatencyBackendMode.AUTO)
+                        .setEnumNameProvider(v -> text(raw(
+                                v == ModConfig.LatencyBackendMode.AUTO
+                                        ? "reflex.config.latencyBackendMode.auto"
+                                        : "reflex.config.latencyBackendMode.software")))
+                        .setTooltip(text(raw("reflex.config.latencyBackendMode.tooltip")))
+                        .setSaveConsumer(ModConfig.INSTANCE::setLatencyBackendMode)
+                        .build());
+
+        generalCategory.addEntry(
+                entryBuilder.startBooleanToggle(
+                                label("reflex.config.lowLatencyBoost"),
+                                ModConfig.INSTANCE.isLowLatencyBoost())
+                        .setDefaultValue(false)
+                        .setTooltip(text(raw("reflex.config.lowLatencyBoost.tooltip")))
+                        .setSaveConsumer(ModConfig.INSTANCE::setLowLatencyBoost)
+                        .build());
+
+        generalCategory.addEntry(
+                entryBuilder.startBooleanToggle(
+                                label("reflex.config.syncNativeFpsLimit"),
+                                ModConfig.INSTANCE.isSyncNativeFpsLimit())
+                        .setDefaultValue(true)
+                        .setTooltip(text(raw("reflex.config.syncNativeFpsLimit.tooltip")))
+                        .setSaveConsumer(ModConfig.INSTANCE::setSyncNativeFpsLimit)
+                        .build());
+        //?}
+
         generalCategory.addEntry(
                 entryBuilder.startBooleanToggle(
                                 label("reflex.config.timelineDiagram"),
@@ -119,8 +153,6 @@ public class ConfigScreen {
                                 label("reflex.config.manualSleepOffsetMs"),
                                 ModConfig.INSTANCE.getManualSleepOffsetMs())
                         .setDefaultValue(0.0d)
-                        .setMin(-5.0d)
-                        .setMax(5.0d)
                         //? if !gte_1_16 {
                         /*.setTooltip(raw("reflex.config.manualSleepOffsetMs.tooltip"))
                         *///?} else {
