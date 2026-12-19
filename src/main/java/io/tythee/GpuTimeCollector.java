@@ -40,6 +40,10 @@ public class GpuTimeCollector {
     public Long projectedGpuFinishNs = null;
     /** 本帧是否真的执行过一次对齐(sleep 拿到过正目标)。false 时 AlignErr 无意义。 */
     public boolean alignmentPerformed = false;
+    /** 26.2+ Vulkan 帧末提交对应的 Timeline Semaphore 计数器值（0 表示非 Vulkan 或尚未提交）。 */
+    public long vulkanSubmitIndex = 0L;
+    /** 本帧并行 VBlank 对齐瞄准的上屏信号时刻（System.nanoTime 域；0 表示未启用 VBlank 对齐）。 */
+    public long targetVBlankNs = 0L;
 
     public Long startTimeSystem = null;
     public Long endTimeSystem = null;
@@ -335,6 +339,8 @@ public class GpuTimeCollector {
         clockOffset = 0;
         projectedGpuFinishNs = null;
         alignmentPerformed = false;
+        vulkanSubmitIndex = 0L;
+        targetVBlankNs = 0L;
     }
 }
 //?} elif gte_1_13 {
@@ -367,6 +373,9 @@ public class GpuTimeCollector {
     public Long projectedGpuFinishNs = null;
     // 本帧是否真的执行过一次对齐(sleep 拿到过正目标)。false 时 AlignErr 无意义。
     public boolean alignmentPerformed = false;
+    // 26.2+ Vulkan 帧末提交对应的 Timeline Semaphore 计数器值（OpenGL 下恒为 0）。
+    public long vulkanSubmitIndex = 0L;
+    public long targetVBlankNs = 0L;
 
     public Long startTimeSystem = null;
     public Long endTimeSystem = null;
@@ -796,6 +805,8 @@ public class GpuTimeCollector {
         clockOffset = 0;
         projectedGpuFinishNs = null;
         alignmentPerformed = false;
+        vulkanSubmitIndex = 0L;
+        targetVBlankNs = 0L;
     }
 }
 *///?} else {
@@ -821,6 +832,8 @@ public class GpuTimeCollector {
     public long sleepDurationNs;
     public Long projectedGpuFinishNs = null;
     public boolean alignmentPerformed = false;
+    public long vulkanSubmitIndex = 0L;
+    public long targetVBlankNs = 0L;
 
     public Long startTimeSystem = null;
     public Long endTimeSystem = null;
@@ -1018,6 +1031,8 @@ public class GpuTimeCollector {
         clockOffset = 0;
         projectedGpuFinishNs = null;
         alignmentPerformed = false;
+        vulkanSubmitIndex = 0L;
+        targetVBlankNs = 0L;
     }
 }
 *///?}

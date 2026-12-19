@@ -33,12 +33,12 @@ public abstract class VulkanDeviceMixin {
     @Inject(method = "<init>", at = @At("RETURN"))
     private void reflex$onVulkanDeviceInit(CallbackInfo ci) {
         String name = (this.deviceInfo != null) ? this.deviceInfo.name() : "Unknown Vulkan GPU";
-        VulkanLatencyManager.INSTANCE.onDeviceCreated(this.vkDevice, name);
+        VulkanLatencyManager.INSTANCE.onDeviceCreated(this, this.vkDevice, name);
     }
 
     @Inject(method = "close", at = @At("HEAD"))
     private void reflex$onVulkanDeviceClose(CallbackInfo ci) {
-        VulkanLatencyManager.INSTANCE.onDeviceDestroyed(this.vkDevice);
+        VulkanLatencyManager.INSTANCE.onDeviceDestroyed(this, this.vkDevice);
     }
 }
 //?}

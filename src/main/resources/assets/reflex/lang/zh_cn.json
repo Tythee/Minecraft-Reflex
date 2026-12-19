@@ -1,6 +1,7 @@
 {
   "reflex.config.title": "Reflex AntiLag 设置",
   "reflex.config.category.general": "常规设置",
+  "reflex.config.category.display_debug": "显示与调试",
 
   "reflex.config.reflexEnabled": "启用 Reflex",
   "reflex.config.reflexEnabled.tooltip": "开启或关闭基于 Reflex 原理的帧对齐低延迟调度",
@@ -14,7 +15,22 @@
   "reflex.config.lowLatencyBoost.tooltip": "仅在原厂 NVIDIA Reflex 生效时有效：保持 GPU 较高运行频率以进一步降低 CPU 瓶颈场景下的输入延迟（功耗略增）",
 
   "reflex.config.syncNativeFpsLimit": "同步游戏帧率上限到原厂驱动",
-  "reflex.config.syncNativeFpsLimit.tooltip": "将 Minecraft 视频设置中的帧率上限透传给原厂驱动（minimumIntervalUs / maxFPS），由驱动执行更低延迟的帧率步调控制",
+  "reflex.config.syncNativeFpsLimit.tooltip": "将帧率上限透传给原厂驱动（minimumIntervalUs / maxFPS）并跳过原版帧尾限帧，消除双重锁帧相位打架",
+
+  "reflex.config.frameStartFpsCap": "软件帧首精准锁帧",
+  "reflex.config.frameStartFpsCap.tooltip": "软件调度模式下在帧首（采样输入前）接管锁帧并跳过原版帧尾限帧，降低限帧场景下的输入延迟与抖动",
+
+  "reflex.config.vrrAutoFpsCap": "VRR 自动低延迟帧率上限",
+  "reflex.config.vrrAutoFpsCap.tooltip": "适用于 G-SYNC / FreeSync + 垂直同步显示器：按当前刷新率自动施加略低于刷新率的上限（如 144Hz→138.5、240Hz→225），防止顶满刷新率退化为高延迟固定 V-Sync",
+
+  "reflex.config.customFpsLimit": "精确帧率上限 (0=跟随原版)",
+  "reflex.config.customFpsLimit.tooltip": "1 FPS 步进的精确帧率上限（1~1000，设为 0 则沿用原版视频设置中的帧率滑块）；同时作用于软件帧首锁帧与原厂驱动透传",
+
+  "reflex.config.vulkanPresentWait": "Vulkan 固定 V-Sync 低延迟 (present_wait)",
+  "reflex.config.vulkanPresentWait.tooltip": "Vulkan 软件模式下在 FIFO 垂直同步时启用并行 VBlank 上屏对齐与 VK_KHR_present_wait 队列深度上限保护，重载自动退让且连续超时自动熔断",
+
+  "reflex.config.vulkanSemaphoreWait": "Vulkan 信号量中断唤醒",
+  "reflex.config.vulkanSemaphoreWait.tooltip": "Vulkan 软件模式下使用 Timeline Semaphore（submitSemaphore）替代 1ms 轮询，GPU 完成在途帧时即时唤醒重算，消除轮询锯齿",
 
   "reflex.config.timelineDiagram": "时序流程图展示 (Timeline Diagram)",
   "reflex.config.timelineDiagram.tooltip": "在 F3 调试面板中以多行甘特图逐帧展示各标记的实测位置与对齐质量",

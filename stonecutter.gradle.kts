@@ -27,6 +27,8 @@ stonecutter parameters {
         put("lt_26", current.parsed < "26")
         // 渲染管线分界: 1.21.5 起 blaze3d 迁到 com.mojang.blaze3d.opengl
         put("gte_1_21_5", current.parsed >= "1.21.5")
+        // 1.21.2 起引入 FramerateLimitTracker 与 Window#isIconified()
+        put("gte_1_21_2", current.parsed >= "1.21.2")
         // 1.20.5 起 GameRenderer#render 收 DeltaTracker, Window#updateDisplay 收 TracyFrameCapture
         put("gte_1_20_5", current.parsed >= "1.20.5")
         // 1.20 起 DebugScreenOverlay#renderLines 收 GuiGraphics (此前是 PoseStack),

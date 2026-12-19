@@ -58,7 +58,8 @@ public abstract class VulkanGpuSurfaceMixin {
             VulkanLatencyManager.INSTANCE.prepareSwapchainCreateInfo(createInfo, stack);
             int res = KHRSwapchain.vkCreateSwapchainKHR(vkDevice, createInfo, allocator, pSwapchain);
             if (res == VK10.VK_SUCCESS && pSwapchain != null && pSwapchain.remaining() > 0) {
-                VulkanLatencyManager.INSTANCE.onSwapchainCreated(vkDevice, pSwapchain.get(pSwapchain.position()));
+                VulkanLatencyManager.INSTANCE.onSwapchainCreated(
+                        vkDevice, pSwapchain.get(pSwapchain.position()), createInfo.presentMode());
             }
             return res;
         } finally {
@@ -76,11 +77,13 @@ public abstract class VulkanGpuSurfaceMixin {
     )
     private int reflex$queuePresentWithLatency(VkQueue queue, VkPresentInfoKHR presentInfo) {
         long savedPNext = presentInfo.pNext();
+        int res = VK10.VK_ERROR_UNKNOWN;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             savedPNext = VulkanLatencyManager.INSTANCE.beforeQueuePresent(presentInfo, stack);
-            return KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+            res = KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+            return res;
         } finally {
-            VulkanLatencyManager.INSTANCE.afterQueuePresent(presentInfo, savedPNext);
+            VulkanLatencyManager.INSTANCE.afterQueuePresent(presentInfo, savedPNext, res);
         }
     }
 }

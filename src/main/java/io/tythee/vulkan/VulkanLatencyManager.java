@@ -3,32 +3,44 @@ package io.tythee.vulkan;
 //? if gte_26_2 {
 import io.tythee.NativeFrameTimingReport;
 import io.tythee.NativeLatencyBridge;
+import io.tythee.PresentWaitPolicy;
 import io.tythee.ReflexClient;
+import io.tythee.VulkanSoftwareBridge;
 import io.tythee.config.ModConfig;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.EXTCalibratedTimestamps;
 import org.lwjgl.vulkan.KHRCalibratedTimestamps;
+import org.lwjgl.vulkan.KHRPresentId;
+import org.lwjgl.vulkan.KHRPresentWait;
+import org.lwjgl.vulkan.KHRSurface;
+import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.VK10;
+import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VKCapabilitiesDevice;
 import org.lwjgl.vulkan.VkCalibratedTimestampInfoKHR;
 import org.lwjgl.vulkan.VkDevice;
+import org.lwjgl.vulkan.VkPresentIdKHR;
 import org.lwjgl.vulkan.VkPresentInfoKHR;
+import org.lwjgl.vulkan.VkSemaphoreWaitInfo;
 import org.lwjgl.vulkan.VkSwapchainCreateInfoKHR;
 
 import java.nio.LongBuffer;
 import java.util.Locale;
 
 /**
- * Vulkan 原生厂家抗延迟总控（单例，26.2+）。
+ * Vulkan 低延迟总控（单例，26.2+）。
  *
  * 职责:
- *   1) 在 VulkanDevice 创建时按设备实际启用的扩展能力选择后端（优先 NVIDIA VK_NV_low_latency2，其次 AMD VK_AMD_anti_lag）；
+ *   1) 在 VulkanDevice 创建时按设备实际启用的扩展能力选择原生厂家后端（优先 NVIDIA VK_NV_low_latency2，其次 AMD VK_AMD_anti_lag）；
  *   2) 维护 Swapchain / DXGI 呈现路径状态、配置热同步（Reflex 开关、Boost、FPS 上限透传）；
- *   3) 运行期任何原厂 API 抛错或返回非预期错误时自动熔断回退到软件调度器，绝不卡死或崩端；
- *   4) 向 {@link NativeLatencyBridge} 注册钩子，使调度器与 F3 面板无需直接引用 LWJGL Vulkan 类。
+ *   3) 为所有 Vulkan 设备（N/A/I 通用）提供软件调度增强：
+ *      - {@code VK_KHR_present_wait} 固定刷新率 V-Sync 队列深度控制（带重载退让与超时熔断）；
+ *      - {@code VulkanCommandEncoder#submitSemaphore}（Timeline Semaphore）硬件中断唤醒替代 1ms 轮询；
+ *   4) 运行期任何原厂 API 抛错或返回非预期错误时自动熔断回退到软件调度器，绝不卡死或崩端；
+ *   5) 向 {@link NativeLatencyBridge} 与 {@link VulkanSoftwareBridge} 注册钩子，使调度器与 F3 面板无需直接引用 LWJGL Vulkan 类。
  */
-public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks {
+public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, VulkanSoftwareBridge.Hooks {
     public static final VulkanLatencyManager INSTANCE = new VulkanLatencyManager();
 
     /** Minecraft 帧率滑块 >= 260 代表无限制 (Options.UNLIMITED_FRAMERATE_CUTOFF)。 */
@@ -44,16 +56,31 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks {
     private volatile long currentFrameId = 0L;
     private volatile int lastSyncedFpsLimit = 0;
 
+    // 跨厂商通用 Vulkan 软件增强状态 (VK_KHR_present_wait + submitSemaphore)
+    private volatile long activeSwapchain = 0L;
+    private volatile int activePresentMode = -1;
+    private volatile boolean presentWaitSupported = false;
+    private long swapchainLastPresentId = 0L;
+    private long inflightPresentId = 0L;
+    private volatile long lastSubmittedPresentId = 0L;
+    private final PresentWaitPolicy presentWaitPolicy = new PresentWaitPolicy();
+
+    private volatile Object activeDeviceOwner = null;
+    private volatile Object submitSemaphoreOwner = null;
+    private volatile long submitSemaphore = 0L;
+    private volatile boolean submitSemaphoreFaulted = false;
+
     private VulkanLatencyManager() {
     }
 
     // ==================== 设备与呈现面生命周期（由 Vulkan Mixin 调用） ====================
 
-    public void onDeviceCreated(VkDevice vkDevice, String deviceName) {
+    public void onDeviceCreated(Object deviceOwner, VkDevice vkDevice, String deviceName) {
         if (vkDevice == null) {
             return;
         }
-        onDeviceDestroyed(this.activeDevice);
+        onDeviceDestroyed(this.activeDeviceOwner, this.activeDevice);
+        this.activeDeviceOwner = deviceOwner;
 
         this.activeDevice = vkDevice;
         this.faulted = false;
@@ -62,8 +89,18 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks {
         this.configDirty = true;
         this.currentFrameId = 0L;
         this.lastSyncedFpsLimit = 0;
+        this.activeSwapchain = 0L;
+        this.activePresentMode = -1;
+        this.swapchainLastPresentId = 0L;
+        this.inflightPresentId = 0L;
+        this.lastSubmittedPresentId = 0L;
+        this.presentWaitPolicy.resetAll();
+        this.submitSemaphoreFaulted = false;
 
         VKCapabilitiesDevice caps = vkDevice.getCapabilities();
+        this.presentWaitSupported = caps.VK_KHR_present_id
+                && caps.VK_KHR_present_wait
+                && caps.vkWaitForPresentKHR != 0L;
         NativeLatencyBackend chosen = null;
 
         try {
@@ -84,31 +121,64 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks {
         }
 
         this.backend = chosen;
+        VulkanSoftwareBridge.register(this);
         if (chosen != null) {
             NativeLatencyBridge.register(this);
-            ReflexClient.LOGGER.info("[Reflex Native] 已探测并挂载 {} | GPU: {}", chosen.name(), deviceName);
+            ReflexClient.LOGGER.info("[Reflex Native] 已探测并挂载 {} | PresentWait: {} | GPU: {}",
+                    chosen.name(), presentWaitSupported ? "ON" : "OFF", deviceName);
         } else {
             NativeLatencyBridge.unregister(this);
             ReflexClient.LOGGER.info(
-                    "[Reflex Native] 当前 Vulkan 设备未暴露 VK_NV_low_latency2 / VK_AMD_anti_lag（如 Intel XeLL 暂仅支持 DX12），使用软件帧对齐调度 | GPU: {}",
-                    deviceName);
+                    "[Reflex Native] 当前 Vulkan 设备未暴露 VK_NV_low_latency2 / VK_AMD_anti_lag（如 Intel XeLL 暂仅支持 DX12），使用软件帧对齐调度 | PresentWait: {} | GPU: {}",
+                    presentWaitSupported ? "ON" : "OFF", deviceName);
         }
     }
 
-    public void onDeviceDestroyed(VkDevice vkDevice) {
+    public void onDeviceDestroyed(Object deviceOwner, VkDevice vkDevice) {
         if (vkDevice == null || (this.activeDevice != null && this.activeDevice != vkDevice)) {
             return;
         }
         NativeLatencyBackend b = this.backend;
         this.backend = null;
         this.activeDevice = null;
+        this.activeDeviceOwner = null;
         this.dxgiSurfaceActive = false;
+        this.activeSwapchain = 0L;
+        this.activePresentMode = -1;
+        this.presentWaitSupported = false;
+        this.swapchainLastPresentId = 0L;
+        this.inflightPresentId = 0L;
+        this.lastSubmittedPresentId = 0L;
+        // 仅清理属于被销毁设备的 submitSemaphore，避免重建设备时新 VulkanCommandEncoder 先于 onDeviceCreated 注册的句柄被误清
+        if (deviceOwner == null || this.submitSemaphoreOwner == deviceOwner) {
+            this.submitSemaphore = 0L;
+            this.submitSemaphoreOwner = null;
+            this.submitSemaphoreFaulted = false;
+        }
+        this.presentWaitPolicy.resetAll();
         NativeLatencyBridge.unregister(this);
+        VulkanSoftwareBridge.unregister(this);
         if (b != null) {
             try {
                 b.close(vkDevice);
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    public void registerSubmitSemaphore(Object deviceOwner, long semaphoreHandle) {
+        if (semaphoreHandle != 0L) {
+            this.submitSemaphoreOwner = deviceOwner;
+            this.submitSemaphore = semaphoreHandle;
+            this.submitSemaphoreFaulted = false;
+        }
+    }
+
+    public void unregisterSubmitSemaphore(Object deviceOwner, long semaphoreHandle) {
+        if (this.submitSemaphore == semaphoreHandle
+                && (deviceOwner == null || this.submitSemaphoreOwner == deviceOwner)) {
+            this.submitSemaphore = 0L;
+            this.submitSemaphoreOwner = null;
         }
     }
 
@@ -124,12 +194,22 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks {
         }
     }
 
-    public void onSwapchainCreated(VkDevice device, long swapchain) {
-        NativeLatencyBackend b = this.backend;
-        if (b == null || faulted || device != this.activeDevice) {
+    public void onSwapchainCreated(VkDevice device, long swapchain, int presentMode) {
+        if (device != this.activeDevice) {
             return;
         }
         this.dxgiSurfaceActive = false;
+        this.activeSwapchain = swapchain;
+        this.activePresentMode = presentMode;
+        this.swapchainLastPresentId = 0L;
+        this.inflightPresentId = 0L;
+        this.lastSubmittedPresentId = 0L;
+        this.presentWaitPolicy.resetForSwapchainChange();
+
+        NativeLatencyBackend b = this.backend;
+        if (b == null || faulted) {
+            return;
+        }
         try {
             boolean enabled = shouldDriverPace();
             int fpsLimit = resolveNativeFpsLimit();
@@ -142,6 +222,14 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks {
     }
 
     public void onSwapchainDestroyed(long swapchain) {
+        if (this.activeSwapchain != 0L && (swapchain == 0L || this.activeSwapchain == swapchain)) {
+            this.activeSwapchain = 0L;
+            this.activePresentMode = -1;
+            this.swapchainLastPresentId = 0L;
+            this.inflightPresentId = 0L;
+            this.lastSubmittedPresentId = 0L;
+            this.presentWaitPolicy.resetForSwapchainChange();
+        }
         NativeLatencyBackend b = this.backend;
         if (b == null) {
             return;
@@ -155,6 +243,10 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks {
     /** 26.4 Windows 实验性 DXGI Present 路径激活时回调。 */
     public void onDxgiSurfaceActive() {
         this.dxgiSurfaceActive = true;
+        this.activeSwapchain = 0L;
+        this.activePresentMode = -1;
+        this.lastSubmittedPresentId = 0L;
+        this.presentWaitPolicy.resetForSwapchainChange();
         NativeLatencyBackend b = this.backend;
         if (b != null && !faulted) {
             if (b.requiresVulkanSwapchain()) {
@@ -174,29 +266,75 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks {
         }
     }
 
-    public long beforeQueuePresent(VkPresentInfoKHR presentInfo, MemoryStack stack) {
-        long oldPNext = presentInfo.pNext();
-        NativeLatencyBackend b = this.backend;
-        if (b == null || faulted || !b.isReady()) {
-            return oldPNext;
-        }
-        try {
-            syncModeIfNeeded(b);
-            return b.beforeQueuePresent(presentInfo, currentFrameId, stack);
-        } catch (Throwable t) {
-            tripFault("beforeQueuePresent", t);
-            return oldPNext;
-        }
+    private boolean isFifoPresentMode() {
+        return activePresentMode == KHRSurface.VK_PRESENT_MODE_FIFO_KHR
+                || activePresentMode == KHRSurface.VK_PRESENT_MODE_FIFO_RELAXED_KHR;
     }
 
-    public void afterQueuePresent(VkPresentInfoKHR presentInfo, long savedPNext) {
+    public long beforeQueuePresent(VkPresentInfoKHR presentInfo, MemoryStack stack) {
+        long oldPNext = presentInfo.pNext();
+        this.inflightPresentId = 0L;
+        boolean presentIdAttachedByBackend = false;
+
         NativeLatencyBackend b = this.backend;
-        if (b == null) {
-            return;
+        if (b != null && !faulted && b.isReady()) {
+            try {
+                syncModeIfNeeded(b);
+                b.beforeQueuePresent(presentInfo, currentFrameId, stack);
+                presentIdAttachedByBackend = (presentInfo.pNext() != oldPNext);
+                if (presentIdAttachedByBackend && currentFrameId > swapchainLastPresentId) {
+                    swapchainLastPresentId = currentFrameId;
+                    inflightPresentId = currentFrameId;
+                }
+            } catch (Throwable t) {
+                tripFault("beforeQueuePresent", t);
+                presentInfo.pNext(oldPNext);
+                presentIdAttachedByBackend = false;
+                inflightPresentId = 0L;
+            }
         }
-        try {
-            b.afterQueuePresent(presentInfo, savedPNext);
-        } catch (Throwable ignored) {
+
+        // 若未由原生后端挂载 VkPresentIdKHR（例如 Intel / AMD / 原厂熔断），且设备支持 present_wait，
+        // 为 FIFO Swapchain 挂载严格递增的 VkPresentIdKHR，供软件模式帧首执行 vkWaitForPresentKHR。
+        if (!presentIdAttachedByBackend
+                && presentWaitSupported
+                && activeSwapchain != 0L
+                && isFifoPresentMode()
+                && currentFrameId > swapchainLastPresentId) {
+            long pidVal = currentFrameId;
+            VkPresentIdKHR pid = VkPresentIdKHR.calloc(stack)
+                    .sType$Default()
+                    .pNext(presentInfo.pNext())
+                    .swapchainCount(1)
+                    .pPresentIds(stack.longs(pidVal));
+            presentInfo.pNext(pid.address());
+            swapchainLastPresentId = pidVal;
+            inflightPresentId = pidVal;
+        }
+        return oldPNext;
+    }
+
+    public void afterQueuePresent(VkPresentInfoKHR presentInfo, long savedPNext, int presentResult) {
+        NativeLatencyBackend b = this.backend;
+        if (b != null) {
+            try {
+                b.afterQueuePresent(presentInfo, savedPNext);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (presentInfo != null) {
+            presentInfo.pNext(savedPNext);
+        }
+        long submitted = this.inflightPresentId;
+        this.inflightPresentId = 0L;
+        if (presentResult == VK10.VK_SUCCESS || presentResult == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
+            if (submitted > 0L) {
+                this.lastSubmittedPresentId = submitted;
+            }
+        } else if (presentResult == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR
+                || presentResult == KHRSurface.VK_ERROR_SURFACE_LOST_KHR) {
+            this.lastSubmittedPresentId = 0L;
+            this.presentWaitPolicy.recordWaitResult(PresentWaitPolicy.WaitOutcome.OUT_OF_DATE, null);
         }
     }
 
@@ -282,6 +420,13 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks {
     private int resolveNativeFpsLimit() {
         if (!ModConfig.INSTANCE.isSyncNativeFpsLimit()) {
             return 0;
+        }
+        try {
+            int resolved = ReflexClient.getScheduler().getResolvedNativeFpsLimit();
+            if (resolved >= 0) {
+                return resolved;
+            }
+        } catch (Throwable ignored) {
         }
         try {
             Minecraft mc = Minecraft.getInstance();
@@ -461,12 +606,185 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks {
     }
 
     @Override
+    public boolean isNativeFpsCapActive() {
+        return isNativeReady()
+                && ModConfig.INSTANCE.isSyncNativeFpsLimit()
+                && lastSyncedFpsLimit > 0;
+    }
+
+    @Override
     public String getActiveBackendLabel() {
         NativeLatencyBackend b = this.backend;
         if (b == null || !isNativeReady()) {
             return null;
         }
         return b.displayLabel(ModConfig.INSTANCE.isLowLatencyBoost(), lastSyncedFpsLimit);
+    }
+
+    // ==================== VulkanSoftwareBridge.Hooks 实现 ====================
+
+    @Override
+    public void onSoftwareFrameStart(long frameId) {
+        this.currentFrameId = frameId;
+        // 即使处于软件模式，如果原生后端仍附着在 Swapchain 上，也及时同步禁用状态避免驱动侧残留休眠模式
+        NativeLatencyBackend b = this.backend;
+        if (b != null && !faulted && b.isReady() && configDirty) {
+            try {
+                syncModeIfNeeded(b);
+            } catch (Throwable t) {
+                tripFault("onSoftwareFrameStart", t);
+            }
+        }
+    }
+
+    @Override
+    public boolean isFixedVsyncActive() {
+        return activeDevice != null && activeSwapchain != 0L && isFifoPresentMode() && !dxgiSurfaceActive;
+    }
+
+    @Override
+    public long waitForPresentIfNeeded(
+            long nextFrameId,
+            double refreshRateHz,
+            boolean windowIconified,
+            int depthCeiling) {
+        VkDevice dev = this.activeDevice;
+        long sc = this.activeSwapchain;
+        if (dev == null || sc == 0L || !presentWaitSupported || !isFifoPresentMode() || dxgiSurfaceActive) {
+            return -1L;
+        }
+        if (presentWaitPolicy.isCircuitBroken()) {
+            return -1L;
+        }
+        if (windowIconified) {
+            presentWaitPolicy.resetForSwapchainChange();
+            return -1L;
+        }
+        long targetPresentId = presentWaitPolicy.selectTargetPresentId(lastSubmittedPresentId, depthCeiling);
+        if (targetPresentId <= 0L) {
+            return -1L;
+        }
+
+        long timeoutNs = PresentWaitPolicy.computeTimeoutNs(refreshRateHz);
+        long startNs = System.nanoTime();
+        int res;
+        try {
+            res = KHRPresentWait.vkWaitForPresentKHR(dev, sc, targetPresentId, timeoutNs);
+        } catch (Throwable t) {
+            presentWaitPolicy.recordWaitResult(PresentWaitPolicy.WaitOutcome.ERROR, t.toString());
+            ReflexClient.LOGGER.warn("[Reflex Vulkan] vkWaitForPresentKHR 异常，已会话级熔断回退纯软件对齐: {}", t.toString());
+            return -1L;
+        }
+        long endNs = System.nanoTime();
+        long elapsedNs = Math.max(0L, endNs - startNs);
+
+        if (res == VK10.VK_SUCCESS) {
+            presentWaitPolicy.recordWaitResult(PresentWaitPolicy.WaitOutcome.SUCCESS, null);
+            return elapsedNs;
+        }
+        if (res == VK10.VK_TIMEOUT) {
+            boolean wasBroken = presentWaitPolicy.isCircuitBroken();
+            presentWaitPolicy.recordWaitResult(PresentWaitPolicy.WaitOutcome.TIMEOUT, null);
+            if (!wasBroken && presentWaitPolicy.isCircuitBroken()) {
+                ReflexClient.LOGGER.warn(
+                        "[Reflex Vulkan] vkWaitForPresentKHR 连续超时（{}），已会话级熔断回退纯软件对齐",
+                        presentWaitPolicy.getCircuitBreakReason());
+            }
+            return elapsedNs;
+        }
+        if (res == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR
+                || res == KHRSwapchain.VK_SUBOPTIMAL_KHR
+                || res == KHRSurface.VK_ERROR_SURFACE_LOST_KHR) {
+            this.lastSubmittedPresentId = 0L;
+            presentWaitPolicy.recordWaitResult(PresentWaitPolicy.WaitOutcome.OUT_OF_DATE, null);
+            return elapsedNs;
+        }
+        presentWaitPolicy.recordWaitResult(PresentWaitPolicy.WaitOutcome.ERROR, "VkResult=" + res);
+        ReflexClient.LOGGER.warn("[Reflex Vulkan] vkWaitForPresentKHR 返回错误码 {}，已会话级熔断回退纯软件对齐", res);
+        return -1L;
+    }
+
+    @Override
+    public boolean isSubmitSemaphoreWaitAvailable() {
+        VkDevice dev = this.activeDevice;
+        return dev != null
+                && this.submitSemaphore != 0L
+                && !this.submitSemaphoreFaulted
+                && dev.getCapabilities().vkWaitSemaphores != 0L;
+    }
+
+    @Override
+    public int waitForSubmitCompletion(long targetSubmitIndex, long timeoutNs) {
+        VkDevice dev = this.activeDevice;
+        long sem = this.submitSemaphore;
+        if (dev == null || sem == 0L || this.submitSemaphoreFaulted || targetSubmitIndex <= 0L || timeoutNs <= 0L) {
+            return VulkanSoftwareBridge.SEM_WAIT_UNAVAILABLE;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkSemaphoreWaitInfo waitInfo = VkSemaphoreWaitInfo.calloc(stack)
+                    .sType$Default()
+                    .flags(0)
+                    .semaphoreCount(1)
+                    .pSemaphores(stack.longs(sem))
+                    .pValues(stack.longs(targetSubmitIndex));
+            int res = VK12.vkWaitSemaphores(dev, waitInfo, timeoutNs);
+            if (res == VK10.VK_SUCCESS) {
+                return VulkanSoftwareBridge.SEM_WAIT_SIGNALED;
+            }
+            if (res == VK10.VK_TIMEOUT) {
+                return VulkanSoftwareBridge.SEM_WAIT_TIMEOUT;
+            }
+            this.submitSemaphoreFaulted = true;
+            ReflexClient.LOGGER.warn("[Reflex Vulkan] vkWaitSemaphores(submitSemaphore) 返回错误码 {}，已回退至轮询等待", res);
+            return VulkanSoftwareBridge.SEM_WAIT_UNAVAILABLE;
+        } catch (Throwable t) {
+            this.submitSemaphoreFaulted = true;
+            ReflexClient.LOGGER.warn("[Reflex Vulkan] vkWaitSemaphores(submitSemaphore) 异常，已回退至轮询等待: {}", t.toString());
+            return VulkanSoftwareBridge.SEM_WAIT_UNAVAILABLE;
+        }
+    }
+
+    @Override
+    public String getPresentWaitBadgeForF3() {
+        if (!presentWaitSupported || activeSwapchain == 0L || !isFifoPresentMode() || dxgiSurfaceActive) {
+            return null;
+        }
+        if (presentWaitPolicy.isCircuitBroken() || !presentWaitPolicy.isActiveThisSession()) {
+            return null;
+        }
+        return "VSync-2";
+    }
+
+    @Override
+    public String getSoftwareStatusNoticeForF3() {
+        if (presentWaitPolicy.isCircuitBroken()) {
+            return "§6[Reflex Vulkan] §ePresentWait 已熔断回退纯软件对齐 §7(" + presentWaitPolicy.getCircuitBreakReason() + ")";
+        }
+        return null;
+    }
+
+    @Override
+    public String getInternalsSuffix() {
+        if (!presentWaitSupported && submitSemaphore == 0L) {
+            return null;
+        }
+        String modeName;
+        if (activePresentMode == KHRSurface.VK_PRESENT_MODE_FIFO_KHR) {
+            modeName = "FIFO";
+        } else if (activePresentMode == KHRSurface.VK_PRESENT_MODE_FIFO_RELAXED_KHR) {
+            modeName = "FIFO_REL";
+        } else if (activePresentMode == KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR) {
+            modeName = "MAILBOX";
+        } else if (activePresentMode == KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR) {
+            modeName = "IMM";
+        } else {
+            modeName = "n/a";
+        }
+        return String.format(Locale.ROOT, "vkSw{mode:%s pwSup:%s %s sem:%s}",
+                modeName,
+                presentWaitSupported ? "y" : "n",
+                presentWaitPolicy.formatInternals(),
+                isSubmitSemaphoreWaitAvailable() ? "ready" : (submitSemaphoreFaulted ? "fault" : "off"));
     }
 
     @Override

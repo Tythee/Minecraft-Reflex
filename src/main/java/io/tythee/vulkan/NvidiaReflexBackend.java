@@ -208,7 +208,10 @@ public final class NvidiaReflexBackend implements NativeLatencyBackend {
                     .semaphoreCount(1)
                     .pSemaphores(stack.longs(sleepSemaphore))
                     .pValues(stack.longs(waitValue));
-            int waitRes = VK12.vkWaitSemaphores(vkDevice, waitInfo, SLEEP_WAIT_TIMEOUT_NS);
+            long waitTimeoutNs = (appliedMinIntervalUs > 0)
+                    ? Math.max(SLEEP_WAIT_TIMEOUT_NS, Math.min(1_250_000_000L, appliedMinIntervalUs * 1_000L + 250_000_000L))
+                    : SLEEP_WAIT_TIMEOUT_NS;
+            int waitRes = VK12.vkWaitSemaphores(vkDevice, waitInfo, waitTimeoutNs);
             if (waitRes != VK10.VK_SUCCESS && waitRes != VK10.VK_TIMEOUT) {
                 throw new IllegalStateException("vkWaitSemaphores(reflex) failed: " + waitRes);
             }

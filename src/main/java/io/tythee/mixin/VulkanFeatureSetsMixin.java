@@ -8,10 +8,12 @@ import com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct;
 import org.lwjgl.vulkan.AMDAntiLag;
 import org.lwjgl.vulkan.KHRPresentId;
 import org.lwjgl.vulkan.KHRPresentId2;
+import org.lwjgl.vulkan.KHRPresentWait;
 import org.lwjgl.vulkan.NVLowLatency2;
 import org.lwjgl.vulkan.VkPhysicalDeviceAntiLagFeaturesAMD;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentId2FeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentIdFeaturesKHR;
+import org.lwjgl.vulkan.VkPhysicalDevicePresentWaitFeaturesKHR;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -70,6 +72,26 @@ public abstract class VulkanFeatureSetsMixin {
             phys -> !REFLEX_NV_PRESENT_ID.isSupported(phys) && !REFLEX_NV_PRESENT_ID2.isSupported(phys)
     );
 
+    // 跨厂商通用（N/A/I）固定刷新率 V-Sync 低延迟队列深度控制：VK_KHR_present_id + VK_KHR_present_wait
+    @Unique
+    private static final FeatureSet REFLEX_PRESENT_WAIT = new FeatureSet(
+            "Reflex Vulkan Present Wait (V-Sync)",
+            Set.of(
+                    KHRPresentId.VK_KHR_PRESENT_ID_EXTENSION_NAME,
+                    KHRPresentWait.VK_KHR_PRESENT_WAIT_EXTENSION_NAME
+            ),
+            Set.of(
+                    new VulkanFeature(
+                            new VulkanPNextStruct(VkPhysicalDevicePresentIdFeaturesKHR.class),
+                            "presentId"
+                    ),
+                    new VulkanFeature(
+                            new VulkanPNextStruct(VkPhysicalDevicePresentWaitFeaturesKHR.class),
+                            "presentWait"
+                    )
+            )
+    );
+
     // 原版 optionalFeatureSets() 返回可变 ObjectOpenHashSet；严禁使用 cancellable = true + cir.setReturnValue()，
     // 否则在先于 Iris 等其他 Mod 应用 Mixin 时会提前 areturn，直接跳过对方在同一 RETURN 点的注入。
     @Inject(method = "optionalFeatureSets", at = @At("RETURN"))
@@ -78,6 +100,7 @@ public abstract class VulkanFeatureSetsMixin {
         sets.add(REFLEX_NV_PRESENT_ID);
         sets.add(REFLEX_NV_PRESENT_ID2);
         sets.add(REFLEX_AMD_ANTI_LAG);
+        sets.add(REFLEX_PRESENT_WAIT);
     }
 }
 //?}

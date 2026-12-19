@@ -3,13 +3,96 @@ package io.tythee.mixin;
 import io.tythee.ReflexClient;
 import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(Minecraft.class)
 public abstract class MinecraftClientMixin {
+    //? if !gte_1_21_2 {
+    /*@Shadow
+    private int getFramerateLimit() {
+        throw new AssertionError();
+    }
+    *///?}
+    //? if !gte_1_15 {
+    /*@Shadow
+    public com.mojang.blaze3d.platform.Window window;
+    *///?}
+
+    @Unique
+    private double reflex$cachedRefreshHz = 0.0;
+    @Unique
+    private long reflex$lastRefreshQueryNs = 0L;
+
+    @Unique
+    private void reflex$syncFrameEnvironment() {
+        int vanillaLimit = 0;
+        boolean iconified = false;
+        long now = System.nanoTime();
+        boolean queryHz = (now - reflex$lastRefreshQueryNs) >= 1_000_000_000L || reflex$cachedRefreshHz <= 0.0;
+        try {
+            //? if gte_1_21_2 {
+            Minecraft mc = (Minecraft) (Object) this;
+            if (mc.getFramerateLimitTracker() != null) {
+                vanillaLimit = mc.getFramerateLimitTracker().getFramerateLimit();
+            }
+            com.mojang.blaze3d.platform.Window win = mc.getWindow();
+            if (win != null) {
+                iconified = win.isIconified();
+                if (queryHz) {
+                    reflex$lastRefreshQueryNs = now;
+                    //? if gte_26_3 {
+                    com.mojang.blaze3d.platform.VideoMode vm = win.getActiveVideoMode();
+                    if (vm != null && vm.getRefreshRate() > 1.0f) {
+                        reflex$cachedRefreshHz = vm.getRefreshRate();
+                    }
+                    //?} else {
+                    /*int hz = win.getRefreshRate();
+                    if (hz > 1) {
+                        reflex$cachedRefreshHz = hz;
+                    }
+                    *///?}
+                }
+            }
+            //?} elif gte_1_15 {
+            /*vanillaLimit = this.getFramerateLimit();
+            Minecraft mc = (Minecraft) (Object) this;
+            com.mojang.blaze3d.platform.Window win = mc.getWindow();
+            if (win != null) {
+                iconified = (win.getWidth() <= 0 || win.getHeight() <= 0);
+                if (queryHz) {
+                    reflex$lastRefreshQueryNs = now;
+                    int hz = win.getRefreshRate();
+                    if (hz > 1) {
+                        reflex$cachedRefreshHz = hz;
+                    }
+                }
+            }
+            *///?} else {
+            /*vanillaLimit = this.getFramerateLimit();
+            com.mojang.blaze3d.platform.Window win = this.window;
+            if (win != null) {
+                iconified = (win.getWidth() <= 0 || win.getHeight() <= 0);
+                if (queryHz) {
+                    reflex$lastRefreshQueryNs = now;
+                    com.mojang.blaze3d.platform.Monitor monitor = win.findBestMonitor();
+                    if (monitor != null && monitor.getCurrentMode() != null) {
+                        int hz = monitor.getCurrentMode().getRefreshRate();
+                        if (hz > 1) {
+                            reflex$cachedRefreshHz = hz;
+                        }
+                    }
+                }
+            }
+            *///?}
+        } catch (Throwable ignored) {
+        }
+        ReflexClient.getScheduler().updateFrameEnvironment(vanillaLimit, reflex$cachedRefreshHz, iconified);
+    }
     // Mojang renamed this method from runTick(Z)V (pre-26.1) to renderFrame(Z)V (26.1+)
     @Unique
     private static final String RENDER_FRAME = /*$ render_frame_method*/ "renderFrame(Z)V";
@@ -37,6 +120,7 @@ public abstract class MinecraftClientMixin {
             at = @At(value = "INVOKE", target = FRAME_START_TARGET)
     )
     private void onFrameStart(CallbackInfo ci) {
+        reflex$syncFrameEnvironment();
         long sleepNs = ReflexClient.getScheduler().sleep();
         //? if lt_26 {
         /*org.lwjgl.glfw.GLFW.glfwPollEvents();*///?}
@@ -121,6 +205,7 @@ public abstract class MinecraftClientMixin {
         ReflexClient.getScheduler().afterRenderSubmit();
     }*///?}
 
+    //? if gte_1_15 {
     @Inject(
             method = RENDER_FRAME,
             at = @At(value = "INVOKE", target = FLIP_FRAME_TARGET)
@@ -137,4 +222,66 @@ public abstract class MinecraftClientMixin {
         long presentEndTime = System.nanoTime();
         ReflexClient.getScheduler().endFrame(presentEndTime);
     }
+    //?} else {
+    /*@Inject(
+            method = "updateDisplay(Z)V",
+            at = @At(value = "INVOKE", target = FLIP_FRAME_TARGET)
+    )
+    private void beforePresent(CallbackInfo ci) {
+        ReflexClient.getScheduler().beforePresent();
+    }
+
+    @Inject(
+            method = "updateDisplay(Z)V",
+            at = @At(value = "INVOKE", target = FLIP_FRAME_TARGET, shift = At.Shift.AFTER)
+    )
+    private void afterPresent(CallbackInfo ci) {
+        long presentEndTime = System.nanoTime();
+        ReflexClient.getScheduler().endFrame(presentEndTime);
+    }
+    *///?}
+
+    // 当原厂驱动（minimumIntervalUs / maxFPS）或软件调度器已在帧首接管限帧时，
+    // 跳过原版帧尾的 limitDisplayFPS，避免帧首与帧尾两套节拍器相位打架造成额外抖动。
+    //? if gte_26_1 {
+    @Redirect(
+            method = RENDER_FRAME,
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/FramerateLimiter;limitDisplayFPS(I)V"
+            )
+    )
+    private void reflex$maybeSkipVanillaFpsLimit(int framerateLimit) {
+        if (!ReflexClient.getScheduler().shouldSkipVanillaFpsLimiter()) {
+            net.minecraft.client.FramerateLimiter.limitDisplayFPS(framerateLimit);
+        }
+    }
+    //?} elif gte_1_15 {
+    /*@Redirect(
+            method = RENDER_FRAME,
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lcom/mojang/blaze3d/systems/RenderSystem;limitDisplayFPS(I)V",
+                    remap = false
+            )
+    )
+    private void reflex$maybeSkipVanillaFpsLimit(int framerateLimit) {
+        if (!ReflexClient.getScheduler().shouldSkipVanillaFpsLimiter()) {
+            com.mojang.blaze3d.systems.RenderSystem.limitDisplayFPS(framerateLimit);
+        }
+    }
+    *///?} else {
+    /*@Redirect(
+            method = "updateDisplay(Z)V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lcom/mojang/blaze3d/platform/Window;limitDisplayFPS()V"
+            )
+    )
+    private void reflex$maybeSkipVanillaFpsLimit(com.mojang.blaze3d.platform.Window win) {
+        if (!ReflexClient.getScheduler().shouldSkipVanillaFpsLimiter()) {
+            win.limitDisplayFPS();
+        }
+    }
+    *///?}
 }

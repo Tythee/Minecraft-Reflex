@@ -46,6 +46,9 @@ public final class NativeLatencyBridge {
         /** 配置热重载或保存时通知原生后端同步驱动侧开关/Boost/FPS 上限。 */
         void onConfigChanged();
 
+        /** 当前原厂驱动是否已接管帧率上限步调（为 true 时跳过原版帧尾 limitDisplayFPS，避免双重锁帧）。 */
+        boolean isNativeFpsCapActive();
+
         /** 简洁的后端标签（用于 F3 标题行），如 "NV Reflex"、"NV Reflex+Boost"、"AMD Anti-Lag 2"。 */
         String getActiveBackendLabel();
 
@@ -82,6 +85,14 @@ public final class NativeLatencyBridge {
                 && ModConfig.INSTANCE.isReflexEnabled()
                 && !ModConfig.INSTANCE.isSoftwareBackendForced()
                 && h.isNativeReady();
+    }
+
+    /** 当前原厂驱动是否已接管帧率上限（为 true 时应跳过原版帧尾 limitDisplayFPS，消除双重锁帧打架）。 */
+    public static boolean isNativeFpsCapActive() {
+        Hooks h = activeHooks;
+        return isNativeSchedulingActive()
+                && ModConfig.INSTANCE.isSyncNativeFpsLimit()
+                && h.isNativeFpsCapActive();
     }
 
     /** 当前是否存在已注册的原生后端（即使处于关闭态或回退态，仍可汇报状态）。 */
@@ -151,7 +162,7 @@ public final class NativeLatencyBridge {
 
     public static NativeFrameTimingReport pollLatestTimingReport() {
         Hooks h = activeHooks;
-        if (h == null || !h.isNativeReady()) {
+        if (h == null || ModConfig.INSTANCE.isSoftwareBackendForced() || !h.isNativeReady()) {
             return null;
         }
         return h.pollLatestTimingReport();

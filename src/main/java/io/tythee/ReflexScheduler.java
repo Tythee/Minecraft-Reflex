@@ -42,8 +42,12 @@ public class ReflexScheduler {
     // 上一帧(已测)的 GPU 结束时刻 —— 新控制律的对齐锚点
     private Long lastFrameGpuEndTimeSystem = null;
 
+    /** Minecraft 视频设置中帧率滑块 >= 260 代表无限制 (Options.UNLIMITED_FRAMERATE_CUTOFF)。 */
+    public static final int MC_UNLIMITED_FPS = 260;
+
     private static final double FRAC_OVERSLEEP_DEADBAND = 0.02;  // Oversleep 死区 = 2% estGpu(帧间空转计数用)
     private static final long PARK_QUANTUM_NS = 1_000_000L;      // 休眠轮询粒度; 自旋阈值亦由它推导
+    private static final long SEM_WAIT_BASE_MARGIN_NS = 500_000L; // Vulkan 信号量超时唤醒末段自旋基础余量 (0.5ms)
     private static final long MAX_PARK_OVERSHOOT_NS = 16_000_000L; // 单次 park 过冲上限(覆盖 Windows 15.6ms 定时器粒度，防 OS 抢占毛刺锁高自旋阈值)
 
     /**
@@ -140,6 +144,23 @@ public class ReflexScheduler {
     // 用【实测过冲】自旋阈值自适应: 过冲大就多自旋, 精度不依赖系统配置。无拍脑盐藏数。
     private double parkOvershootNs = 0.0;
     private boolean parkSeen = false;
+    private double semOvershootNs = 0.0;
+    private boolean semOvershootSeen = false;
+
+    // 帧首锁帧与显示环境状态（由帧起点 Mixin 每帧同步）
+    private int lastVanillaFpsLimit = 0;
+    private double lastRefreshRateHz = 0.0;
+    private boolean lastWindowIconified = false;
+    private boolean hasFrameEnvironment = false;
+    private boolean frameFpsCapHandledAtStart = false;
+    private long nextFrameCapTargetNs = 0L;
+    private long lastFrameCapIntervalNs = 0L;
+    private double lastEffectiveFpsCap = 0.0;
+    private long lastPresentWaitNs = 0L;
+    private boolean dbgUsedSemWait = false;
+    private final VBlankPacer vblankPacer = new VBlankPacer();
+    private final long[] vblankClockScratch = new long[2];
+    private long pendingTargetVBlankNs = 0L;
 
     // ---- 诊断用: 最近一次"等待计算"的内部量, 用于日志还原"为什么本次等 0 还是 4ms" ----
     private long dbgLeadTimeNs = 0L;
@@ -256,6 +277,114 @@ public class ReflexScheduler {
         return PARK_QUANTUM_NS + (long) parkOvershootNs;
     }
 
+    /** 记录一次 Vulkan Timeline Semaphore 超时等待的过冲，用于自适应末段自旋余量。 */
+    void recordSemWaitOvershootNs(long elapsedNs, long budgetNs) {
+        long rawOverNs = Math.max(0L, elapsedNs - Math.max(0L, budgetNs));
+        double overNs = Math.min(rawOverNs, MAX_PARK_OVERSHOOT_NS);
+        semOvershootNs = semOvershootSeen ? (semOvershootNs * 0.75 + overNs * 0.25) : overNs;
+        semOvershootSeen = true;
+    }
+
+    long getSemSpinThresholdNs() {
+        return SEM_WAIT_BASE_MARGIN_NS + (long) semOvershootNs;
+    }
+
+    /**
+     * NVIDIA Reflex 实测经验 VRR 低延迟上限公式: {@code 1 / (1 / R + 1 / 3600)}。
+     * 例: 60Hz -> 59.02, 144Hz -> 138.46, 165Hz -> 157.77, 240Hz -> 225.00, 360Hz -> 327.27。
+     */
+    public static double computeVrrSafeFps(double refreshRateHz) {
+        if (refreshRateHz <= 20.0 || Double.isNaN(refreshRateHz) || Double.isInfinite(refreshRateHz)) {
+            return 0.0;
+        }
+        return 1.0 / (1.0 / refreshRateHz + 1.0 / 3600.0);
+    }
+
+    /**
+     * 综合原版帧率上限、1 FPS 步进自定义上限与 VRR 自动安全上限，计算当前帧目标上限（0 表示不限帧）。
+     * 窗口最小化时始终尊重原版节能限帧（无原版上限时回退 10 FPS）。
+     */
+    public static double resolveEffectiveFpsLimit(
+            int vanillaFpsLimit,
+            double refreshRateHz,
+            boolean windowIconified,
+            int customFpsLimit,
+            boolean vrrAutoFpsCap) {
+        int vanillaCap = (vanillaFpsLimit > 0 && vanillaFpsLimit < MC_UNLIMITED_FPS) ? vanillaFpsLimit : 0;
+        if (windowIconified) {
+            double base = vanillaCap > 0 ? (double) vanillaCap : 10.0;
+            return (customFpsLimit > 0) ? Math.min(base, (double) customFpsLimit) : base;
+        }
+        double cap = (customFpsLimit > 0) ? (double) customFpsLimit : (double) vanillaCap;
+        if (vrrAutoFpsCap) {
+            double vrrCap = computeVrrSafeFps(refreshRateHz);
+            if (vrrCap > 0.0) {
+                cap = (cap > 0.0) ? Math.min(cap, vrrCap) : vrrCap;
+            }
+        }
+        return cap;
+    }
+
+    /**
+     * 推进下一帧锁帧相位目标：正常命中时从原目标步进保持零累积漂移；
+     * 若本帧因 GPU 瓶颈或卡顿明显落后（> 1/4 帧），从实际唤醒时刻重锚，避免负载回落后连续追帧爆发。
+     */
+    static long advanceFrameCapTarget(long prevTargetNs, long wakeTimeNs, long intervalNs) {
+        if (intervalNs <= 0L) {
+            return 0L;
+        }
+        if (prevTargetNs <= 0L) {
+            return wakeTimeNs + intervalNs;
+        }
+        long lagNs = wakeTimeNs - prevTargetNs;
+        if (lagNs > (intervalNs >>> 2) || lagNs < -(intervalNs >>> 1)) {
+            return wakeTimeNs + intervalNs;
+        }
+        return prevTargetNs + intervalNs;
+    }
+
+    /** 在帧首 sleep() 之前同步本帧原版限帧、显示器刷新率与窗口最小化状态。 */
+    public void updateFrameEnvironment(int vanillaFpsLimit, double refreshRateHz, boolean windowIconified) {
+        this.lastVanillaFpsLimit = Math.max(0, vanillaFpsLimit);
+        this.lastRefreshRateHz = (refreshRateHz > 1.0 && !Double.isNaN(refreshRateHz) && !Double.isInfinite(refreshRateHz))
+                ? refreshRateHz : 0.0;
+        this.lastWindowIconified = windowIconified;
+        this.hasFrameEnvironment = true;
+    }
+
+    /** 供原生后端同步驱动侧 FPS 上限时读取已解析的整数上限；环境尚未初始化时返回 -1 由调用方兜底。 */
+    public int getResolvedNativeFpsLimit() {
+        if (!hasFrameEnvironment) {
+            return -1;
+        }
+        double cap = resolveEffectiveFpsLimit(
+                lastVanillaFpsLimit,
+                lastRefreshRateHz,
+                lastWindowIconified,
+                ModConfig.INSTANCE.getCustomFpsLimit(),
+                ModConfig.INSTANCE.isVrrAutoFpsCap());
+        if (cap <= 0.0) {
+            return 0;
+        }
+        return Math.max(1, (int) Math.floor(cap + 1e-6));
+    }
+
+    /** 当前帧是否已由原厂驱动或本调度器在帧首接管锁帧（为 true 时跳过原版帧尾 limitDisplayFPS / Display.sync）。 */
+    public boolean shouldSkipVanillaFpsLimiter() {
+        return frameFpsCapHandledAtStart;
+    }
+
+    /** 供 F3 面板展示当前软件帧首锁帧目标（未生效或处于原厂模式时返回 0）。 */
+    public double getActiveSoftwareFpsCap() {
+        return (frameFpsCapHandledAtStart && !NativeLatencyBridge.isNativeSchedulingActive())
+                ? lastEffectiveFpsCap : 0.0;
+    }
+
+    /** 当前是否正由并行 VBlank 精准对齐调度器控制固定 V-Sync 帧步调。 */
+    public boolean isVBlankPacingActive() {
+        return !NativeLatencyBridge.isNativeSchedulingActive() && vblankPacer.isActiveLastFrame();
+    }
+
     /** 手动微调(可选): 用户在配置里给的固定等待偏置, 默认 0。正=提交更晚, 负=更早。 */
     public long getManualOffsetNs() {
         return ModConfig.INSTANCE.getManualSleepOffsetNs();
@@ -297,13 +426,30 @@ public class ReflexScheduler {
      */
     public String getInternalsString() {
         Long estGpu = getEstimateGpuTime();
+        String vkSuffix = VulkanSoftwareBridge.getInternalsSuffix();
+        String vbSuffix = vblankPacer.formatInternals();
+        StringBuilder extSuffix = new StringBuilder();
+        if (vkSuffix != null && !vkSuffix.isEmpty()) {
+            extSuffix.append(" | ").append(vkSuffix);
+        }
+        if (vbSuffix != null && !vbSuffix.isEmpty()) {
+            extSuffix.append(" | ").append(vbSuffix);
+        }
+        String pacingTag = String.format(Locale.ROOT, "pace{cap:%s skipVanilla:%s pw:%sms sem:%s hz:%.1f}",
+                lastEffectiveFpsCap > 0.0 ? String.format(Locale.ROOT, "%.1f", lastEffectiveFpsCap) : "off",
+                frameFpsCapHandledAtStart ? "y" : "n",
+                ms(lastPresentWaitNs),
+                dbgUsedSemWait ? "irq" : "poll",
+                lastRefreshRateHz);
         return String.format(Locale.ROOT,
-                "[Reflex Internals] %s | cfg{%s} | res:%s | est={gpu:%s cpu:%s sim:%s sub:%s}ms | deque:%d gpuEndAge:%sms"
+                "[Reflex Internals] %s | cfg{%s} | %s%s | res:%s | est={gpu:%s cpu:%s sim:%s sub:%s}ms | deque:%d gpuEndAge:%sms"
                         + " | align{err:%s lead:%s gpuFree:%s}"
                         + " | sleep{estFinishNow:%s -> sleep:%s [%s]}"
                         + " | deadband{os:%s}ms | gpuSample{dropped:%d tickScale:%s} | projErr{%s mean:%s+/-%sms}",
                 NativeLatencyBridge.getInternalsTag(),
                 ModConfig.INSTANCE.toShortLogString(),
+                pacingTag,
+                extSuffix.toString(),
                 frameBufferSize(),
                 estGpu != null ? ms(estGpu) : "n/a",
                 estimateCpuTime != null ? ms(estimateCpuTime) : "n/a",
@@ -445,8 +591,11 @@ public class ReflexScheduler {
                     long age = nowForSanity - col.endTimeSystem;
                     long gpuSpan = col.startTimeSystem != null
                             ? (col.endTimeSystem - col.startTimeSystem) : 0L;
+                    // 极低帧率自定义锁帧（1~3 FPS -> 333~1000ms）下，上一帧 GPU 完成后会跨过完整锁帧间隔才被下帧查询，
+                    // 按当前锁帧周期放宽样本年龄上限，避免误判为过期样本。
+                    long effectiveMaxAgeNs = Math.max(MAX_SAMPLE_AGE_NS, lastFrameCapIntervalNs + 500_000_000L);
                     boolean plausible = age >= -MAX_SLEEP_PER_FRAME_NS
-                            && age <= MAX_SAMPLE_AGE_NS
+                            && age <= effectiveMaxAgeNs
                             && gpuSpan > 0L
                             && gpuSpan <= MAX_SLEEP_PER_FRAME_NS;
                     if (plausible) {
@@ -550,6 +699,8 @@ public class ReflexScheduler {
         collector.alignmentPerformed = pendingAligned || pendingNativeSleep;
         pendingAligned = false;
         pendingNativeSleep = false;
+        collector.targetVBlankNs = pendingTargetVBlankNs;
+        pendingTargetVBlankNs = 0L;
         awaitingCommandSubmit = false;
         gpuTimeCollectorDeque.addLast(collector);
         currentCollector = collector;
@@ -623,6 +774,17 @@ public class ReflexScheduler {
      * （或 {@code GlCommandEncoder#submit()} 调完 {@code glFenceSync}）之后、进入 {@code awaitSubmitCompletion}
      * 阻塞等待之前立刻回调，把真实的命令提交完成点落到 {@code RENDERSUBMIT_END}，防止背压阻塞污染 {@code estSub}。
      */
+    /**
+     * 26.2+ Vulkan 专用: 在 {@code VulkanCommandEncoder#submit()} 完成 {@code Submission#close()} 后，
+     * 记录本帧对应提交的 Timeline Semaphore 目标值（兼容单帧多批提交，始终保留最后一批），并触发 {@link #onCommandSubmitted()}。
+     */
+    public void onVulkanCommandSubmitted(long submitIndex) {
+        if (currentCollector != null && submitIndex > 0L) {
+            currentCollector.vulkanSubmitIndex = submitIndex;
+        }
+        onCommandSubmitted();
+    }
+
     public void onCommandSubmitted() {
         if (awaitingCommandSubmit) {
             awaitingCommandSubmit = false;
@@ -683,6 +845,26 @@ public class ReflexScheduler {
         // 从 17.2ms 抬到 60.1ms(+250%)。参照值取【更新前】的估计值, 钳制比例 2x:
         // 真实负载 2 倍跳变一步到位, 更大的跳变 2 帧内跟上; 单帧离群最多带偏 +33%。
         Long gpuRefBefore = getEstimateGpuTime();
+        Long leadRefBefore = (estimateSimTime != null && estimateSubmissionTime != null)
+                ? (estimateSimTime + estimateSubmissionTime) : null;
+        if (gpuRefBefore != null && leadRefBefore != null) {
+            // 仅在上一帧 GPU 早已空闲（无硬件排队）时采集纯提交到 GPU 开工间隙，避免把前帧排队混进本帧间隙均值
+            long measuredSubmitGap = -1L;
+            if (col.startTimeSystem != null && col.renderSubmitEndTime > 0L
+                    && col.startTimeSystem >= col.renderSubmitEndTime
+                    && (lastFrameGpuEndTimeSystem == null || col.renderSubmitEndTime >= lastFrameGpuEndTimeSystem)) {
+                measuredSubmitGap = col.startTimeSystem - col.renderSubmitEndTime;
+            }
+            vblankPacer.recordCompletedFrame(
+                    pureCpuDuration,
+                    gpuDuration,
+                    measuredSubmitGap,
+                    col.targetVBlankNs,
+                    col.endTimeSystem != null ? col.endTimeSystem : 0L,
+                    leadRefBefore,
+                    gpuRefBefore);
+        }
+
         long boundedGpu = gpuDuration;
         if (gpuRefBefore != null && gpuRefBefore > 0L) {
             boundedGpu = Math.max(gpuRefBefore / 2, Math.min(gpuRefBefore * 2, gpuDuration));
@@ -810,7 +992,9 @@ public class ReflexScheduler {
         }
         Long estGpu = getEstimateGpuTime();
         if (estGpu == null || estimateSimTime == null || estimateSubmissionTime == null) {
-            dbgSleepReason = "no-estimate";
+            if (!dbgRecordedThisFrame) {
+                dbgSleepReason = "no-estimate";
+            }
             return null;
         }
 
@@ -874,6 +1058,27 @@ public class ReflexScheduler {
         return null;
     }
 
+    /** 查找在途队列中最早一个已提交 Vulkan 命令缓冲且尚未在本轮唤醒过的 submitIndex（0 表示无）。 */
+    long findEarliestPendingSubmitIndex(long alreadySignaledIndex) {
+        for (GpuTimeCollector c : gpuTimeCollectorDeque) {
+            if (c.vulkanSubmitIndex > alreadySignaledIndex) {
+                return c.vulkanSubmitIndex;
+            }
+        }
+        return 0L;
+    }
+
+    private static void spinUntil(long targetTimeNs) {
+        while (System.nanoTime() < targetTimeNs) {
+            //? if gte_1_17 {
+            Thread.onSpinWait();
+            //?} else {
+            /*// Java 8(1.16.5 及更早)没有 onSpinWait: 退化为纯自旋。
+            // 本循环只覆盖最后几百微秒, 不引入额外调度开销反而更准。
+            *///?}
+        }
+    }
+
     public long sleep() {
         if (!ModConfig.INSTANCE.isReflexEnabled()) {
             checkCompletedQueries();
@@ -882,20 +1087,37 @@ public class ReflexScheduler {
             // 让人误以为关闭后仍有等待决策。
             markSleepDebugDisabled();
             pendingNativeSleep = false;
+            frameFpsCapHandledAtStart = false;
+            nextFrameCapTargetNs = 0L;
+            lastFrameCapIntervalNs = 0L;
+            lastEffectiveFpsCap = 0.0;
+            lastPresentWaitNs = 0L;
+            dbgUsedSemWait = false;
+            pendingTargetVBlankNs = 0L;
+            vblankPacer.resetTarget();
             return 0L;
         }
+
+        long nextFrameId = currentFrameId + 1L;
 
         // 原生厂家抗延迟优先（仅 26.2+ Vulkan 后端且未强制软件模式时生效）:
         // 由驱动执行精确帧首休眠，跳过软件侧 park/自旋对齐循环，避免双重休眠。
         if (NativeLatencyBridge.isNativeSchedulingActive()) {
             checkCompletedQueries();
-            long nextFrameId = currentFrameId + 1L;
             long nativeSleepNs = NativeLatencyBridge.sleep(nextFrameId);
             if (nativeSleepNs >= 0L) {
                 dbgRecordedThisFrame = true;
                 pendingProjectionNs = null;
                 pendingAligned = false;
                 pendingNativeSleep = true;
+                pendingTargetVBlankNs = 0L;
+                vblankPacer.resetTarget();
+                frameFpsCapHandledAtStart = NativeLatencyBridge.isNativeFpsCapActive();
+                nextFrameCapTargetNs = 0L;
+                lastFrameCapIntervalNs = 0L;
+                lastEffectiveFpsCap = 0.0;
+                lastPresentWaitNs = 0L;
+                dbgUsedSemWait = false;
                 dbgLeadTimeNs = (estimateSimTime != null && estimateSubmissionTime != null)
                         ? (estimateSimTime + estimateSubmissionTime) : 0L;
                 dbgEstFinishRelNs = Long.MIN_VALUE;
@@ -909,56 +1131,198 @@ public class ReflexScheduler {
             }
         }
         pendingNativeSleep = false;
+        VulkanSoftwareBridge.onSoftwareFrameStart(nextFrameId);
 
         long startSleep = System.nanoTime();
-        // 硬截止时刻: 无论目标算成多大, 本帧最多等这么久(见 MAX_SLEEP_PER_FRAME_NS 的说明)。
-        final long sleepDeadline = startSleep + MAX_SLEEP_PER_FRAME_NS;
-        boolean aligned = false;
 
-        // 采用轮询方式，每次睡1ms，因为gpuTimeCollectorDeque随时可能更新
+        // 1) 解析本帧软件帧首精准锁帧参数（支持原版上限 / 1~1000 FPS 自定义上限 / VRR 自动安全上限）
+        double effectiveFps = ModConfig.INSTANCE.isFrameStartFpsCap()
+                ? resolveEffectiveFpsLimit(
+                        lastVanillaFpsLimit,
+                        lastRefreshRateHz,
+                        lastWindowIconified,
+                        ModConfig.INSTANCE.getCustomFpsLimit(),
+                        ModConfig.INSTANCE.isVrrAutoFpsCap())
+                : 0.0;
+        long capIntervalNs = (effectiveFps > 0.0) ? Math.round(1_000_000_000.0 / effectiveFps) : 0L;
+
+        // 先刷新已完成 GPU 查询，确保本帧判断并行 VBlank 容量时拿到最新估计量
+        checkCompletedQueries();
+
+        // 2) 判断是否启用并行 VBlank 精准对齐（固定刷新率 FIFO V-Sync、硬件时钟可用、未主动低帧率锁帧、且并行容量可跑满刷新率）:
+        //    - 启用时：VBlankPacer 精准控步调（目标落于上屏信号前留单侧正向安全垫），present_wait 退为深度 3 兜底（不与 Windows DWM 信号延迟打架）；
+        //    - 未启用时（如 Linux 无 DWM 时钟，或硬件瓶颈无法跑满刷新率）：present_wait 作为深度 2 并行上限防止 FIFO 积压，同时交还普通 GPU 对齐。
+        boolean useVBlankPacing = false;
+        long vblankAnchorNs = 0L;
+        long vblankPeriodNs = 0L;
+        if (ModConfig.INSTANCE.isVulkanPresentWait()
+                && !ModConfig.INSTANCE.isVrrAutoFpsCap()
+                && !lastWindowIconified
+                && VulkanSoftwareBridge.isFixedVsyncActive()) {
+            Long estGpuInit = getEstimateGpuTime();
+            Long estLeadInit = (estimateSimTime != null && estimateSubmissionTime != null)
+                    ? (estimateSimTime + estimateSubmissionTime) : null;
+            if (estGpuInit != null && estLeadInit != null
+                    && DisplayVBlankClock.sample(lastRefreshRateHz, vblankClockScratch)) {
+                long sampledPeriodNs = vblankClockScratch[1];
+                if ((capIntervalNs == 0L || capIntervalNs <= sampledPeriodNs)
+                        && VBlankPacer.canSustainRefreshRate(estLeadInit, estGpuInit, sampledPeriodNs)) {
+                    useVBlankPacing = true;
+                    vblankAnchorNs = vblankClockScratch[0];
+                    vblankPeriodNs = sampledPeriodNs;
+                }
+            }
+        }
+
+        // 3) Vulkan 固定刷新率 V-Sync 并行队列深度上限 (VK_KHR_present_wait):
+        //    绝不串行等待 N-1；VBlankPacer 接管时用深度 3 兜底（正常 0ms 零阻塞），否则用深度 2 控队列。
+        long pwNs = VulkanSoftwareBridge.waitForPresentIfNeeded(
+                nextFrameId,
+                lastRefreshRateHz,
+                lastWindowIconified,
+                useVBlankPacing ? 3 : 2);
+        long pwEndNs = System.nanoTime();
+        lastPresentWaitNs = Math.max(0L, pwNs);
+
+        long targetVBlankNs = 0L;
+        if (useVBlankPacing) {
+            checkCompletedQueries();
+            Long estGpuAfterPw = getEstimateGpuTime();
+            Long estLeadAfterPw = (estimateSimTime != null && estimateSubmissionTime != null)
+                    ? (estimateSimTime + estimateSubmissionTime) : null;
+            if (estGpuAfterPw != null && estLeadAfterPw != null) {
+                targetVBlankNs = vblankPacer.selectTargetVBlank(
+                        pwEndNs, estLeadAfterPw, estGpuAfterPw, vblankAnchorNs, vblankPeriodNs);
+            } else {
+                vblankPacer.resetTarget();
+            }
+        } else {
+            vblankPacer.resetTarget();
+        }
+
+        long capTargetNs = 0L;
+        if (capIntervalNs > 0L) {
+            if (capIntervalNs != lastFrameCapIntervalNs || nextFrameCapTargetNs == 0L) {
+                lastFrameCapIntervalNs = capIntervalNs;
+                nextFrameCapTargetNs = 0L;
+            } else {
+                capTargetNs = nextFrameCapTargetNs;
+            }
+            frameFpsCapHandledAtStart = true;
+            lastEffectiveFpsCap = effectiveFps;
+        } else {
+            lastFrameCapIntervalNs = 0L;
+            nextFrameCapTargetNs = 0L;
+            frameFpsCapHandledAtStart = false;
+            lastEffectiveFpsCap = 0.0;
+        }
+
+        // 硬截止时刻: 常规 GPU 对齐保持 250ms 保护上限；若用户主动设置了极低锁帧（1~3 FPS，周期 333~1000ms），
+        // 按目标周期放宽至最多 1.25s，避免 1~3 FPS 锁帧被误截断到 4 FPS 并刷 WARN。
+        final long maxSleepThisFrameNs = (capIntervalNs > 0L)
+                ? Math.max(MAX_SLEEP_PER_FRAME_NS, Math.min(1_250_000_000L, capIntervalNs + 50_000_000L))
+                : MAX_SLEEP_PER_FRAME_NS;
+        final long sleepDeadline = startSleep + maxSleepThisFrameNs;
+
+        boolean aligned = false;
+        boolean usedSemWait = false;
+        boolean recordedPaceDebug = false;
+        long lastSignaledSubmitIndex = 0L;
+
+        // 4) 软件 GPU 对齐 + 帧首锁帧 + 并行 VBlank 统一等待循环:
+        //    Vulkan 下优先用 Timeline Semaphore (submitSemaphore) 硬件中断唤醒替代 1ms 轮询；
+        //    OpenGL 或无在途已提交帧时走自适应 parkNanos + 末段精准自旋。
         while (true) {
-            // 计算 sleep 前，先更新一遍gpuTimeCollectorDeque
+            // 计算 sleep 前，先更新一遍 gpuTimeCollectorDeque
             checkCompletedQueries();
 
+            long now = System.nanoTime();
             // 超时保护: 估计链不可信时(核显/时间戳异常)宁可不再睡, 也不能把渲染线程钉死在这里。
-            if (System.nanoTime() >= sleepDeadline) {
+            if (now >= sleepDeadline) {
                 dbgSleepReason = "capped";
-                warnSleepCapped(MAX_SLEEP_PER_FRAME_NS);
+                warnSleepCapped(maxSleepThisFrameNs);
                 break;
             }
 
-            Long sleepTime = calculateSleepTime();
-            if (sleepTime == null || sleepTime <= 0) {
+            Long gpuAlignSleep = calculateSleepTime();
+            long gpuWaitNs = (gpuAlignSleep != null && gpuAlignSleep > 0L) ? gpuAlignSleep : 0L;
+            long fpsWaitNs = (capTargetNs > 0L) ? Math.max(0L, capTargetNs - now) : 0L;
+            long vblankWaitNs = 0L;
+            if (targetVBlankNs > 0L && vblankPeriodNs > 0L) {
+                Long curGpu = getEstimateGpuTime();
+                Long curLead = (estimateSimTime != null && estimateSubmissionTime != null)
+                        ? (estimateSimTime + estimateSubmissionTime) : null;
+                if (curGpu != null && curLead != null) {
+                    vblankWaitNs = vblankPacer.computeRemainingWaitNs(
+                            now, targetVBlankNs, curLead, curGpu, vblankPeriodNs);
+                }
+            }
+            long sleepTime = Math.max(Math.max(gpuWaitNs, fpsWaitNs), vblankWaitNs);
+
+            if (!recordedPaceDebug) {
+                if (fpsWaitNs > gpuWaitNs && fpsWaitNs >= vblankWaitNs && fpsWaitNs > 50_000L) {
+                    recordedPaceDebug = true;
+                    dbgRecordedThisFrame = true;
+                    dbgSleepTimeNs = fpsWaitNs;
+                    dbgSleepReason = "fps-cap";
+                } else if (vblankWaitNs > gpuWaitNs && vblankWaitNs > fpsWaitNs && vblankWaitNs > 50_000L) {
+                    recordedPaceDebug = true;
+                    dbgRecordedThisFrame = true;
+                    dbgSleepTimeNs = vblankWaitNs;
+                    dbgSleepReason = "vblank";
+                }
+            }
+
+            if (sleepTime <= 50_000L) {
                 break;
             }
+
             // 目标再大也不越过本帧截止时刻
-            long remainingNs = sleepDeadline - System.nanoTime();
+            long remainingNs = sleepDeadline - now;
             if (sleepTime > remainingNs) {
                 // 投影出的等待远超一帧量级: 打一条带冷却的 WARN, 然后本帧到此为止
                 warnSleepCapped(sleepTime);
                 sleepTime = remainingNs;
             }
-            if (sleepTime <= 0) {
+            if (sleepTime <= 0L) {
                 dbgSleepReason = "capped";
                 break;
             }
-            // 拿到过正目标 = 本帧的提交结束时刻确实是被调度器摆出来的。
-            // 之后走自旋还是停车不影响这个判定, 两者都在逼近同一目标。
-            aligned = true;
+            // 仅当 GPU 对齐本身需要等待且主导本帧节拍时才标记为“执行过对齐”（避免空闲锁帧/VBlank 空档污染 AlignErr）
+            if (gpuWaitNs > 50_000L && gpuWaitNs >= fpsWaitNs && gpuWaitNs >= vblankWaitNs) {
+                aligned = true;
+            }
+
+            // Vulkan Timeline Semaphore 中断唤醒路径:
+            // GPU 一完成最早在途帧就立刻返回重算，彻底消除 1ms 轮询锯齿；未提前完成则在超时点进入精确自旋。
+            long earliestSubmitIdx = findEarliestPendingSubmitIndex(lastSignaledSubmitIndex);
+            if (earliestSubmitIdx > 0L && VulkanSoftwareBridge.isSubmitSemaphoreWaitAvailable()) {
+                long semSpinMarginNs = getSemSpinThresholdNs();
+                if (sleepTime <= semSpinMarginNs) {
+                    spinUntil(now + sleepTime);
+                    break;
+                }
+                long waitBudgetNs = sleepTime - semSpinMarginNs;
+                long waitStart = System.nanoTime();
+                int semRes = VulkanSoftwareBridge.waitForSubmitCompletion(earliestSubmitIdx, waitBudgetNs);
+                long waitElapsed = System.nanoTime() - waitStart;
+                if (semRes == VulkanSoftwareBridge.SEM_WAIT_SIGNALED) {
+                    usedSemWait = true;
+                    lastSignaledSubmitIndex = Math.max(lastSignaledSubmitIndex, earliestSubmitIdx);
+                    continue;
+                } else if (semRes == VulkanSoftwareBridge.SEM_WAIT_TIMEOUT) {
+                    usedSemWait = true;
+                    recordSemWaitOvershootNs(waitElapsed, waitBudgetNs);
+                    continue;
+                }
+                // SEM_WAIT_UNAVAILABLE: 回退至下方标准 park + spin 路径
+            }
 
             // 剩余等待时间不大于一个休眠粒度时, 停车必定过冲, 改为精确自旋到目标点
             // (自旋阈值 = 休眠粒度 + 实测停车过冲: 过冲大就多自旋, 保证末段精度)
             long spinThresholdNs = getSpinThresholdNs();
             if (sleepTime <= spinThresholdNs) {
-                long targetTime = System.nanoTime() + sleepTime;
-                while (System.nanoTime() < targetTime) {
-                    //? if gte_1_17 {
-                    Thread.onSpinWait();
-                    //?} else {
-                    /*// Java 8(1.16.5 及更早)没有 onSpinWait: 退化为纯自旋。
-                    // 本循环只覆盖最后几百微秒, 不引入额外调度开销反而更准。
-                    *///?}
-                }
+                spinUntil(System.nanoTime() + sleepTime);
                 break;
             }
 
@@ -969,7 +1333,18 @@ public class ReflexScheduler {
             recordParkElapsedNs(System.nanoTime() - parkStart);
         }
 
+        long wakeTime = System.nanoTime();
+        if (capIntervalNs > 0L) {
+            nextFrameCapTargetNs = advanceFrameCapTarget(nextFrameCapTargetNs, wakeTime, capIntervalNs);
+        }
+        if (targetVBlankNs > 0L && vblankPeriodNs > 0L) {
+            vblankPacer.commitFrameWake(targetVBlankNs, vblankPeriodNs);
+            pendingTargetVBlankNs = targetVBlankNs;
+        } else {
+            pendingTargetVBlankNs = 0L;
+        }
+        dbgUsedSemWait = usedSemWait;
         pendingAligned = aligned;
-        return System.nanoTime() - startSleep;
+        return wakeTime - startSleep;
     }
 }

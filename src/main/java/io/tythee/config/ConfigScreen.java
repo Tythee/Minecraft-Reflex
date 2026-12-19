@@ -60,8 +60,10 @@ public class ConfigScreen {
         builder.setSavingRunnable(ModConfig::save);
 
         ConfigCategory generalCategory = builder.getOrCreateCategory(label("reflex.config.category.general"));
+        ConfigCategory displayDebugCategory = builder.getOrCreateCategory(label("reflex.config.category.display_debug"));
         ConfigEntryBuilder entryBuilder = builder.entryBuilder();
 
+        // ---- 常规设置：只保留存在真实权衡或需要用户主动选择的项（底层自动优化默认常开，仅留 JSON 兜底） ----
         generalCategory.addEntry(
                 entryBuilder.startBooleanToggle(
                                 label("reflex.config.reflexEnabled"),
@@ -98,31 +100,38 @@ public class ConfigScreen {
                         .setTooltip(text(raw("reflex.config.lowLatencyBoost.tooltip")))
                         .setSaveConsumer(ModConfig.INSTANCE::setLowLatencyBoost)
                         .build());
-
-        generalCategory.addEntry(
-                entryBuilder.startBooleanToggle(
-                                label("reflex.config.syncNativeFpsLimit"),
-                                ModConfig.INSTANCE.isSyncNativeFpsLimit())
-                        .setDefaultValue(true)
-                        .setTooltip(text(raw("reflex.config.syncNativeFpsLimit.tooltip")))
-                        .setSaveConsumer(ModConfig.INSTANCE::setSyncNativeFpsLimit)
-                        .build());
         //?}
 
         generalCategory.addEntry(
                 entryBuilder.startBooleanToggle(
-                                label("reflex.config.timelineDiagram"),
-                                ModConfig.INSTANCE.isTimelineDiagram())
-                        .setDefaultValue(true)
+                                label("reflex.config.vrrAutoFpsCap"),
+                                ModConfig.INSTANCE.isVrrAutoFpsCap())
+                        .setDefaultValue(false)
                         //? if !gte_1_16 {
-                        /*.setTooltip(raw("reflex.config.timelineDiagram.tooltip"))
+                        /*.setTooltip(raw("reflex.config.vrrAutoFpsCap.tooltip"))
                         *///?} else {
-                        .setTooltip(text(raw("reflex.config.timelineDiagram.tooltip")))
+                        .setTooltip(text(raw("reflex.config.vrrAutoFpsCap.tooltip")))
                         //?}
-                        .setSaveConsumer(ModConfig.INSTANCE::setTimelineDiagram)
+                        .setSaveConsumer(ModConfig.INSTANCE::setVrrAutoFpsCap)
                         .build());
 
         generalCategory.addEntry(
+                entryBuilder.startIntField(
+                                label("reflex.config.customFpsLimit"),
+                                ModConfig.INSTANCE.getCustomFpsLimit())
+                        .setDefaultValue(0)
+                        .setMin(0)
+                        .setMax(1000)
+                        //? if !gte_1_16 {
+                        /*.setTooltip(raw("reflex.config.customFpsLimit.tooltip"))
+                        *///?} else {
+                        .setTooltip(text(raw("reflex.config.customFpsLimit.tooltip")))
+                        //?}
+                        .setSaveConsumer(ModConfig.INSTANCE::setCustomFpsLimit)
+                        .build());
+
+        // ---- 显示与调试 ----
+        displayDebugCategory.addEntry(
                 entryBuilder.startBooleanToggle(
                                 label("reflex.config.showLatencyMetrics"),
                                 ModConfig.INSTANCE.isShowLatencyMetrics())
@@ -135,7 +144,20 @@ public class ConfigScreen {
                         .setSaveConsumer(ModConfig.INSTANCE::setShowLatencyMetrics)
                         .build());
 
-        generalCategory.addEntry(
+        displayDebugCategory.addEntry(
+                entryBuilder.startBooleanToggle(
+                                label("reflex.config.timelineDiagram"),
+                                ModConfig.INSTANCE.isTimelineDiagram())
+                        .setDefaultValue(true)
+                        //? if !gte_1_16 {
+                        /*.setTooltip(raw("reflex.config.timelineDiagram.tooltip"))
+                        *///?} else {
+                        .setTooltip(text(raw("reflex.config.timelineDiagram.tooltip")))
+                        //?}
+                        .setSaveConsumer(ModConfig.INSTANCE::setTimelineDiagram)
+                        .build());
+
+        displayDebugCategory.addEntry(
                 entryBuilder.startBooleanToggle(
                                 label("reflex.config.enableDiagnosticLogging"),
                                 ModConfig.INSTANCE.isEnableDiagnosticLogging())
@@ -148,7 +170,7 @@ public class ConfigScreen {
                         .setSaveConsumer(ModConfig.INSTANCE::setEnableDiagnosticLogging)
                         .build());
 
-        generalCategory.addEntry(
+        displayDebugCategory.addEntry(
                 entryBuilder.startDoubleField(
                                 label("reflex.config.manualSleepOffsetMs"),
                                 ModConfig.INSTANCE.getManualSleepOffsetMs())

@@ -188,6 +188,27 @@ public class ReflexMetrics {
                 && (System.nanoTime() - lastNativeReportAtNs) <= NATIVE_TELEMETRY_STALE_NS;
     }
 
+    private String formatSoftwareSuffix() {
+        StringBuilder sb = new StringBuilder();
+        double swCap = ReflexClient.getScheduler().getActiveSoftwareFpsCap();
+        if (swCap > 0.0) {
+            if (Math.abs(swCap - Math.rint(swCap)) < 0.05) {
+                sb.append(String.format(Locale.ROOT, " @%.0f", Math.rint(swCap)));
+            } else {
+                sb.append(String.format(Locale.ROOT, " @%.1f", swCap));
+            }
+        }
+        if (ReflexClient.getScheduler().isVBlankPacingActive()) {
+            sb.append(" VSync");
+        } else {
+            String pwBadge = VulkanSoftwareBridge.getPresentWaitBadgeForF3();
+            if (pwBadge != null && !pwBadge.isEmpty()) {
+                sb.append(" ").append(pwBadge);
+            }
+        }
+        return sb.toString();
+    }
+
     private String formatStatusBadge() {
         String nativeLabel = NativeLatencyBridge.getActiveBackendLabel();
         if (!ModConfig.INSTANCE.isReflexEnabled()) {
@@ -196,10 +217,11 @@ public class ReflexMetrics {
         if (nativeLabel != null) {
             return "§b" + nativeLabel;
         }
+        String swSuffix = formatSoftwareSuffix();
         if (NativeLatencyBridge.hasRegisteredBackend() && ModConfig.INSTANCE.isSoftwareBackendForced()) {
-            return "§aSoftware";
+            return "§aSoftware" + swSuffix;
         }
-        return "§aEnabled";
+        return "§aEnabled" + swSuffix;
     }
 
     private String formatPlainStatusBadge() {
@@ -210,10 +232,11 @@ public class ReflexMetrics {
         if (nativeLabel != null) {
             return nativeLabel;
         }
+        String swSuffix = formatSoftwareSuffix();
         if (NativeLatencyBridge.hasRegisteredBackend() && ModConfig.INSTANCE.isSoftwareBackendForced()) {
-            return "Software";
+            return "Software" + swSuffix;
         }
-        return "Enabled";
+        return "Enabled" + swSuffix;
     }
 
     public synchronized void recordFrame(
@@ -495,9 +518,13 @@ public class ReflexMetrics {
     private String buildStatusKey(boolean timeline, boolean nativeFresh) {
         String badge = formatPlainStatusBadge();
         String notice = NativeLatencyBridge.getStatusNoticeForF3();
+        String vkSwNotice = (!timeline || !nativeFresh) ? VulkanSoftwareBridge.getStatusNoticeForF3() : null;
         String abn = (!timeline || !nativeFresh) ? ReflexClient.getScheduler().getAbnormalStatusForF3() : null;
         String fb = (!timeline || !nativeFresh) ? GpuTimeCollector.fallbackStatusForF3() : null;
-        return badge + "|" + (notice != null ? notice : "") + "|" + (abn != null ? abn : "") + "|" + (fb != null ? fb : "");
+        return badge + "|" + (notice != null ? notice : "")
+                + "|" + (vkSwNotice != null ? vkSwNotice : "")
+                + "|" + (abn != null ? abn : "")
+                + "|" + (fb != null ? fb : "");
     }
 
     private List<String> computeMetricsLines(
@@ -583,6 +610,10 @@ public class ReflexMetrics {
             list.add(nativeNotice);
         }
         if (includeSoftwareDiagnostics) {
+            String vkSwNotice = VulkanSoftwareBridge.getStatusNoticeForF3();
+            if (vkSwNotice != null) {
+                list.add(vkSwNotice);
+            }
             // 异常状态行: 有任何 WARN 级别的异常时立刻展示在 F3 面板，便于截图定位。
             String abnormalLine = ReflexClient.getScheduler().getAbnormalStatusForF3();
             if (abnormalLine != null) {

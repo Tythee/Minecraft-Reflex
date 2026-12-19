@@ -67,6 +67,11 @@ public class ModConfig {
     private LatencyBackendMode latencyBackendMode = LatencyBackendMode.AUTO;
     private boolean lowLatencyBoost = false;
     private boolean syncNativeFpsLimit = true;
+    private boolean frameStartFpsCap = true;
+    private boolean vrrAutoFpsCap = false;
+    private int customFpsLimit = 0;
+    private boolean vulkanPresentWait = true;
+    private boolean vulkanSemaphoreWait = true;
     private boolean showLatencyMetrics = true;
     private boolean timelineDiagram = true;
     private boolean enableDiagnosticLogging = isDevEnvironment();
@@ -106,6 +111,50 @@ public class ModConfig {
 
     public void setSyncNativeFpsLimit(boolean syncNativeFpsLimit) {
         this.syncNativeFpsLimit = syncNativeFpsLimit;
+    }
+
+    public boolean isFrameStartFpsCap() {
+        return frameStartFpsCap;
+    }
+
+    public void setFrameStartFpsCap(boolean frameStartFpsCap) {
+        this.frameStartFpsCap = frameStartFpsCap;
+    }
+
+    public boolean isVrrAutoFpsCap() {
+        return vrrAutoFpsCap;
+    }
+
+    public void setVrrAutoFpsCap(boolean vrrAutoFpsCap) {
+        this.vrrAutoFpsCap = vrrAutoFpsCap;
+    }
+
+    public int getCustomFpsLimit() {
+        return customFpsLimit;
+    }
+
+    public void setCustomFpsLimit(int customFpsLimit) {
+        if (customFpsLimit <= 0) {
+            this.customFpsLimit = 0;
+        } else {
+            this.customFpsLimit = Math.max(1, Math.min(1000, customFpsLimit));
+        }
+    }
+
+    public boolean isVulkanPresentWait() {
+        return vulkanPresentWait;
+    }
+
+    public void setVulkanPresentWait(boolean vulkanPresentWait) {
+        this.vulkanPresentWait = vulkanPresentWait;
+    }
+
+    public boolean isVulkanSemaphoreWait() {
+        return vulkanSemaphoreWait;
+    }
+
+    public void setVulkanSemaphoreWait(boolean vulkanSemaphoreWait) {
+        this.vulkanSemaphoreWait = vulkanSemaphoreWait;
     }
 
     public boolean isTimelineDiagram() {
@@ -177,6 +226,7 @@ public class ModConfig {
                     if (config.latencyBackendMode == null) {
                         config.latencyBackendMode = LatencyBackendMode.AUTO;
                     }
+                    config.setCustomFpsLimit(config.customFpsLimit);
                     return config;
                 }
             } catch (Exception e) {
@@ -189,18 +239,24 @@ public class ModConfig {
     /** 全部配置项的一行摘要: 启动时与每次改动后写入日志, 便于事后确认"当时是什么设置"。 */
     public String toLogString() {
         return String.format(Locale.ROOT,
-                "[Reflex Config] reflexEnabled=%s | backendMode=%s | boost=%s | syncFpsLimit=%s | manualSleepOffsetMs=%.3f | timelineDiagram=%s | showLatencyMetrics=%s | enableDiagnosticLogging=%s",
+                "[Reflex Config] reflexEnabled=%s | backendMode=%s | boost=%s | syncFpsLimit=%s | frameStartFpsCap=%s | vrrAutoFpsCap=%s | customFpsLimit=%d | vulkanPresentWait=%s | vulkanSemaphoreWait=%s | manualSleepOffsetMs=%.3f | timelineDiagram=%s | showLatencyMetrics=%s | enableDiagnosticLogging=%s",
                 reflexEnabled, getLatencyBackendMode(), lowLatencyBoost, syncNativeFpsLimit,
+                frameStartFpsCap, vrrAutoFpsCap, customFpsLimit, vulkanPresentWait, vulkanSemaphoreWait,
                 manualSleepOffsetMs, timelineDiagram, showLatencyMetrics, enableDiagnosticLogging);
     }
 
     /** 精简开关摘要: 只含影响调度行为的项, 随逐秒诊断日志输出。 */
     public String toShortLogString() {
         return String.format(Locale.ROOT,
-                "reflex:%s mode:%s boost:%s manualOffset:%+.3fms",
+                "reflex:%s mode:%s boost:%s cap:%s(vrr:%s,custom:%d) pw:%s sem:%s manualOffset:%+.3fms",
                 reflexEnabled ? "on" : "off",
                 getLatencyBackendMode().name().toLowerCase(Locale.ROOT),
                 lowLatencyBoost ? "on" : "off",
+                frameStartFpsCap ? "on" : "off",
+                vrrAutoFpsCap ? "on" : "off",
+                customFpsLimit,
+                vulkanPresentWait ? "on" : "off",
+                vulkanSemaphoreWait ? "on" : "off",
                 manualSleepOffsetMs);
     }
 

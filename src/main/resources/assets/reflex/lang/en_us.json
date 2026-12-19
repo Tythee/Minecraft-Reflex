@@ -1,6 +1,7 @@
 {
   "reflex.config.title": "Reflex AntiLag Settings",
   "reflex.config.category.general": "General",
+  "reflex.config.category.display_debug": "Display & Debug",
 
   "reflex.config.reflexEnabled": "Enable Reflex",
   "reflex.config.reflexEnabled.tooltip": "Turn Reflex-style frame-alignment low-latency scheduling on or off.",
@@ -14,7 +15,22 @@
   "reflex.config.lowLatencyBoost.tooltip": "Applies when native NVIDIA Reflex is active: keeps GPU clocks elevated to reduce CPU-bound latency at slightly higher power usage.",
 
   "reflex.config.syncNativeFpsLimit": "Sync FPS Limit to Native Driver",
-  "reflex.config.syncNativeFpsLimit.tooltip": "Forward Minecraft's framerate limit to the native driver (minimumIntervalUs / maxFPS) for lower-latency frame pacing.",
+  "reflex.config.syncNativeFpsLimit.tooltip": "Forward the framerate limit to the native driver (minimumIntervalUs / maxFPS) and skip vanilla's end-of-frame limiter to prevent double-capping jitter.",
+
+  "reflex.config.frameStartFpsCap": "Frame-Start Software FPS Cap",
+  "reflex.config.frameStartFpsCap.tooltip": "In software mode, pace the framerate limit at frame start (before input polling) and skip vanilla's end-of-frame limiter for lower capped-FPS latency.",
+
+  "reflex.config.vrrAutoFpsCap": "VRR Auto Low-Latency FPS Cap",
+  "reflex.config.vrrAutoFpsCap.tooltip": "For G-SYNC / FreeSync + V-Sync displays: automatically caps slightly below refresh rate (e.g., 144Hz->138.5, 240Hz->225) to stay inside the VRR range without hitting the V-Sync queue wall.",
+
+  "reflex.config.customFpsLimit": "Exact FPS Limit (0 = Follow Vanilla)",
+  "reflex.config.customFpsLimit.tooltip": "1-FPS-step framerate limit (1-1000; 0 uses Minecraft's video setting). Applies to both software frame-start pacing and native driver forwarding.",
+
+  "reflex.config.vulkanPresentWait": "Vulkan V-Sync Queue Control (present_wait)",
+  "reflex.config.vulkanPresentWait.tooltip": "In Vulkan software mode under FIFO V-Sync, enables parallel VBlank pacing with a VK_KHR_present_wait queue-depth ceiling, automatic heavy-load backoff, and timeout circuit-breaking.",
+
+  "reflex.config.vulkanSemaphoreWait": "Vulkan Semaphore Interrupt Wakeup",
+  "reflex.config.vulkanSemaphoreWait.tooltip": "In Vulkan software mode, uses the Timeline Semaphore (submitSemaphore) instead of 1ms polling to wake immediately when an in-flight GPU frame finishes.",
 
   "reflex.config.timelineDiagram": "Timeline Diagram",
   "reflex.config.timelineDiagram.tooltip": "Show a per-frame Gantt chart of marker positions and alignment quality in the F3 debug overlay.",

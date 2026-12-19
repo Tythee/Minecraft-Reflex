@@ -2,9 +2,13 @@ package io.tythee.mixin;
 
 import io.tythee.ReflexClient;
 import net.minecraft.client.Minecraft;
+import org.lwjgl.opengl.Display;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
@@ -34,8 +38,35 @@ public abstract class MinecraftClientMixinLegacy1710 {
     /** PRESENT: runGameLoop() 调 resetSize() 的瞬间, 其内部即 Display.update() 交换缓冲。 */
     private static final String PRESENT_TARGET = "Lnet/minecraft/client/Minecraft;resetSize()V";
 
+    @Shadow
+    public abstract int getLimitFramerate();
+
+    @Shadow
+    public abstract boolean isFramerateLimitBelowMax();
+
+    @Unique
+    private double reflex$cachedRefreshHz = 0.0;
+    @Unique
+    private long reflex$lastRefreshQueryNs = 0L;
+
     @Inject(method = FRAME_LOOP, at = @At(value = "INVOKE", target = FRAME_START_TARGET))
     private void onFrameStart(CallbackInfo ci) {
+        int vanillaLimit = 0;
+        boolean iconified = false;
+        long now = System.nanoTime();
+        try {
+            vanillaLimit = this.isFramerateLimitBelowMax() ? this.getLimitFramerate() : 0;
+            iconified = !Display.isVisible();
+            if ((now - reflex$lastRefreshQueryNs) >= 1_000_000_000L || reflex$cachedRefreshHz <= 0.0) {
+                reflex$lastRefreshQueryNs = now;
+                int hz = Display.getDesktopDisplayMode().getFrequency();
+                if (hz > 1) {
+                    reflex$cachedRefreshHz = hz;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        ReflexClient.getScheduler().updateFrameEnvironment(vanillaLimit, reflex$cachedRefreshHz, iconified);
         long sleepNs = ReflexClient.getScheduler().sleep();
         long sleepReturnTime = System.nanoTime();
         ReflexClient.getScheduler().startFrame(sleepReturnTime, sleepNs);
@@ -60,5 +91,15 @@ public abstract class MinecraftClientMixinLegacy1710 {
     private void afterPresent(CallbackInfo ci) {
         long presentEndTime = System.nanoTime();
         ReflexClient.getScheduler().endFrame(presentEndTime);
+    }
+
+    @Redirect(
+            method = FRAME_LOOP,
+            at = @At(value = "INVOKE", target = "Lorg/lwjgl/opengl/Display;sync(I)V")
+    )
+    private void reflex$maybeSkipVanillaFpsLimit(int fps) {
+        if (!ReflexClient.getScheduler().shouldSkipVanillaFpsLimiter()) {
+            Display.sync(fps);
+        }
     }
 }
