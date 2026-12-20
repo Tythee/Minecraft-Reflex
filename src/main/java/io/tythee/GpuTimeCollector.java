@@ -44,6 +44,8 @@ public class GpuTimeCollector {
     public long vulkanSubmitIndex = 0L;
     /** 本帧并行 VBlank 对齐瞄准的上屏信号时刻（System.nanoTime 域；0 表示未启用 VBlank 对齐）。 */
     public long targetVBlankNs = 0L;
+    /** 26.4 两阶段 Late Warp 等待世界批 GPU 完成的阻塞纳秒数（不计入 CPU 提交耗时，避免污染 estSub）。 */
+    public long warpGpuWaitNs = 0L;
 
     public Long startTimeSystem = null;
     public Long endTimeSystem = null;
@@ -341,6 +343,7 @@ public class GpuTimeCollector {
         alignmentPerformed = false;
         vulkanSubmitIndex = 0L;
         targetVBlankNs = 0L;
+        warpGpuWaitNs = 0L;
     }
 }
 //?} elif gte_1_13 {
@@ -376,6 +379,7 @@ public class GpuTimeCollector {
     // 26.2+ Vulkan 帧末提交对应的 Timeline Semaphore 计数器值（OpenGL 下恒为 0）。
     public long vulkanSubmitIndex = 0L;
     public long targetVBlankNs = 0L;
+    public long warpGpuWaitNs = 0L;
 
     public Long startTimeSystem = null;
     public Long endTimeSystem = null;
@@ -807,6 +811,7 @@ public class GpuTimeCollector {
         alignmentPerformed = false;
         vulkanSubmitIndex = 0L;
         targetVBlankNs = 0L;
+        warpGpuWaitNs = 0L;
     }
 }
 *///?} else {
@@ -834,6 +839,7 @@ public class GpuTimeCollector {
     public boolean alignmentPerformed = false;
     public long vulkanSubmitIndex = 0L;
     public long targetVBlankNs = 0L;
+    public long warpGpuWaitNs = 0L;
 
     public Long startTimeSystem = null;
     public Long endTimeSystem = null;
@@ -1033,6 +1039,7 @@ public class GpuTimeCollector {
         alignmentPerformed = false;
         vulkanSubmitIndex = 0L;
         targetVBlankNs = 0L;
+        warpGpuWaitNs = 0L;
     }
 }
 *///?}

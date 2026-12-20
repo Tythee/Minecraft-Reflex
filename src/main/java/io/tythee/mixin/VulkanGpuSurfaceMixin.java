@@ -6,8 +6,16 @@ import com.mojang.renderpearl.backend.vulkan.VulkanGpuSurface;
 //?} else {
 /*import com.mojang.blaze3d.vulkan.VulkanGpuSurface;
 *///?}
+//? if gte_26_4 {
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
+import io.tythee.warp.AsyncWarpReceiver;
+import io.tythee.warp.VulkanQueueLock;
+import io.tythee.warp.VulkanSwapchainAccess;
+import it.unimi.dsi.fastutil.longs.LongList;
+//?}
 import io.tythee.vulkan.VulkanLatencyManager;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.KHRSurface;
 import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VkAllocationCallbacks;
@@ -15,6 +23,7 @@ import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkPresentInfoKHR;
 import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkSwapchainCreateInfoKHR;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
@@ -26,19 +35,140 @@ import java.nio.LongBuffer;
 
 /**
  * 拦截 Vulkan Swapchain 创建/销毁与 {@code vkQueuePresentKHR}，
- * 挂载 NVIDIA {@code VkSwapchainLatencyCreateInfoNV} / {@code VkPresentIdKHR} 或触发 AMD PRESENT 阶段。
+ * 挂载 NVIDIA {@code VkSwapchainLatencyCreateInfoNV} / {@code VkPresentIdKHR} 或触发 AMD PRESENT 阶段；
+ * 在 26.4 上同时暴露 {@link VulkanSwapchainAccess} 并在 Swapchain 销毁/重建前安全暂停异步接收器。
  */
+//? if gte_26_4 {
 @Mixin(VulkanGpuSurface.class)
-public abstract class VulkanGpuSurfaceMixin {
+public abstract class VulkanGpuSurfaceMixin implements VulkanSwapchainAccess {
+    @Shadow
+    @Final
+    private VulkanDevice device;
+
+    @Shadow
+    @Final
+    private VkQueue presentQueue;
+
     @Shadow
     private long swapchain;
 
+    @Shadow
+    private int swapchainWidth;
+
+    @Shadow
+    private int swapchainHeight;
+
+    @Shadow
+    @Final
+    private LongList swapchainImages;
+
+    @Shadow
+    private boolean swapchainSuboptimal;
+
+    @Shadow
+    private boolean swapchainOutOfDate;
+
+    @org.spongepowered.asm.mixin.Unique
+    private volatile int reflex$presentMode = -1;
+
+    @Override
+    public VulkanDevice reflex$getDevice() {
+        return this.device;
+    }
+
+    @Override
+    public VkQueue reflex$getPresentQueue() {
+        return this.presentQueue;
+    }
+
+    @Override
+    public long reflex$getSwapchain() {
+        return this.swapchain;
+    }
+
+    @Override
+    public int reflex$getSwapchainWidth() {
+        return this.swapchainWidth;
+    }
+
+    @Override
+    public int reflex$getSwapchainHeight() {
+        return this.swapchainHeight;
+    }
+
+    @Override
+    public int reflex$getSwapchainImageCount() {
+        return this.swapchainImages != null ? this.swapchainImages.size() : 0;
+    }
+
+    @Override
+    public long reflex$getSwapchainImage(int index) {
+        return this.swapchainImages.getLong(index);
+    }
+
+    @Override
+    public boolean reflex$isOutOfDateOrSuboptimal() {
+        return this.swapchainOutOfDate || this.swapchainSuboptimal || this.swapchain == 0L;
+    }
+
+    @Override
+    public boolean reflex$isFifoPresentMode() {
+        int m = this.reflex$presentMode;
+        return m == KHRSurface.VK_PRESENT_MODE_FIFO_KHR || m == KHRSurface.VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+    }
+
+    @Override
+    public int reflex$getPresentMode() {
+        return this.reflex$presentMode;
+    }
+
+    @Override
+    public void reflex$markSuboptimal() {
+        this.swapchainSuboptimal = true;
+    }
+
+    @Override
+    public void reflex$markOutOfDate() {
+        this.swapchainSuboptimal = true;
+        this.swapchainOutOfDate = true;
+    }
+//?} else {
+/*@Mixin(VulkanGpuSurface.class)
+public abstract class VulkanGpuSurfaceMixin {
+    @Shadow
+    private long swapchain;
+*///?}
+
     @Inject(method = "destroySwapchain", at = @At("HEAD"))
     private void reflex$beforeDestroySwapchain(CallbackInfo ci) {
+        //? if gte_26_4 {
+        AsyncWarpReceiver.INSTANCE.pauseAndDrain();
+        //?}
         if (this.swapchain != 0L) {
             VulkanLatencyManager.INSTANCE.onSwapchainDestroyed(this.swapchain);
         }
     }
+
+    //? if gte_26_4 {
+    @Inject(method = "close", at = @At("HEAD"))
+    private void reflex$beforeSurfaceClose(CallbackInfo ci) {
+        AsyncWarpReceiver.INSTANCE.pauseAndDrain();
+        AsyncWarpReceiver.INSTANCE.unbindSurface((VulkanSwapchainAccess) this);
+    }
+
+    @Inject(method = "acquireNextTexture", at = @At("HEAD"))
+    private void reflex$beforeMainAcquireNextTexture(CallbackInfo ci) {
+        // 兜底防线：任何路径进入主线程 VulkanGpuSurface#acquireNextTexture 时，确保异步接收器已归还 Swapchain 所有权
+        if (AsyncWarpReceiver.INSTANCE.isEnabledOrInCycle()) {
+            AsyncWarpReceiver.INSTANCE.pauseAndDrain();
+        }
+    }
+
+    @Inject(method = "configure", at = @At("RETURN"))
+    private void reflex$afterConfigure(CallbackInfo ci) {
+        AsyncWarpReceiver.INSTANCE.onSwapchainConfigured((VulkanSwapchainAccess) this);
+    }
+    //?}
 
     @Redirect(
             method = "configure",
@@ -58,6 +188,9 @@ public abstract class VulkanGpuSurfaceMixin {
             VulkanLatencyManager.INSTANCE.prepareSwapchainCreateInfo(createInfo, stack);
             int res = KHRSwapchain.vkCreateSwapchainKHR(vkDevice, createInfo, allocator, pSwapchain);
             if (res == VK10.VK_SUCCESS && pSwapchain != null && pSwapchain.remaining() > 0) {
+                //? if gte_26_4 {
+                this.reflex$presentMode = createInfo.presentMode();
+                //?}
                 VulkanLatencyManager.INSTANCE.onSwapchainCreated(
                         vkDevice, pSwapchain.get(pSwapchain.position()), createInfo.presentMode());
             }
@@ -80,7 +213,16 @@ public abstract class VulkanGpuSurfaceMixin {
         int res = VK10.VK_ERROR_UNKNOWN;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             savedPNext = VulkanLatencyManager.INSTANCE.beforeQueuePresent(presentInfo, stack);
-            res = KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+            //? if gte_26_4 {
+            VulkanQueueLock.lock();
+            try {
+                res = KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+            } finally {
+                VulkanQueueLock.unlock();
+            }
+            //?} else {
+            /*res = KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+            *///?}
             return res;
         } finally {
             VulkanLatencyManager.INSTANCE.afterQueuePresent(presentInfo, savedPNext, res);

@@ -88,7 +88,8 @@ public abstract class DebugOverlayMixin {
         } catch (Throwable ignored) {
         }
 
-        int estCardHeight = ModConfig.INSTANCE.isTimelineDiagram() ? 96 : 28;
+        int estCardHeight = (ModConfig.INSTANCE.isTimelineDiagram() ? 96 : 28)
+                + (io.tythee.warp.FrameWarpState.INSTANCE.isAsyncReceiverActive() ? 10 : 0);
         int leftH = this.leftColumn.getHeightSoFar();
         int rightH = this.rightColumn.getHeightSoFar();
         // 左栏空间不足且右栏能容纳时才落右栏；无论落哪一侧，都查询对侧列在目标纵向区间的实测占宽

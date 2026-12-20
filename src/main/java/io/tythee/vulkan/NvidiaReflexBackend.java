@@ -44,14 +44,17 @@ public final class NvidiaReflexBackend implements NativeLatencyBackend {
 
     private final VkDevice vkDevice;
     private final boolean usePresentId2;
+    private final Object presentLock = new Object();
 
-    private long swapchain = 0L;
+    private volatile long swapchain = 0L;
     private long sleepSemaphore = 0L;
     private long sleepSemaphoreValue = 0L;
+    private long pendingSleepValue = 0L;
+    private long pendingSleepStartNs = 0L;
 
-    private boolean appliedEnabled = false;
-    private boolean appliedBoost = false;
-    private int appliedMinIntervalUs = -1;
+    private volatile boolean appliedEnabled = false;
+    private volatile boolean appliedBoost = false;
+    private volatile int appliedMinIntervalUs = -1;
 
     private long lastPresentedId = 0L;
     private long lastReportedPresentId = 0L;
@@ -124,10 +127,14 @@ public final class NvidiaReflexBackend implements NativeLatencyBackend {
 
     @Override
     public void onSwapchainCreated(long swapchain, boolean enabled, boolean boost, int maxFps) {
-        this.swapchain = swapchain;
-        this.lastPresentedId = 0L;
-        this.lastReportedPresentId = 0L;
-        this.appliedMinIntervalUs = -1;
+        synchronized (presentLock) {
+            this.swapchain = swapchain;
+            this.lastPresentedId = 0L;
+            this.lastReportedPresentId = 0L;
+            this.appliedMinIntervalUs = -1;
+            this.pendingSleepValue = 0L;
+            this.pendingSleepStartNs = 0L;
+        }
         if (swapchain != 0L) {
             updateSleepMode(enabled, boost, maxFps);
             ReflexClient.LOGGER.info("[Reflex Native] {} bound to swapchain 0x{}",
@@ -144,11 +151,15 @@ public final class NvidiaReflexBackend implements NativeLatencyBackend {
                 }
             } catch (Throwable ignored) {
             }
-            this.swapchain = 0L;
-            this.appliedEnabled = false;
-            this.appliedBoost = false;
-            this.appliedMinIntervalUs = -1;
-            this.lastPresentedId = 0L;
+            synchronized (presentLock) {
+                this.swapchain = 0L;
+                this.appliedEnabled = false;
+                this.appliedBoost = false;
+                this.appliedMinIntervalUs = -1;
+                this.lastPresentedId = 0L;
+                this.pendingSleepValue = 0L;
+                this.pendingSleepStartNs = 0L;
+            }
         }
     }
 
@@ -164,6 +175,10 @@ public final class NvidiaReflexBackend implements NativeLatencyBackend {
                 && appliedBoost == effectiveBoost
                 && appliedMinIntervalUs == minIntervalUs) {
             return;
+        }
+        if (!enabled) {
+            this.pendingSleepValue = 0L;
+            this.pendingSleepStartNs = 0L;
         }
         applySleepMode(enabled, effectiveBoost, minIntervalUs);
     }
@@ -185,22 +200,39 @@ public final class NvidiaReflexBackend implements NativeLatencyBackend {
         }
     }
 
+    private long computeSleepWaitTimeoutNs() {
+        int minUs = this.appliedMinIntervalUs;
+        return (minUs > 0)
+                ? Math.max(SLEEP_WAIT_TIMEOUT_NS, Math.min(1_250_000_000L, minUs * 1_000L + 250_000_000L))
+                : SLEEP_WAIT_TIMEOUT_NS;
+    }
+
     @Override
     public long sleep(long frameId) {
-        if (!isReady() || !appliedEnabled) {
+        long sc = this.swapchain;
+        if (sc == 0L || sleepSemaphore == 0L || !appliedEnabled) {
             return -1L;
         }
         long startNs = System.nanoTime();
-        long waitValue = ++sleepSemaphoreValue;
+        long waitValue = this.pendingSleepValue;
+        long totalTimeoutNs = computeSleepWaitTimeoutNs();
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkLatencySleepInfoNV sleepInfo = VkLatencySleepInfoNV.calloc(stack)
-                    .sType$Default()
-                    .signalSemaphore(sleepSemaphore)
-                    .value(waitValue);
-            int sleepRes = NVLowLatency2.vkLatencySleepNV(vkDevice, swapchain, sleepInfo);
-            if (sleepRes != VK10.VK_SUCCESS) {
-                throw new IllegalStateException("vkLatencySleepNV failed: " + sleepRes);
+            if (waitValue <= 0L) {
+                waitValue = ++sleepSemaphoreValue;
+                VkLatencySleepInfoNV sleepInfo = VkLatencySleepInfoNV.calloc(stack)
+                        .sType$Default()
+                        .signalSemaphore(sleepSemaphore)
+                        .value(waitValue);
+                int sleepRes = NVLowLatency2.vkLatencySleepNV(vkDevice, sc, sleepInfo);
+                if (sleepRes != VK10.VK_SUCCESS) {
+                    throw new IllegalStateException("vkLatencySleepNV failed: " + sleepRes);
+                }
+            } else {
+                long alreadyElapsed = Math.max(0L, startNs - this.pendingSleepStartNs);
+                totalTimeoutNs = Math.max(1_000_000L, totalTimeoutNs - alreadyElapsed);
             }
+            this.pendingSleepValue = 0L;
+            this.pendingSleepStartNs = 0L;
 
             VkSemaphoreWaitInfo waitInfo = VkSemaphoreWaitInfo.calloc(stack)
                     .sType$Default()
@@ -208,10 +240,7 @@ public final class NvidiaReflexBackend implements NativeLatencyBackend {
                     .semaphoreCount(1)
                     .pSemaphores(stack.longs(sleepSemaphore))
                     .pValues(stack.longs(waitValue));
-            long waitTimeoutNs = (appliedMinIntervalUs > 0)
-                    ? Math.max(SLEEP_WAIT_TIMEOUT_NS, Math.min(1_250_000_000L, appliedMinIntervalUs * 1_000L + 250_000_000L))
-                    : SLEEP_WAIT_TIMEOUT_NS;
-            int waitRes = VK12.vkWaitSemaphores(vkDevice, waitInfo, waitTimeoutNs);
+            int waitRes = VK12.vkWaitSemaphores(vkDevice, waitInfo, totalTimeoutNs);
             if (waitRes != VK10.VK_SUCCESS && waitRes != VK10.VK_TIMEOUT) {
                 throw new IllegalStateException("vkWaitSemaphores(reflex) failed: " + waitRes);
             }
@@ -219,8 +248,69 @@ public final class NvidiaReflexBackend implements NativeLatencyBackend {
         return Math.max(0L, System.nanoTime() - startNs);
     }
 
+    /**
+     * 切片式 NVIDIA Reflex 休眠：按 VK_NV_low_latency2 规范每帧只调用一次 {@code vkLatencySleepNV}，
+     * 随后按 {@code sliceTimeoutNs} 切片等待 {@code sleepSemaphore}，超时返回 {@link #SLICE_PENDING}，
+     * 使 1:1 Frame Warp 模式下主线程在原厂休眠期间仍能持续轮询鼠标与刷新实时相机位姿。
+     */
+    @Override
+    public long pollSlicedSleep(long frameId, long sliceTimeoutNs) {
+        long sc = this.swapchain;
+        if (sc == 0L || sleepSemaphore == 0L || !appliedEnabled) {
+            return -1L;
+        }
+        long nowNs = System.nanoTime();
+        long waitValue = this.pendingSleepValue;
+        long totalTimeoutNs = computeSleepWaitTimeoutNs();
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            if (waitValue <= 0L) {
+                waitValue = ++sleepSemaphoreValue;
+                VkLatencySleepInfoNV sleepInfo = VkLatencySleepInfoNV.calloc(stack)
+                        .sType$Default()
+                        .signalSemaphore(sleepSemaphore)
+                        .value(waitValue);
+                int sleepRes = NVLowLatency2.vkLatencySleepNV(vkDevice, sc, sleepInfo);
+                if (sleepRes != VK10.VK_SUCCESS) {
+                    throw new IllegalStateException("vkLatencySleepNV failed: " + sleepRes);
+                }
+                this.pendingSleepValue = waitValue;
+                this.pendingSleepStartNs = nowNs;
+            }
+            long elapsedSoFar = Math.max(0L, nowNs - this.pendingSleepStartNs);
+            long remainingCap = Math.max(0L, totalTimeoutNs - elapsedSoFar);
+            long waitBudget = Math.min(Math.max(0L, sliceTimeoutNs), remainingCap);
+
+            VkSemaphoreWaitInfo waitInfo = VkSemaphoreWaitInfo.calloc(stack)
+                    .sType$Default()
+                    .flags(0)
+                    .semaphoreCount(1)
+                    .pSemaphores(stack.longs(sleepSemaphore))
+                    .pValues(stack.longs(waitValue));
+            int waitRes = VK12.vkWaitSemaphores(vkDevice, waitInfo, waitBudget);
+            if (waitRes == VK10.VK_SUCCESS) {
+                long totalSlept = Math.max(0L, System.nanoTime() - this.pendingSleepStartNs);
+                this.pendingSleepValue = 0L;
+                this.pendingSleepStartNs = 0L;
+                return totalSlept;
+            }
+            if (waitRes == VK10.VK_TIMEOUT) {
+                long totalElapsed = Math.max(0L, System.nanoTime() - this.pendingSleepStartNs);
+                if (totalElapsed >= totalTimeoutNs) {
+                    this.pendingSleepValue = 0L;
+                    this.pendingSleepStartNs = 0L;
+                    return totalElapsed;
+                }
+                return SLICE_PENDING;
+            }
+            this.pendingSleepValue = 0L;
+            this.pendingSleepStartNs = 0L;
+            throw new IllegalStateException("vkWaitSemaphores(reflex-slice) failed: " + waitRes);
+        }
+    }
+
     private void setMarker(long frameId, int marker) {
-        if (swapchain == 0L || frameId <= 0L) {
+        long sc = this.swapchain;
+        if (sc == 0L || frameId <= 0L) {
             return;
         }
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -228,7 +318,7 @@ public final class NvidiaReflexBackend implements NativeLatencyBackend {
                     .sType$Default()
                     .presentID(frameId)
                     .marker(marker);
-            NVLowLatency2.vkSetLatencyMarkerNV(vkDevice, swapchain, info);
+            NVLowLatency2.vkSetLatencyMarkerNV(vkDevice, sc, info);
         }
     }
 
@@ -270,30 +360,32 @@ public final class NvidiaReflexBackend implements NativeLatencyBackend {
     @Override
     public long beforeQueuePresent(VkPresentInfoKHR presentInfo, long currentFrameId, MemoryStack stack) {
         long oldPNext = presentInfo.pNext();
-        if (swapchain == 0L || currentFrameId <= 0L) {
-            return oldPNext;
-        }
-        // VK_KHR_present_id / present_id2 要求同一 swapchain 上的非零 presentId 严格递增；
-        // 若加载界面等路径在同一帧号内重复 present，则跳过附加，避免触发验证层错误。
-        if (currentFrameId <= lastPresentedId) {
-            return oldPNext;
-        }
-        lastPresentedId = currentFrameId;
+        synchronized (presentLock) {
+            if (this.swapchain == 0L || currentFrameId <= 0L) {
+                return oldPNext;
+            }
+            // VK_KHR_present_id / present_id2 要求同一 swapchain 上的非零 presentId 严格递增；
+            // 若加载界面等路径在同一帧号内重复 present，则跳过附加，避免触发验证层错误。
+            if (currentFrameId <= lastPresentedId) {
+                return oldPNext;
+            }
+            lastPresentedId = currentFrameId;
 
-        if (usePresentId2) {
-            VkPresentId2KHR pid2 = VkPresentId2KHR.calloc(stack)
-                    .sType$Default()
-                    .pNext(oldPNext)
-                    .swapchainCount(1)
-                    .pPresentIds(stack.longs(currentFrameId));
-            presentInfo.pNext(pid2.address());
-        } else {
-            VkPresentIdKHR pid = VkPresentIdKHR.calloc(stack)
-                    .sType$Default()
-                    .pNext(oldPNext)
-                    .swapchainCount(1)
-                    .pPresentIds(stack.longs(currentFrameId));
-            presentInfo.pNext(pid.address());
+            if (usePresentId2) {
+                VkPresentId2KHR pid2 = VkPresentId2KHR.calloc(stack)
+                        .sType$Default()
+                        .pNext(oldPNext)
+                        .swapchainCount(1)
+                        .pPresentIds(stack.longs(currentFrameId));
+                presentInfo.pNext(pid2.address());
+            } else {
+                VkPresentIdKHR pid = VkPresentIdKHR.calloc(stack)
+                        .sType$Default()
+                        .pNext(oldPNext)
+                        .swapchainCount(1)
+                        .pPresentIds(stack.longs(currentFrameId));
+                presentInfo.pNext(pid.address());
+            }
         }
         return oldPNext;
     }

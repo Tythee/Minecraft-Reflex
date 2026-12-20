@@ -34,10 +34,16 @@ public abstract class VulkanDeviceMixin {
     private void reflex$onVulkanDeviceInit(CallbackInfo ci) {
         String name = (this.deviceInfo != null) ? this.deviceInfo.name() : "Unknown Vulkan GPU";
         VulkanLatencyManager.INSTANCE.onDeviceCreated(this, this.vkDevice, name);
+        //? if gte_26_4 {
+        io.tythee.warp.VulkanFrameWarpEngine.INSTANCE.onDeviceCreated((VulkanDevice) (Object) this);
+        //?}
     }
 
     @Inject(method = "close", at = @At("HEAD"))
     private void reflex$onVulkanDeviceClose(CallbackInfo ci) {
+        //? if gte_26_4 {
+        io.tythee.warp.VulkanFrameWarpEngine.INSTANCE.onDeviceDestroyed((VulkanDevice) (Object) this);
+        //?}
         VulkanLatencyManager.INSTANCE.onDeviceDestroyed(this, this.vkDevice);
     }
 }

@@ -14,6 +14,15 @@
   "reflex.config.lowLatencyBoost": "NVIDIA Reflex + Boost",
   "reflex.config.lowLatencyBoost.tooltip": "Applies when native NVIDIA Reflex is active: keeps GPU clocks elevated to reduce CPU-bound latency at slightly higher power usage.",
 
+  "reflex.config.frameWarpMode": "Software Frame Warp (26.4 Vulkan)",
+  "reflex.config.frameWarpMode.off": "Off",
+  "reflex.config.frameWarpMode.late_3dof": "3DoF Late Rotation Warp",
+  "reflex.config.frameWarpMode.late_6dof": "6DoF Rotation + Depth Translation Warp",
+  "reflex.config.frameWarpMode.tooltip": "Async Vulkan Compute reprojection (layered HUD/hand, Iris compatible). V-Sync follows Minecraft's Video Settings toggle: when V-Sync is on, reprojection runs right before each display refresh and world rendering aligns to finish right before warp.",
+
+  "reflex.config.frameWarpTargetFps": "Frame Warp Output FPS (0 = 1:1 Latency Only)",
+  "reflex.config.frameWarpTargetFps.tooltip": "Set to 0 for 1:1 latency-only reprojection (output FPS strictly equals world FPS, no extra generated frames). Set 1-1000 (e.g. 120/144/240) to enable async frame reprojection at that rate (capped by refresh rate / VRR safe cap when V-Sync is on). Minecraft's / Exact FPS Limit controls world render FPS.",
+
   "reflex.config.syncNativeFpsLimit": "Sync FPS Limit to Native Driver",
   "reflex.config.syncNativeFpsLimit.tooltip": "Forward the framerate limit to the native driver (minimumIntervalUs / maxFPS) and skip vanilla's end-of-frame limiter to prevent double-capping jitter.",
 
@@ -21,7 +30,7 @@
   "reflex.config.frameStartFpsCap.tooltip": "In software mode, pace the framerate limit at frame start (before input polling) and skip vanilla's end-of-frame limiter for lower capped-FPS latency.",
 
   "reflex.config.vrrAutoFpsCap": "VRR Auto Low-Latency FPS Cap",
-  "reflex.config.vrrAutoFpsCap.tooltip": "For G-SYNC / FreeSync + V-Sync displays: automatically caps slightly below refresh rate (e.g., 144Hz->138.5, 240Hz->225) to stay inside the VRR range without hitting the V-Sync queue wall.",
+  "reflex.config.vrrAutoFpsCap.tooltip": "Recommended for G-SYNC / FreeSync monitors with V-Sync on: caps FPS slightly below refresh rate (e.g., 144Hz->138, 240Hz->225) to stay in VRR without triggering high V-Sync latency.",
 
   "reflex.config.customFpsLimit": "Exact FPS Limit (0 = Follow Vanilla)",
   "reflex.config.customFpsLimit.tooltip": "1-FPS-step framerate limit (1-1000; 0 uses Minecraft's video setting). Applies to both software frame-start pacing and native driver forwarding.",

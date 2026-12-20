@@ -166,38 +166,52 @@ public final class VBlankPacer {
         return Math.max(0L, estLeadNs) + Math.max(0L, estGpuNs) + estSubmitGapNs;
     }
 
-    /**
-     * 在帧首为本帧选择目标 VBlank 时刻 {@code V_target}（严格锁在硬件网格上，保证每帧步进 1 个刷新周期）。
-     *
-     * <p>若上一帧目标 {@code prevTargetVBlankNs} 有效，正常递增 1 个刷新周期并吸附回实时硬件网格（消除晶振漂移）；
-     * 仅在冷启动或大卡顿导致目标落后超过整整 1 个刷新周期时，才重新向前对齐到最早可达 VBlank。</p>
-     */
     public long selectTargetVBlank(
             long nowNs,
             long estLeadNs,
             long estGpuNs,
             long vblankAnchorNs,
             long periodNs) {
-        if (periodNs <= 0L) {
+        return selectTargetVBlank(nowNs, estLeadNs, estGpuNs, vblankAnchorNs, periodNs, 1);
+    }
+
+    /**
+     * 在帧首为本帧选择目标 VBlank（或重投影前完工截止点）时刻 {@code V_target}，
+     * 严格锁定在硬件 {@code baseLatticePeriodNs} 网格上并按 {@code stepMultiple} 拍步进。
+     *
+     * <p>若上一帧目标 {@code prevTargetVBlankNs} 有效，正常递增 {@code stepMultiple} 个硬件刷新周期并吸附回实时硬件网格
+     * （消除晶振漂移，且在 {@code stepMultiple >= 2} 时不会因 DWM 锚点奇偶交替而跳相）；
+     * 仅在冷启动或大卡顿导致目标落后超过整整 1 个步进周期时，才重新向前对齐到最早可达网格点。</p>
+     */
+    public long selectTargetVBlank(
+            long nowNs,
+            long estLeadNs,
+            long estGpuNs,
+            long vblankAnchorNs,
+            long baseLatticePeriodNs,
+            int stepMultiple) {
+        if (baseLatticePeriodNs <= 0L) {
             return 0L;
         }
-        this.lastPeriodNs = periodNs;
-        long margin = computeSafetyMarginNs(periodNs);
+        int step = Math.max(1, stepMultiple);
+        long stepPeriodNs = baseLatticePeriodNs * step;
+        this.lastPeriodNs = stepPeriodNs;
+        long margin = computeSafetyMarginNs(stepPeriodNs);
         long totalLeadNs = totalWorkPredictionNs(estLeadNs, estGpuNs) + margin;
 
         long target;
         if (prevTargetVBlankNs > 0L) {
-            target = snapToLattice(prevTargetVBlankNs + periodNs, vblankAnchorNs, periodNs);
-            // 保护: 吸附后必须严格晚于上一帧目标（至少半周期），防止微抖动导致两帧挤进同一个 VBlank
-            if (target <= prevTargetVBlankNs + (periodNs >>> 1)) {
-                target += periodNs;
+            target = snapToLattice(prevTargetVBlankNs + stepPeriodNs, vblankAnchorNs, baseLatticePeriodNs);
+            // 保护: 吸附后必须严格晚于上一帧目标（至少半个硬件周期），防止微抖动导致两帧挤进同一个网格点
+            if (target <= prevTargetVBlankNs + (baseLatticePeriodNs >>> 1)) {
+                target += baseLatticePeriodNs;
             }
-            // 若目标唤醒点落后当前时刻已超过一整帧（例如加载卡顿），向前重新锁定
-            if (target - totalLeadNs < nowNs - periodNs) {
-                target = ceilToLattice(nowNs + totalLeadNs, vblankAnchorNs, periodNs);
+            // 若目标唤醒点落后当前时刻已超过一整步（例如加载卡顿），向前重新锁定
+            if (target - totalLeadNs < nowNs - stepPeriodNs) {
+                target = ceilToLattice(nowNs + totalLeadNs, vblankAnchorNs, baseLatticePeriodNs);
             }
         } else {
-            target = ceilToLattice(nowNs + totalLeadNs, vblankAnchorNs, periodNs);
+            target = ceilToLattice(nowNs + totalLeadNs, vblankAnchorNs, baseLatticePeriodNs);
         }
         return target;
     }

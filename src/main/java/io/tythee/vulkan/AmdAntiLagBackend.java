@@ -21,10 +21,11 @@ import org.lwjgl.vulkan.VkSwapchainCreateInfoKHR;
  */
 public final class AmdAntiLagBackend implements NativeLatencyBackend {
     private final VkDevice vkDevice;
+    private final Object presentLock = new Object();
 
-    private boolean enabled = false;
-    private int maxFps = 0;
-    private long lastInputFrameIndex = 0L;
+    private volatile boolean enabled = false;
+    private volatile int maxFps = 0;
+    private volatile long lastInputFrameIndex = 0L;
     private long lastPresentedFrameIndex = 0L;
 
     public AmdAntiLagBackend(VkDevice vkDevice) {
@@ -115,11 +116,15 @@ public final class AmdAntiLagBackend implements NativeLatencyBackend {
         if (!enabled) {
             return;
         }
-        long frameIdx = (lastInputFrameIndex > 0L) ? lastInputFrameIndex : currentFrameId;
-        if (frameIdx <= 0L || frameIdx == lastPresentedFrameIndex) {
-            return;
+        long frameIdx;
+        synchronized (presentLock) {
+            // 优先使用显式传入的帧号（兼容 1:1 异步重投影线程呈现上一帧时主线程已递增 lastInputFrameIndex）
+            frameIdx = (currentFrameId > 0L) ? currentFrameId : lastInputFrameIndex;
+            if (frameIdx <= 0L || frameIdx <= lastPresentedFrameIndex) {
+                return;
+            }
+            lastPresentedFrameIndex = frameIdx;
         }
-        lastPresentedFrameIndex = frameIdx;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkAntiLagPresentationInfoAMD pres = VkAntiLagPresentationInfoAMD.calloc(stack)
                     .sType$Default()

@@ -198,12 +198,14 @@ public class ReflexMetrics {
                 sb.append(String.format(Locale.ROOT, " @%.1f", swCap));
             }
         }
-        if (ReflexClient.getScheduler().isVBlankPacingActive()) {
-            sb.append(" VSync");
-        } else {
-            String pwBadge = VulkanSoftwareBridge.getPresentWaitBadgeForF3();
-            if (pwBadge != null && !pwBadge.isEmpty()) {
-                sb.append(" ").append(pwBadge);
+        if (!io.tythee.warp.FrameWarpState.INSTANCE.isAsyncReceiverActive()) {
+            if (ReflexClient.getScheduler().isVBlankPacingActive()) {
+                sb.append(" VSync");
+            } else {
+                String pwBadge = VulkanSoftwareBridge.getPresentWaitBadgeForF3();
+                if (pwBadge != null && !pwBadge.isEmpty()) {
+                    sb.append(" ").append(pwBadge);
+                }
             }
         }
         return sb.toString();
@@ -211,32 +213,46 @@ public class ReflexMetrics {
 
     private String formatStatusBadge() {
         String nativeLabel = NativeLatencyBridge.getActiveBackendLabel();
+        String base;
         if (!ModConfig.INSTANCE.isReflexEnabled()) {
-            return (nativeLabel != null) ? ("§cDisabled §7(" + nativeLabel + ")") : "§cDisabled";
+            base = (nativeLabel != null) ? ("§cDisabled §7(" + nativeLabel + ")") : "§cDisabled";
+        } else if (nativeLabel != null) {
+            base = "§b" + nativeLabel;
+        } else {
+            String swSuffix = formatSoftwareSuffix();
+            if (NativeLatencyBridge.hasRegisteredBackend() && ModConfig.INSTANCE.isSoftwareBackendForced()) {
+                base = "§aSoftware" + swSuffix;
+            } else {
+                base = "§aEnabled" + swSuffix;
+            }
         }
-        if (nativeLabel != null) {
-            return "§b" + nativeLabel;
+        String warpBadge = io.tythee.warp.FrameWarpState.INSTANCE.getBadgeForF3();
+        if (warpBadge != null && !warpBadge.isEmpty()) {
+            return base + " §7+ §d" + warpBadge;
         }
-        String swSuffix = formatSoftwareSuffix();
-        if (NativeLatencyBridge.hasRegisteredBackend() && ModConfig.INSTANCE.isSoftwareBackendForced()) {
-            return "§aSoftware" + swSuffix;
-        }
-        return "§aEnabled" + swSuffix;
+        return base;
     }
 
     private String formatPlainStatusBadge() {
         String nativeLabel = NativeLatencyBridge.getActiveBackendLabel();
+        String base;
         if (!ModConfig.INSTANCE.isReflexEnabled()) {
-            return (nativeLabel != null) ? ("Disabled / " + nativeLabel) : "Disabled";
+            base = (nativeLabel != null) ? ("Disabled / " + nativeLabel) : "Disabled";
+        } else if (nativeLabel != null) {
+            base = nativeLabel;
+        } else {
+            String swSuffix = formatSoftwareSuffix();
+            if (NativeLatencyBridge.hasRegisteredBackend() && ModConfig.INSTANCE.isSoftwareBackendForced()) {
+                base = "Software" + swSuffix;
+            } else {
+                base = "Enabled" + swSuffix;
+            }
         }
-        if (nativeLabel != null) {
-            return nativeLabel;
+        String warpBadge = io.tythee.warp.FrameWarpState.INSTANCE.getBadgeForF3();
+        if (warpBadge != null && !warpBadge.isEmpty()) {
+            return base + " + " + warpBadge;
         }
-        String swSuffix = formatSoftwareSuffix();
-        if (NativeLatencyBridge.hasRegisteredBackend() && ModConfig.INSTANCE.isSoftwareBackendForced()) {
-            return "Software" + swSuffix;
-        }
-        return "Enabled" + swSuffix;
+        return base;
     }
 
     public synchronized void recordFrame(
@@ -518,10 +534,12 @@ public class ReflexMetrics {
     private String buildStatusKey(boolean timeline, boolean nativeFresh) {
         String badge = formatPlainStatusBadge();
         String notice = NativeLatencyBridge.getStatusNoticeForF3();
+        String warpNotice = io.tythee.warp.FrameWarpState.INSTANCE.getStatusNoticeForF3();
         String vkSwNotice = (!timeline || !nativeFresh) ? VulkanSoftwareBridge.getStatusNoticeForF3() : null;
         String abn = (!timeline || !nativeFresh) ? ReflexClient.getScheduler().getAbnormalStatusForF3() : null;
         String fb = (!timeline || !nativeFresh) ? GpuTimeCollector.fallbackStatusForF3() : null;
         return badge + "|" + (notice != null ? notice : "")
+                + "|" + (warpNotice != null ? warpNotice : "")
                 + "|" + (vkSwNotice != null ? vkSwNotice : "")
                 + "|" + (abn != null ? abn : "")
                 + "|" + (fb != null ? fb : "");
@@ -533,8 +551,9 @@ public class ReflexMetrics {
         if (!timeline) {
             // 即使关闭时间轴, 异常与回退状态也必须显示 —— 它们是"出问题时才出现"的提示,
             // 不应该因为用户关了甘特图就看不到。
-            List<String> single = new ArrayList<>(4);
+            List<String> single = new ArrayList<>(5);
             single.add(getMetricsString());
+            appendAsyncWarpLine(single, maxWidthPx, widthMeasurer);
             appendStatusNotices(single, true);
             return single;
         }
@@ -543,7 +562,7 @@ public class ReflexMetrics {
             return buildNativeTimelineLines(maxWidthPx, widthMeasurer);
         }
 
-        List<String> list = new ArrayList<>(10);
+        List<String> list = new ArrayList<>(11);
         String status = formatStatusBadge();
         String pcColor = smoothPcMs < 20.0 ? "§a" : (smoothPcMs < 30.0 ? "§e" : "§c");
         // 对齐误差: |err| 越小 = Present 起始越贴近 GPU 变闲时刻; 符号有意义故不取绝对值显示
@@ -561,6 +580,7 @@ public class ReflexMetrics {
                         "§6[Reflex] %sPC:%.1fms §7(%s§7)",
                         pcColor, smoothPcMs, status)));
 
+        appendAsyncWarpLine(list, maxWidthPx, widthMeasurer);
         appendStatusNotices(list, true);
 
         boolean ok = lastSleepReturnTime > 0 && lastRenderSubmitStartTime > 0
@@ -603,11 +623,52 @@ public class ReflexMetrics {
         return list;
     }
 
+    /** 异步重投影激活时，在 F3 卡片中展示独立的重投影实时输出帧率与同步状态（按可用像素宽度自动紧凑排版）。 */
+    private static void appendAsyncWarpLine(
+            List<String> list, int maxWidthPx, ToIntFunction<String> widthMeasurer) {
+        io.tythee.warp.FrameWarpState warp = io.tythee.warp.FrameWarpState.INSTANCE;
+        if (!warp.isAsyncReceiverActive()) {
+            return;
+        }
+        double hz = warp.getAsyncPresentHz();
+        String fpsText = (hz >= 0.5) ? String.format(Locale.ROOT, "%.1f", hz) : "--";
+        int targetFps = warp.getTargetOutputFps();
+        String targetFull = (targetFps > 0) ? ("目标: " + targetFps) : "1:1 仅降延迟";
+        String targetCompact = (targetFps > 0) ? ("@" + targetFps) : "1:1";
+        String vsBadge = io.tythee.warp.FrameWarpPacing.presentModeBadge(
+                warp.getPresentModeCode(), warp.isVsyncActive());
+        String vsText = (vsBadge != null) ? vsBadge : "NoVSync";
+        if (warp.isVblankAligned() && vsBadge != null) {
+            vsText = vsText + "+VBlank";
+        }
+        String vsShort = (vsBadge != null) ? vsBadge : "Off";
+        String queueText = warp.isDedicatedQueueActive() ? "独立队列" : "共享队列";
+        double ageMs = warp.getLastFrameAgeMs();
+
+        list.add(pickHeader(maxWidthPx, widthMeasurer,
+                String.format(Locale.ROOT,
+                        "§d[Async Warp] §b%s FPS §7(%s | %s | %s | 帧龄: %.1fms)",
+                        fpsText, targetFull, vsText, queueText, ageMs),
+                String.format(Locale.ROOT,
+                        "§d[Warp] §b%s FPS §7(%s | %s | 帧龄%.1fms)",
+                        fpsText, targetCompact, vsShort, ageMs),
+                String.format(Locale.ROOT,
+                        "§d[Warp] §b%s FPS §7(%s %s)",
+                        fpsText, targetCompact, vsShort),
+                String.format(Locale.ROOT,
+                        "§d[Warp] §b%s FPS",
+                        fpsText)));
+    }
+
     /** 追加 F3 顶部状态提示行（原厂回退说明；软件路径额外展示异常告警与时钟回退提示）。 */
     private static void appendStatusNotices(List<String> list, boolean includeSoftwareDiagnostics) {
         String nativeNotice = NativeLatencyBridge.getStatusNoticeForF3();
         if (nativeNotice != null) {
             list.add(nativeNotice);
+        }
+        String warpNotice = io.tythee.warp.FrameWarpState.INSTANCE.getStatusNoticeForF3();
+        if (warpNotice != null) {
+            list.add("§c[Reflex] " + warpNotice);
         }
         if (includeSoftwareDiagnostics) {
             String vkSwNotice = VulkanSoftwareBridge.getStatusNoticeForF3();
@@ -879,6 +940,7 @@ public class ReflexMetrics {
                         "§6[Reflex] %sPC:%.1fms §7(%s§7)",
                         pcColor, smoothNativePcMs, status)));
 
+        appendAsyncWarpLine(list, maxWidthPx, widthMeasurer);
         appendStatusNotices(list, false);
 
         NativeFrameTimingReport r = lastNativeReport;

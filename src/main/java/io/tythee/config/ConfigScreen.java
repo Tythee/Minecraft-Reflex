@@ -102,6 +102,37 @@ public class ConfigScreen {
                         .build());
         //?}
 
+        //? if gte_26_4 {
+        generalCategory.addEntry(
+                entryBuilder.startEnumSelector(
+                                label("reflex.config.frameWarpMode"),
+                                ModConfig.FrameWarpMode.class,
+                                ModConfig.INSTANCE.getFrameWarpMode())
+                        .setDefaultValue(ModConfig.FrameWarpMode.OFF)
+                        .setEnumNameProvider(v -> {
+                            if (v == ModConfig.FrameWarpMode.LATE_3DOF) {
+                                return text(raw("reflex.config.frameWarpMode.late_3dof"));
+                            } else if (v == ModConfig.FrameWarpMode.LATE_6DOF) {
+                                return text(raw("reflex.config.frameWarpMode.late_6dof"));
+                            }
+                            return text(raw("reflex.config.frameWarpMode.off"));
+                        })
+                        .setTooltip(text(raw("reflex.config.frameWarpMode.tooltip")))
+                        .setSaveConsumer(ModConfig.INSTANCE::setFrameWarpMode)
+                        .build());
+
+        generalCategory.addEntry(
+                entryBuilder.startIntField(
+                                label("reflex.config.frameWarpTargetFps"),
+                                ModConfig.INSTANCE.getFrameWarpTargetFps())
+                        .setDefaultValue(0)
+                        .setMin(0)
+                        .setMax(1000)
+                        .setTooltip(text(raw("reflex.config.frameWarpTargetFps.tooltip")))
+                        .setSaveConsumer(ModConfig.INSTANCE::setFrameWarpTargetFps)
+                        .build());
+        //?}
+
         generalCategory.addEntry(
                 entryBuilder.startBooleanToggle(
                                 label("reflex.config.vrrAutoFpsCap"),

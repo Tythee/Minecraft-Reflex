@@ -1,0 +1,1544 @@
+package io.tythee.warp;
+
+//? if gte_26_4 {
+import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.pipeline.TextureTarget;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.renderpearl.api.commands.CommandEncoder;
+import com.mojang.renderpearl.api.device.GpuSurface;
+import com.mojang.renderpearl.api.textures.GpuTexture;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
+import com.mojang.renderpearl.frontend.FrontendCommandEncoder;
+import io.tythee.ReflexClient;
+import io.tythee.ReflexScheduler;
+import io.tythee.config.ModConfig;
+import net.minecraft.client.Camera;
+import net.minecraft.client.DeltaTracker;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.util.Util;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix4f;
+import org.joml.Matrix4fc;
+import org.joml.Vector3f;
+import org.joml.Vector4f;
+import org.lwjgl.sdl.SDLEvents;
+import org.lwjgl.sdl.SDL_Event;
+import org.lwjgl.sdl.SDL_MouseMotionEvent;
+
+import java.lang.ref.WeakReference;
+import java.util.Collection;
+import java.util.Optional;
+
+/**
+ * MC 26.4 Frame Warp 生命周期编排器（解耦非阻塞主循环 + 独立异步接收器 + DXGI 同步回退）。
+ *
+ * <p>解耦架构（Vulkan Swapchain 默认主路径）：
+ * <ol>
+ *   <li>{@link #onMainLoopStart}：在主循环入口通过 {@code submitSemaphore} 做纳秒级非阻塞查询与短超时硬件等待；
+ *       GPU 仍在忙或未到锁帧节拍时跳过 {@code renderFrame()}，让主线程高频收输入、准点跑 20Hz 真实 {@code tick()}；</li>
+ *   <li>{@link #onDecoupledTickOnlyIteration}：跳过渲染的迭代中调用原版 {@code Camera#update(DeltaTracker)}，
+ *       将原版与所有 Mod 共同算出的最新真实平滑相机位姿发布到 {@link FrameMailbox} 并唤醒 {@link AsyncWarpReceiver}；</li>
+ *   <li>GPU 就绪时进入 {@code renderFrame()}，跳过主线程 {@code acquire / blit / present}，将世界颜色、深度、
+ *       双位手部掩码与独立透明 HUD 写入 4 槽环形信箱空闲槽，提交命令后立刻撒手释放主线程；</li>
+ *   <li>独立线程 {@link AsyncWarpReceiver} 消费 GPU 已完工槽位 + 最新真实 {@link FrameMailbox.LiveCameraPose}，
+ *       按显示器刷新率执行重投影与 HUD 合成上屏；零实体碰撞入侵、零 20Hz 顿挫、零帧尾阻塞。</li>
+ * </ol>
+ * </p>
+ */
+public final class FrameWarpController {
+    public static final FrameWarpController INSTANCE = new FrameWarpController();
+
+    private static final Vector4f TRANSPARENT_CLEAR = new Vector4f(0.0f, 0.0f, 0.0f, 0.0f);
+    /** 堆外复用的 SDL 事件窥视容量（供 DXGI 同步回退路径使用）。 */
+    private static final int SDL_PEEP_CAPACITY = 1024;
+    /** 同步回退路径 Batch 1 GPU 完成等待硬超时（250ms）。 */
+    private static final long WORLD_BATCH_WAIT_TIMEOUT_NS = 250_000_000L;
+    /** 同步回退路径历史帧缓存最大有效时长（500ms）。 */
+    private static final long HISTORY_MAX_AGE_NS = 500_000_000L;
+    /** 解耦主循环单次切片上下限：既保证重负载下键鼠轮询 >= 250Hz，又避免高刷下高频空转。 */
+    private static final long MIN_INPUT_SLICE_NS = 1_000_000L;
+    private static final long MAX_INPUT_SLICE_NS = 4_000_000L;
+    /** 解耦空闲循环相对异步接收器起跑时刻的提前采样窗口（0.50ms），使接收器消费极新鲜位姿且零外推。 */
+    private static final long POSE_PRE_WARP_LEAD_NS = 500_000L;
+
+    /**
+     * 纯只读亚毫秒 {@link DeltaTracker} 包装器：仅补回 {@code Util.getMillis()} 截断掉的纳秒余数并严格钳制在
+     * {@code [0, 1]}，不修改原版计时器状态、绝不越界外推，交由原版 {@code Camera#update} 与
+     * {@code extractRenderState} 直接产出零锯齿、兼容所有相机 Mod 的标准相机快照。
+     */
+    private static final class SubMsDeltaTracker implements DeltaTracker {
+        private DeltaTracker delegate;
+        private float cachedPartialNotFrozen;
+        private float cachedPartialIgnoreFreeze;
+
+        void prepare(Minecraft mc) {
+            DeltaTracker base = (mc != null) ? mc.getDeltaTracker() : null;
+            this.delegate = base;
+            if (base == null) {
+                this.cachedPartialNotFrozen = 0.0f;
+                this.cachedPartialIgnoreFreeze = 0.0f;
+                return;
+            }
+            float baseP0 = base.getGameTimeDeltaPartialTick(false);
+            float baseP1 = base.getGameTimeDeltaPartialTick(true);
+            this.cachedPartialNotFrozen = baseP0;
+            this.cachedPartialIgnoreFreeze = baseP1;
+            if (mc.level == null || !(base instanceof DeltaTrackerTimerAccess timer)) {
+                return;
+            }
+            if (timer.reflex$isPaused() || mc.isPaused()) {
+                return;
+            }
+            float mspt = mc.level.tickRateManager().millisecondsPerTick();
+            if (!(mspt >= 1.0f && Float.isFinite(mspt))) {
+                return;
+            }
+            long maxSubMsNs = Math.round((double) mspt * 1_000_000.0);
+            long subMsNs = FrameWarpMath.computeSubMsRemainderNs(Util.getNanos(), timer.reflex$getLastMs(), maxSubMsNs);
+            if (subMsNs <= 0L) {
+                return;
+            }
+            float extraTicks = (float) ((double) subMsNs / ((double) mspt * 1_000_000.0));
+            if (!timer.reflex$isFrozen()) {
+                this.cachedPartialNotFrozen = Math.max(0.0f, Math.min(1.0f, baseP0 + extraTicks));
+            }
+            this.cachedPartialIgnoreFreeze = Math.max(0.0f, Math.min(1.0f, baseP1 + extraTicks));
+        }
+
+        @Override
+        public float getGameTimeDeltaTicks() {
+            return (delegate != null) ? delegate.getGameTimeDeltaTicks() : 0.0f;
+        }
+
+        @Override
+        public float getGameTimeDeltaPartialTick(boolean runsNormally) {
+            return runsNormally ? cachedPartialIgnoreFreeze : cachedPartialNotFrozen;
+        }
+
+        @Override
+        public float getRealtimeDeltaTicks() {
+            return (delegate != null) ? delegate.getRealtimeDeltaTicks() : 0.0f;
+        }
+    }
+
+    private final FrameMailbox mailbox = new FrameMailbox();
+    private final IrisDepthBridge.IrisDepthSnapshot irisSnapshot = new IrisDepthBridge.IrisDepthSnapshot();
+    private SDL_Event.Buffer sdlPeepBuffer = null;
+    private final double[] sdlPeepScratch = new double[2];
+    private long lastWaitTimeoutWarnNs = 0L;
+
+    // 解耦主循环与异步接收器协同状态
+    private boolean decoupledAsyncActive = false;
+    private boolean skipRenderThisIteration = false;
+    private boolean asyncRenderFrameActive = false;
+    private boolean asyncNativeFrameActive = false;
+    private boolean asyncCommittedThisFrame = false;
+    private boolean pendingAsyncDeactivateAfterSubmit = false;
+    private int activeWriteSlot = -1;
+
+    // 原版相机采样适配器复用缓冲（全部仅主线程读写，零每帧堆分配）
+    private final SubMsDeltaTracker subMsDeltaTracker = new SubMsDeltaTracker();
+    private CameraRenderState scratchCameraState = null;
+    private final PoseStack scratchPoseStack = new PoseStack();
+    private final double[] liveEffPosScratch = new double[3];
+    private final Matrix4f liveEffViewRotScratch = new Matrix4f();
+
+    // 世界帧刚体归一缓冲（直接调用原版 bobHurt/bobView，按最终组合 VP 核对以同时兼容原版与 Iris 等将 bob 移入视图矩阵的光影）
+    private final Matrix4f oldBaseProj = new Matrix4f();
+    private final Matrix4f oldExpectedCombinedVP = new Matrix4f();
+    private final Matrix4f actualLevelViewRot = new Matrix4f();
+    private final Matrix4f actualCombinedVPScratch = new Matrix4f();
+    private final Matrix4f oldFoldedViewRot = new Matrix4f();
+    private final double[] oldFoldedCamPos = new double[3];
+    private boolean oldPoseFolded = false;
+    private boolean actualLevelViewRotCaptured = false;
+    private boolean canUseLiveProjThisFrame = false;
+
+    // 显式事件驱动的相机连续性纪元：仅由引擎精确语义（切维度/切世界/切附身实体、传送包/实体硬改坐标）递增，
+    // 绝不做黑盒速度阈值猜测，确保加速药水急停折返与任意高速飞行 Mod 零误杀。
+    private long continuityEpoch = 1L;
+    private WeakReference<Object> trackedLevelRef = null;
+    private WeakReference<Entity> trackedEntityRef = null;
+    // 交换链呈现模式切换按配置签名去重：若驱动拒绝或回退所选模式，每组配置仅尝试重建一次，绝不周期循环重建
+    private boolean surfaceReconfigAttempted = false;
+    private ModConfig.FrameWarpMode lastReconfigWarpMode = null;
+    private boolean lastReconfigMultiFrameAsync = false;
+    private boolean lastReconfigVanillaVsync = false;
+    private boolean lastReconfigVrrAutoCap = false;
+    private boolean lastReconfigHasVBlank = false;
+    private GpuSurface.PresentMode lastReconfigDesiredMode = null;
+    private final long[] vblankProbeScratch = new long[2];
+
+    // 每帧捕获状态
+    private boolean frameEligible = false;
+    private boolean mode6DoF = false;
+    private boolean projCaptured = false;
+    private boolean depthCaptured = false;
+    private boolean colorCaptured = false;
+    private boolean irisActiveThisFrame = false;
+    private boolean handMaskCaptured = false;
+    private boolean handLayerRedirectActive = false;
+    private boolean handLayeredThisFrame = false;
+    private boolean hudRedirectActive = false;
+    private boolean hudDrawnThisFrame = false;
+
+    private int frameWidth = 0;
+    private int frameHeight = 0;
+    private long extractTimestampNs = 0L;
+
+    // extract() 时刻相机姿态（同步 DXGI 回退路径另保留实体位移参数）
+    private float oldYRot = 0.0f;
+    private float oldXRot = 0.0f;
+    private double curCamPosX, curCamPosY, curCamPosZ;
+    private boolean curCamPosValid = false;
+    private double prevEntityX, prevEntityY, prevEntityZ;
+    private double curEntityX, curEntityY, curEntityZ;
+    private float eyeHeightOld = 0.0f;
+    private float eyeHeightCur = 0.0f;
+    private float partialTickAtExtract = 0.0f;
+    private float msPerTick = 50.0f;
+    private long curContinuityEpoch = 0L;
+    private boolean translationAllowed = false;
+
+    private final Matrix4f capturedProj = new Matrix4f();
+    private final Matrix4f oldViewRot = new Matrix4f();
+    private final Matrix4f newViewRot = new Matrix4f();
+    private final Matrix4f oldVP = new Matrix4f();
+    private final Matrix4f invOldVP = new Matrix4f();
+    private final Matrix4f newVP = new Matrix4f();
+    private final Matrix4f invNewVP = new Matrix4f();
+    private final Vector3f deltaPosOldMinusNew = new Vector3f();
+
+    // 同步 DXGI 回退路径的上一帧历史缓存元数据
+    private boolean historyValid = false;
+    private boolean histHandMaskCaptured = false;
+    private boolean histIrisActive = false;
+    private int histWidth = 0;
+    private int histHeight = 0;
+    private long histExtractTimestampNs = 0L;
+    private long histContinuityEpoch = 0L;
+    private double histCamPosX, histCamPosY, histCamPosZ;
+    private WeakReference<Object> histLevelRef = null;
+    private final Matrix4f histVP = new Matrix4f();
+    private final Matrix4f invHistVP = new Matrix4f();
+    private final Vector3f histDeltaPosOldMinusNew = new Vector3f();
+
+    private FrameWarpController() {
+    }
+
+    public FrameMailbox getMailbox() {
+        return mailbox;
+    }
+
+    public boolean isDecoupledAsyncActive() {
+        return decoupledAsyncActive;
+    }
+
+    public boolean isSkipRenderThisIteration() {
+        return skipRenderThisIteration;
+    }
+
+    public boolean isAsyncRenderFrameActive() {
+        return asyncRenderFrameActive;
+    }
+
+    private void resetFrameFlags() {
+        frameEligible = false;
+        mode6DoF = false;
+        projCaptured = false;
+        depthCaptured = false;
+        colorCaptured = false;
+        irisActiveThisFrame = false;
+        handMaskCaptured = false;
+        handLayerRedirectActive = false;
+        handLayeredThisFrame = false;
+        hudRedirectActive = false;
+        hudDrawnThisFrame = false;
+        translationAllowed = false;
+        curCamPosValid = false;
+        curContinuityEpoch = 0L;
+        oldPoseFolded = false;
+        actualLevelViewRotCaptured = false;
+        canUseLiveProjThisFrame = false;
+        irisSnapshot.reset();
+    }
+
+    private void resetContinuityTracking(boolean bumpEpoch) {
+        if (bumpEpoch) {
+            continuityEpoch++;
+        }
+        trackedLevelRef = null;
+        trackedEntityRef = null;
+    }
+
+    /** 使同步历史缓存与异步信箱失效（分辨率变更、切世界/菜单、设备重建或关闭 Warp 时调用）。 */
+    public void invalidateHistory() {
+        historyValid = false;
+        histHandMaskCaptured = false;
+        histWidth = 0;
+        histHeight = 0;
+        histExtractTimestampNs = 0L;
+        histContinuityEpoch = 0L;
+        histLevelRef = null;
+        resetContinuityTracking(true);
+        mailbox.invalidateAll();
+    }
+
+    private static VulkanCommandEncoder unwrapVulkanEncoder(CommandEncoder encoder) {
+        if (encoder instanceof FrontendCommandEncoder fce && fce.backend() instanceof VulkanCommandEncoder vce) {
+            return vce;
+        }
+        return null;
+    }
+
+    private static VulkanCommandEncoder currentVulkanEncoder() {
+        try {
+            return unwrapVulkanEncoder(RenderSystem.getDevice().createCommandEncoder());
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static VulkanSwapchainAccess unwrapVulkanSurface(Minecraft mc) {
+        if (mc == null) {
+            return null;
+        }
+        GpuSurface surf = mc.windowSurface();
+        if (surf instanceof FrontendGpuSurfaceAccess front
+                && front.reflex$getBackend() instanceof VulkanSwapchainAccess vkSurf) {
+            return vkSurf;
+        }
+        return null;
+    }
+
+    private boolean isGameplayEligibleForAsync(Minecraft mc) {
+        if (mc == null || mc.level == null || mc.player == null) {
+            return false;
+        }
+        if (mc.isPaused() || mc.gui.screen() != null || mc.gui.overlay() != null) {
+            return false;
+        }
+        if (!mc.isWindowActive() || !mc.mouseHandler.isMouseGrabbed()) {
+            return false;
+        }
+        if (mc.options.smoothCamera || !mc.options.getCameraType().isFirstPerson()) {
+            return false;
+        }
+        if (mc.getWindow() == null || mc.getWindow().isIconified()) {
+            return false;
+        }
+        Camera cam = mc.gameRenderer != null ? mc.gameRenderer.mainCamera() : null;
+        if (cam != null && (cam.isPanoramicMode() || cam.isDetached())) {
+            return false;
+        }
+        return true;
+    }
+
+    private void deactivateAsyncReceiver(boolean clearMailbox) {
+        if (decoupledAsyncActive || AsyncWarpReceiver.INSTANCE.isEnabledOrInCycle()) {
+            AsyncWarpReceiver.INSTANCE.pauseAndDrain();
+        }
+        io.tythee.vulkan.VulkanLatencyManager.INSTANCE.setAsyncWarpActive(false);
+        FrameWarpState.INSTANCE.onAsyncReceiverPaused();
+        decoupledAsyncActive = false;
+        skipRenderThisIteration = false;
+        asyncRenderFrameActive = false;
+        asyncNativeFrameActive = false;
+        asyncCommittedThisFrame = false;
+        pendingAsyncDeactivateAfterSubmit = false;
+        activeWriteSlot = -1;
+        ReflexClient.getScheduler().resetDecoupledWaitState();
+        if (clearMailbox) {
+            resetContinuityTracking(true);
+            mailbox.invalidateAll();
+        } else {
+            mailbox.abortWriteSlot();
+            mailbox.clearLivePose();
+        }
+    }
+
+    /**
+     * 在 {@code Minecraft#run()} 每轮主循环起点（{@code pollEvents} 之前）调用：
+     * 决定本轮是进入「解耦 Tick-Only 迭代」（跳过 {@code renderFrame}、零 GPU 阻塞）、「解耦异步渲染迭代」，
+     * 还是回退原版/同步调度路径。
+     *
+     * @return {@code true} 表示本轮帧首休眠与 {@code startFrame} 已由本控制器接管；
+     *         {@code false} 表示走原有 {@link ReflexScheduler#sleep()} + {@code startFrame()} 路径
+     */
+    private boolean isVBlankClockUsableForCurrentMonitor() {
+        ReflexScheduler sched = ReflexClient.getScheduler();
+        double hz = sched.getLastRefreshRateHz();
+        return io.tythee.DisplayVBlankClock.sample(
+                hz > 1.0 ? hz : 0.0, sched.isWindowOnPrimaryMonitor(), vblankProbeScratch);
+    }
+
+    /**
+     * 供 {@code MinecraftClientMixin} 重定向 {@code GpuSurface.PresentMode.getSupportedVsyncMode}：
+     * 垂直同步统一由 Minecraft 原版开关驱动；Frame Warp 开启且原版 V-Sync 开启（非 VRR）且硬件 VBlank 时钟可用时，
+     * 底层自动优先选用 {@code MAILBOX}（零撕裂且无 FIFO 阻塞背压），否则回退 {@code FIFO}；关闭时完全保持原版行为。
+     */
+    public GpuSurface.PresentMode selectSwapchainPresentMode(
+            Collection<GpuSurface.PresentMode> supported,
+            boolean vanillaVsync) {
+        if (supported == null || supported.isEmpty()) {
+            return GpuSurface.PresentMode.getSupportedVsyncMode(supported, vanillaVsync);
+        }
+        ModConfig.FrameWarpMode warpMode = ModConfig.INSTANCE.getFrameWarpMode();
+        if (warpMode == ModConfig.FrameWarpMode.OFF) {
+            return GpuSurface.PresentMode.getSupportedVsyncMode(supported, vanillaVsync);
+        }
+        boolean multiFrameAsync = ModConfig.INSTANCE.getFrameWarpTargetFps() > 0;
+        boolean vrrAutoCap = ModConfig.INSTANCE.isVrrAutoFpsCap();
+        boolean hasVBlankClock = multiFrameAsync && vanillaVsync && !vrrAutoCap && isVBlankClockUsableForCurrentMonitor();
+        boolean hasImm = supported.contains(GpuSurface.PresentMode.IMMEDIATE);
+        boolean hasMbx = supported.contains(GpuSurface.PresentMode.MAILBOX);
+        boolean hasFifo = supported.contains(GpuSurface.PresentMode.FIFO);
+        boolean hasRelaxed = supported.contains(GpuSurface.PresentMode.FIFO_RELAXED);
+        int code = FrameWarpPacing.selectPresentModeCode(
+                warpMode, multiFrameAsync, vanillaVsync, vrrAutoCap, hasVBlankClock, hasImm, hasMbx, hasFifo, hasRelaxed);
+        GpuSurface.PresentMode mapped = mapCodeToPresentMode(code);
+        if (mapped != null && supported.contains(mapped)) {
+            return mapped;
+        }
+        return GpuSurface.PresentMode.getSupportedVsyncMode(supported, vanillaVsync);
+    }
+
+    private static GpuSurface.PresentMode mapCodeToPresentMode(int code) {
+        switch (code) {
+            case FrameWarpPacing.MODE_IMMEDIATE: return GpuSurface.PresentMode.IMMEDIATE;
+            case FrameWarpPacing.MODE_MAILBOX: return GpuSurface.PresentMode.MAILBOX;
+            case FrameWarpPacing.MODE_FIFO: return GpuSurface.PresentMode.FIFO;
+            case FrameWarpPacing.MODE_FIFO_RELAXED: return GpuSurface.PresentMode.FIFO_RELAXED;
+            default: return null;
+        }
+    }
+
+    /**
+     * 检测用户热切换 Frame Warp 开关、原版垂直同步或 VRR 选项后，当前交换链呈现模式是否与期望不一致：
+     * 若不一致则安全暂停接收器并触发 {@code mc.invalidateSurfaceConfiguration()}，让本帧原版流程无缝重建交换链。
+     */
+    private boolean syncSurfacePresentModeIfNeeded(Minecraft mc, boolean surfaceNeedsReconfig) {
+        if (mc == null || surfaceNeedsReconfig) {
+            return false;
+        }
+        GpuSurface surf = mc.windowSurface();
+        if (surf == null) {
+            return false;
+        }
+        Optional<GpuSurface.Configuration> curOpt = surf.currentConfiguration();
+        if (curOpt.isEmpty()) {
+            return false;
+        }
+        Collection<GpuSurface.PresentMode> supported = surf.supportedPresentModes();
+        if (supported == null || supported.isEmpty()) {
+            return false;
+        }
+        boolean vanillaVsync = mc.options != null && Boolean.TRUE.equals(mc.options.enableVsync().get());
+        ModConfig.FrameWarpMode warpMode = ModConfig.INSTANCE.getFrameWarpMode();
+        boolean multiFrameAsync = ModConfig.INSTANCE.getFrameWarpTargetFps() > 0;
+        boolean vrrAutoCap = ModConfig.INSTANCE.isVrrAutoFpsCap();
+        boolean hasVBlank = multiFrameAsync && vanillaVsync && !vrrAutoCap && isVBlankClockUsableForCurrentMonitor();
+        GpuSurface.PresentMode desired = selectSwapchainPresentMode(supported, vanillaVsync);
+        GpuSurface.PresentMode current = curOpt.get().presentMode();
+        if (desired == null || desired == current) {
+            surfaceReconfigAttempted = false;
+            return false;
+        }
+        boolean sameRequest = surfaceReconfigAttempted
+                && lastReconfigWarpMode == warpMode
+                && lastReconfigMultiFrameAsync == multiFrameAsync
+                && lastReconfigVanillaVsync == vanillaVsync
+                && lastReconfigVrrAutoCap == vrrAutoCap
+                && lastReconfigHasVBlank == hasVBlank
+                && lastReconfigDesiredMode == desired;
+        if (sameRequest) {
+            return false;
+        }
+        surfaceReconfigAttempted = true;
+        lastReconfigWarpMode = warpMode;
+        lastReconfigMultiFrameAsync = multiFrameAsync;
+        lastReconfigVanillaVsync = vanillaVsync;
+        lastReconfigVrrAutoCap = vrrAutoCap;
+        lastReconfigHasVBlank = hasVBlank;
+        lastReconfigDesiredMode = desired;
+        deactivateAsyncReceiver(true);
+        mc.invalidateSurfaceConfiguration();
+        ReflexClient.LOGGER.info(
+                "[Reflex FrameWarp] 切换交换链呈现模式: {} -> {} (warp={}, vanillaVsync={}, vrr={})",
+                current, desired, warpMode, vanillaVsync, vrrAutoCap);
+        return true;
+    }
+
+    public boolean onMainLoopStart(Minecraft mc, boolean surfaceNeedsReconfig) {
+        skipRenderThisIteration = false;
+        asyncRenderFrameActive = false;
+        asyncNativeFrameActive = false;
+        asyncCommittedThisFrame = false;
+        pendingAsyncDeactivateAfterSubmit = false;
+
+        if (syncSurfacePresentModeIfNeeded(mc, surfaceNeedsReconfig)) {
+            return false;
+        }
+
+        ModConfig.FrameWarpMode cfgMode = ModConfig.INSTANCE.getFrameWarpMode();
+        if (cfgMode == ModConfig.FrameWarpMode.OFF) {
+            if (decoupledAsyncActive || AsyncWarpReceiver.INSTANCE.isEnabled()) {
+                deactivateAsyncReceiver(true);
+            }
+            return false;
+        }
+
+        VulkanSwapchainAccess vkSurf = unwrapVulkanSurface(mc);
+        boolean canAsync = VulkanFrameWarpEngine.INSTANCE.isAvailable()
+                && !AsyncWarpReceiver.INSTANCE.isFaulted()
+                && !surfaceNeedsReconfig
+                && vkSurf != null
+                && !vkSurf.reflex$isOutOfDateOrSuboptimal()
+                && isGameplayEligibleForAsync(mc);
+
+        if (!canAsync) {
+            if (decoupledAsyncActive || AsyncWarpReceiver.INSTANCE.isEnabled()) {
+                deactivateAsyncReceiver(surfaceNeedsReconfig || vkSurf == null || vkSurf.reflex$isOutOfDateOrSuboptimal());
+            }
+            return false;
+        }
+
+        VulkanCommandEncoder vce = currentVulkanEncoder();
+        VulkanSplitSubmitAccess split = (vce instanceof VulkanSplitSubmitAccess s) ? s : null;
+        if (split == null || split.reflex$getSubmitSemaphore() == 0L) {
+            deactivateAsyncReceiver(false);
+            return false;
+        }
+
+        ReflexScheduler sched = ReflexClient.getScheduler();
+        boolean vanillaVsync = mc.options != null && Boolean.TRUE.equals(mc.options.enableVsync().get());
+        boolean multiFrameAsync = ModConfig.INSTANCE.getFrameWarpTargetFps() > 0;
+        // 异步多倍补帧（1→N）显式关闭原生驱动休眠防止状态机残留；
+        // 1:1 仅降延迟模式（targetFps == 0）天然 1 世界帧 ↔ 1 Present，允许 NV Reflex / AMD Anti-Lag 2 原厂调度与重投影并存。
+        io.tythee.vulkan.VulkanLatencyManager.INSTANCE.setAsyncWarpActive(multiFrameAsync);
+
+        AsyncWarpReceiver.INSTANCE.setTargetRefreshHz(sched.getLastRefreshRateHz());
+        AsyncWarpReceiver.INSTANCE.setOnPrimaryMonitor(sched.isWindowOnPrimaryMonitor());
+        AsyncWarpReceiver.INSTANCE.setVsyncEnabled(vanillaVsync);
+        sched.checkCompletedQueries();
+
+        decoupledAsyncActive = true;
+
+        // 首帧（或刚重建资源后信箱为空）：立即执行一次异步世界渲染填充信箱
+        if (mailbox.getLatestSubmittedFrameSeq() == 0L || !VulkanFrameWarpEngine.INSTANCE.isReadyForAsync()) {
+            sched.resetDecoupledWaitState();
+            asyncRenderFrameActive = true;
+            asyncNativeFrameActive = !multiFrameAsync && io.tythee.NativeLatencyBridge.isNativeSchedulingActive();
+            sched.startFrame(System.nanoTime(), 0L);
+            return true;
+        }
+
+        long completedSub = split.reflex$queryCompletedSubmitIndex();
+        int inFlightFrames = mailbox.countInFlightSlots(completedSub);
+        long earliestInFlightSub = mailbox.getEarliestInFlightSubmitIndex(completedSub);
+        long maxWaitSliceNs = computeInputAndTickSliceNs(mc, sched.getLastRefreshRateHz());
+
+        // 1:1 仅降延迟 + 原厂 Reflex / Anti-Lag 2 并存路径：
+        // 保证 RenderPearl 命令池深度不超限且未呈现积压不超过 1 帧，确保严格的 1:1 sleep <-> present 归因；
+        // 由原生驱动执行切片式休眠，主线程保持高频输入与 20Hz Tick。
+        if (!multiFrameAsync && io.tythee.NativeLatencyBridge.isNativeSchedulingActive()) {
+            long unpresented = mailbox.getLatestSubmittedFrameSeq() - AsyncWarpReceiver.INSTANCE.getLastPresentedFrameSeq();
+            if (inFlightFrames >= 2 || unpresented >= 2L) {
+                if (earliestInFlightSub > 0L) {
+                    split.reflex$waitSubmitIndex(earliestInFlightSub, maxWaitSliceNs);
+                } else {
+                    java.util.concurrent.locks.LockSupport.parkNanos(Math.min(1_000_000L, Math.max(250_000L, maxWaitSliceNs)));
+                }
+                skipRenderThisIteration = true;
+                return true;
+            }
+            long nextFrameId = sched.getCurrentFrameId() + 1L;
+            long nativeRes = io.tythee.NativeLatencyBridge.pollSlicedSleep(nextFrameId, maxWaitSliceNs);
+            if (nativeRes == io.tythee.NativeLatencyBridge.SLICE_PENDING) {
+                skipRenderThisIteration = true;
+                return true;
+            }
+            if (nativeRes >= 0L) {
+                sched.startFrameForNativeDecoupled(System.nanoTime(), nativeRes);
+                asyncRenderFrameActive = true;
+                asyncNativeFrameActive = true;
+                return true;
+            }
+        }
+
+        boolean vsyncActive = vanillaVsync || vkSurf.reflex$isFifoPresentMode();
+        long rxBeatNs = AsyncWarpReceiver.INSTANCE.getPublishedBeatNs();
+        long rxPeriodNs = AsyncWarpReceiver.INSTANCE.getPublishedPeriodNs();
+        boolean rxBeatIsVBlank = AsyncWarpReceiver.INSTANCE.isPublishedBeatVBlank();
+        long rxWarpLeadNs = AsyncWarpReceiver.INSTANCE.getPublishedVBlankLeadNs();
+
+        if (sched.pollDecoupledFrameWake(
+                maxWaitSliceNs, inFlightFrames, earliestInFlightSub,
+                vsyncActive, rxBeatNs, rxPeriodNs, rxBeatIsVBlank, rxWarpLeadNs)) {
+            asyncRenderFrameActive = true;
+            asyncNativeFrameActive = false;
+            return true;
+        }
+        // 距对齐点或锁帧节拍尚有余量、或队列已达 2 帧：本轮跳过 renderFrame()，只跑输入轮询 + 准点 20Hz Tick + 实时相机更新
+        skipRenderThisIteration = true;
+        return true;
+    }
+
+    /**
+     * 按距下一次 20Hz 游戏 Tick、显示器半刷新周期以及异步接收器下一次重投影起跑时刻计算本轮最大等待切片：
+     * <ul>
+     *   <li>确保 20Hz Tick 零憋账；</li>
+     *   <li>在异步接收器下一次起跑前约 {@link #POSE_PRE_WARP_LEAD_NS} 唤醒主线程，先收键鼠再调用原版相机算出
+     *       当拍精确位姿，消除拍频抖动且完全无需任何超前外推。</li>
+     * </ul>
+     */
+    private static long computeInputAndTickSliceNs(Minecraft mc, double refreshHz) {
+        long displayHalfNs = (refreshHz > 1.0 && Double.isFinite(refreshHz))
+                ? Math.round(500_000_000.0 / refreshHz)
+                : MAX_INPUT_SLICE_NS;
+        long sliceNs = Math.max(MIN_INPUT_SLICE_NS, Math.min(MAX_INPUT_SLICE_NS, displayHalfNs));
+        try {
+            if (mc != null && mc.level != null && mc.getDeltaTracker() != null) {
+                float mspt = Math.max(1.0f, mc.level.tickRateManager().millisecondsPerTick());
+                float partial = Math.max(0.0f, Math.min(1.0f, mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)));
+                long toNextTickNs = Math.round((1.0 - partial) * mspt * 1_000_000.0);
+                if (toNextTickNs < sliceNs) {
+                    sliceNs = Math.max(250_000L, toNextTickNs);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (AsyncWarpReceiver.INSTANCE.isEnabled()) {
+            long nextWarpStartNs = AsyncWarpReceiver.INSTANCE.getPublishedNextWarpStartNs();
+            if (nextWarpStartNs > 0L) {
+                long nowNs = System.nanoTime();
+                long targetSampleNs = nextWarpStartNs - POSE_PRE_WARP_LEAD_NS;
+                long toSampleNs = targetSampleNs - nowNs;
+                if (toSampleNs <= 250_000L) {
+                    long rxPeriodNs = AsyncWarpReceiver.INSTANCE.getPublishedPeriodNs();
+                    if (rxPeriodNs > 0L) {
+                        toSampleNs += rxPeriodNs;
+                    }
+                }
+                if (toSampleNs > 250_000L && toSampleNs < sliceNs) {
+                    sliceNs = toSampleNs;
+                }
+            }
+        }
+        return sliceNs;
+    }
+
+    /**
+     * 更新相机空间归属连续性：仅在维度/世界或相机附着实体发生真实切换时递增 {@code continuityEpoch}，
+     * 不做任何基于位移或速度阈值的黑盒猜测。
+     */
+    private void updateCameraDomainContinuity(Minecraft mc, Camera cam) {
+        Object curLevel = (mc != null) ? mc.level : null;
+        Entity camEntity = (cam != null) ? cam.entity() : ((mc != null) ? mc.player : null);
+
+        Object prevLevel = (trackedLevelRef != null) ? trackedLevelRef.get() : null;
+        Entity prevEntity = (trackedEntityRef != null) ? trackedEntityRef.get() : null;
+        if (curLevel == null || curLevel != prevLevel || camEntity != prevEntity) {
+            resetContinuityTracking(prevLevel != null || prevEntity != null);
+            trackedLevelRef = (curLevel != null) ? new WeakReference<>(curLevel) : null;
+            trackedEntityRef = (camEntity != null) ? new WeakReference<>(camEntity) : null;
+        }
+    }
+
+    /**
+     * 上游 MC 精确传送事件入口（由 {@code ClientPacketListener} 硬传送包或 {@code Entity#snapTo/absSnapTo/teleportSetPosition} 触发）：
+     * 仅当被硬改坐标的实体就是当前相机实体或其承载载具时递增 {@code continuityEpoch}，
+     * 正常速度积分移动（无论疾跑、高等级加速药水急停折返或高速飞行 Mod）永不触发。
+     */
+    public void onClientEntityHardTeleport(Entity target) {
+        if (target == null) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || !mc.isSameThread() || mc.level == null) {
+            return;
+        }
+        Entity camEntity = null;
+        if (mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null) {
+            camEntity = mc.gameRenderer.mainCamera().entity();
+        }
+        if (camEntity == null) {
+            camEntity = mc.player;
+        }
+        if (camEntity == null) {
+            return;
+        }
+        if (target == camEntity || target.hasIndirectPassenger(camEntity)) {
+            continuityEpoch++;
+        }
+    }
+
+    /**
+     * 主线程统一原版相机采样适配器：
+     * 通过只读亚毫秒 {@link SubMsDeltaTracker} 直接调用原版 {@code Camera#update}、{@code Camera#extractRenderState}
+     * 与 {@code GameRenderer#bobHurt/bobView}，并将得到的局部相机变换刚体归一为标准
+     * {@code (effCamPos, effViewRot, pureProj)} 发布至 {@link FrameMailbox}。
+     */
+    private FrameMailbox.LiveCameraPose sampleAndPublishLivePose(Minecraft mc, boolean notifyReceiverIfChanged) {
+        if (mc == null || mc.level == null || mc.gameRenderer == null) {
+            return null;
+        }
+        Camera cam = mc.gameRenderer.mainCamera();
+        if (cam == null) {
+            return null;
+        }
+        subMsDeltaTracker.prepare(mc);
+        cam.update(subMsDeltaTracker);
+        if (!cam.isInitialized() || cam.isDetached() || cam.isPanoramicMode()) {
+            return null;
+        }
+        if (scratchCameraState == null) {
+            scratchCameraState = new CameraRenderState();
+        }
+        cam.extractRenderState(scratchCameraState, subMsDeltaTracker);
+        Vec3 pos = (scratchCameraState.pos != null) ? scratchCameraState.pos : cam.position();
+        if (pos == null) {
+            return null;
+        }
+
+        updateCameraDomainContinuity(mc, cam);
+
+        scratchPoseStack.setIdentity();
+        boolean applyBobView = mc.options != null && Boolean.TRUE.equals(mc.options.bobView().get());
+        if (mc.gameRenderer instanceof GameRendererWarpAccess grAccess) {
+            grAccess.reflex$applyCameraPoseEffects(scratchCameraState, scratchPoseStack, applyBobView);
+        }
+        boolean folded = FrameWarpMath.foldLocalViewPose(
+                pos.x, pos.y, pos.z,
+                scratchCameraState.viewRotationMatrix,
+                scratchPoseStack.last().pose(),
+                liveEffPosScratch,
+                liveEffViewRotScratch);
+        double pubX = folded ? liveEffPosScratch[0] : pos.x;
+        double pubY = folded ? liveEffPosScratch[1] : pos.y;
+        double pubZ = folded ? liveEffPosScratch[2] : pos.z;
+        Matrix4fc pubViewRot = folded ? liveEffViewRotScratch : scratchCameraState.viewRotationMatrix;
+
+        FrameMailbox.LiveCameraPose prevPose = mailbox.getLivePose();
+        FrameMailbox.LiveCameraPose curPose = mailbox.publishLivePose(
+                pubX, pubY, pubZ,
+                pos.x, pos.y, pos.z,
+                scratchCameraState.yRot, scratchCameraState.xRot,
+                pubViewRot,
+                scratchCameraState.viewRotationMatrix,
+                scratchCameraState.projectionMatrix,
+                mc.level,
+                continuityEpoch);
+        if (notifyReceiverIfChanged && !curPose.isEquivalentTo(prevPose)) {
+            AsyncWarpReceiver.INSTANCE.notifyWorkAvailable();
+        }
+        return curPose;
+    }
+
+    /**
+     * 解耦 Tick-Only 迭代（跳过 {@code renderFrame()}）：
+     * 在主线程直接调用原版 {@code Camera} 与 {@code bobHurt/bobView} 产出最新标准相机位姿并发布给异步接收器。
+     */
+    public void onDecoupledTickOnlyIteration(Minecraft mc) {
+        skipRenderThisIteration = false;
+        if (!isGameplayEligibleForAsync(mc)) {
+            deactivateAsyncReceiver(false);
+            return;
+        }
+        try {
+            sampleAndPublishLivePose(mc, true);
+        } catch (Throwable ignored) {
+        }
+        FrameWarpState.INSTANCE.recordDecoupledTickOnly();
+        ReflexClient.getScheduler().checkCompletedQueries();
+    }
+
+    /** 在 {@code Minecraft#renderFrame} 调用 {@code windowSurface.acquireNextTexture()} 前决定是否交由异步接收器独占。 */
+    public boolean shouldBypassMainSurfaceAcquire(Minecraft mc, GpuSurface surface) {
+        if (!asyncRenderFrameActive) {
+            // 关键不变量：setScreenAndShow / disconnect / exitWorldAndClose 会绕过 Minecraft#run() 直接调用 renderFrame()，
+            // 此时 asyncRenderFrameActive 为 false 但异步接收器可能仍在运行；必须先暂停并排空接收器归还 Swapchain 所有权，
+            // 严禁主线程与接收器并发调用 vkAcquireNextImageKHR 导致交换链死锁。
+            if (decoupledAsyncActive || AsyncWarpReceiver.INSTANCE.isEnabledOrInCycle()) {
+                deactivateAsyncReceiver(false);
+            }
+            return false;
+        }
+        VulkanSwapchainAccess vkSurf = unwrapVulkanSurface(mc);
+        boolean badSurface = (vkSurf == null || vkSurf.reflex$isOutOfDateOrSuboptimal());
+        if (badSurface || !isGameplayEligibleForAsync(mc)) {
+            deactivateAsyncReceiver(badSurface);
+            return false;
+        }
+        return true;
+    }
+
+    /** 在 {@code Minecraft#renderFrame} 因窗口缩放/切全屏准备调用 {@code windowSurface.configure()} 前安全暂停接收器。 */
+    public void onBeforeSurfaceConfigure() {
+        deactivateAsyncReceiver(true);
+    }
+
+    /** 在游戏退出或窗口关闭时彻底关闭异步接收器线程。 */
+    public void onGameShutdown() {
+        AsyncWarpReceiver.INSTANCE.shutdown();
+        releaseResources();
+    }
+
+    /**
+     * 在 {@code GameRenderer#extract} 入口清空每帧标志，避免主菜单/窗口最小化等跳过渲染时残留上一帧状态。
+     */
+    public void onBeginExtract() {
+        resetFrameFlags();
+        activeWriteSlot = -1;
+        if (ModConfig.INSTANCE.getFrameWarpMode() == ModConfig.FrameWarpMode.OFF) {
+            invalidateHistory();
+            FrameWarpState.INSTANCE.recordBypass("off");
+        }
+    }
+
+    /**
+     * 在 {@code GameRenderer#extractCamera} 刚结束后调用，决定本帧是否进入 Frame Warp 并记录基准姿态。
+     */
+    public void onAfterCameraExtract(Minecraft mc, Camera camera, CameraRenderState state) {
+        resetFrameFlags();
+
+        ModConfig.FrameWarpMode cfgMode = ModConfig.INSTANCE.getFrameWarpMode();
+        if (cfgMode == ModConfig.FrameWarpMode.OFF) {
+            invalidateHistory();
+            FrameWarpState.INSTANCE.recordBypass("off");
+            return;
+        }
+        if (!VulkanFrameWarpEngine.INSTANCE.isAvailable()) {
+            invalidateHistory();
+            FrameWarpState.INSTANCE.recordBypass("no-vulkan");
+            return;
+        }
+        if (mc == null || camera == null || state == null || mc.level == null || mc.player == null) {
+            invalidateHistory();
+            FrameWarpState.INSTANCE.recordBypass("no-world");
+            return;
+        }
+        if (mc.isPaused() || mc.gui.screen() != null || mc.gui.overlay() != null) {
+            invalidateHistory();
+            FrameWarpState.INSTANCE.recordBypass("gui-open");
+            return;
+        }
+        if (!mc.isWindowActive() || !mc.mouseHandler.isMouseGrabbed()) {
+            invalidateHistory();
+            FrameWarpState.INSTANCE.recordBypass("ungrabbed");
+            return;
+        }
+        if (mc.options.smoothCamera) {
+            invalidateHistory();
+            FrameWarpState.INSTANCE.recordBypass("smooth-cam");
+            return;
+        }
+        if (!state.initialized || !state.isFirstPerson || state.isPanoramicMode || camera.isDetached()) {
+            invalidateHistory();
+            FrameWarpState.INSTANCE.recordBypass("non-fpv");
+            return;
+        }
+
+        frameEligible = true;
+        mode6DoF = (cfgMode == ModConfig.FrameWarpMode.LATE_6DOF);
+        extractTimestampNs = System.nanoTime();
+        oldYRot = state.yRot;
+        oldXRot = state.xRot;
+        oldViewRot.set(state.viewRotationMatrix);
+        capturedProj.set(state.projectionMatrix);
+        oldBaseProj.set(state.projectionMatrix);
+        oldPoseFolded = false;
+        actualLevelViewRotCaptured = false;
+        canUseLiveProjThisFrame = false;
+
+        Vec3 camPos = (state.pos != null) ? state.pos : camera.position();
+        if (camPos != null) {
+            curCamPosX = camPos.x;
+            curCamPosY = camPos.y;
+            curCamPosZ = camPos.z;
+            curCamPosValid = true;
+            updateCameraDomainContinuity(mc, camera);
+            curContinuityEpoch = continuityEpoch;
+        }
+
+        if (asyncRenderFrameActive) {
+            if (curCamPosValid) {
+                // 直接调用原版 bobHurt / bobView 取得本帧局部相机变换并刚体归一，不复刻原版公式
+                scratchPoseStack.setIdentity();
+                boolean applyBobView = mc.options != null && Boolean.TRUE.equals(mc.options.bobView().get());
+                if (mc.gameRenderer instanceof GameRendererWarpAccess grAccess) {
+                    grAccess.reflex$applyCameraPoseEffects(state, scratchPoseStack, applyBobView);
+                }
+                Matrix4f poseMat = scratchPoseStack.last().pose();
+                oldExpectedCombinedVP.set(oldBaseProj).mul(poseMat).mul(oldViewRot);
+                oldPoseFolded = FrameWarpMath.foldLocalViewPose(
+                        curCamPosX, curCamPosY, curCamPosZ,
+                        oldViewRot,
+                        poseMat,
+                        oldFoldedCamPos,
+                        oldFoldedViewRot);
+                // 冷启动尚无 livePose 时先种子发布；常态下不以 1ms 截断的 extract 坐标倒退覆盖亚毫秒 livePose
+                if (mailbox.getLivePose() == null) {
+                    double pubX = oldPoseFolded ? oldFoldedCamPos[0] : curCamPosX;
+                    double pubY = oldPoseFolded ? oldFoldedCamPos[1] : curCamPosY;
+                    double pubZ = oldPoseFolded ? oldFoldedCamPos[2] : curCamPosZ;
+                    Matrix4fc pubRot = oldPoseFolded ? oldFoldedViewRot : oldViewRot;
+                    mailbox.publishLivePose(
+                            pubX, pubY, pubZ,
+                            curCamPosX, curCamPosY, curCamPosZ,
+                            oldYRot, oldXRot,
+                            pubRot,
+                            oldViewRot,
+                            oldPoseFolded ? oldBaseProj : null,
+                            mc.level,
+                            continuityEpoch);
+                }
+            }
+            VulkanCommandEncoder vce = currentVulkanEncoder();
+            long completed = (vce instanceof VulkanSplitSubmitAccess s) ? s.reflex$queryCompletedSubmitIndex() : 0L;
+            activeWriteSlot = mailbox.acquireWriteSlot(completed);
+            if (activeWriteSlot < 0) {
+                frameEligible = false;
+                return;
+            }
+            // 解耦异步路径不依赖旧式外推路径
+            translationAllowed = false;
+            return;
+        }
+
+        // 同步 DXGI 回退路径：仅在当前已模拟完成的 [prevPos, curPos] (partialTick ∈ [0, 1]) 内零外推精确插值，
+        // 复用与异步主路径完全一致的事件驱动 continuityEpoch，不做距离阈值或碰撞状态猜测
+        Entity camEntity = camera.entity();
+        if (camEntity != null && !camEntity.isSpectator() && !mc.level.tickRateManager().isFrozen()) {
+            prevEntityX = camEntity.xo;
+            prevEntityY = camEntity.yo;
+            prevEntityZ = camEntity.zo;
+            curEntityX = camEntity.position().x;
+            curEntityY = camEntity.position().y;
+            curEntityZ = camEntity.position().z;
+            float eyeH = camEntity.getEyeHeight();
+            eyeHeightOld = eyeH;
+            eyeHeightCur = eyeH;
+            partialTickAtExtract = state.cameraEntityPartialTicks;
+            msPerTick = Math.max(1.0f, mc.level.tickRateManager().millisecondsPerTick());
+            translationAllowed = true;
+        } else {
+            translationAllowed = false;
+        }
+    }
+
+    /**
+     * 在 {@code GameRenderer#renderLevel} 上传最终投影矩阵时记录 {@code capturedProj}，
+     * 待 {@link #onAfterLevelRender} 拿到最终视图矩阵后按组合 {@code VP = P_final * V_actual} 统一核对。
+     */
+    public void onLevelProjectionUploaded(Matrix4fc finalProj) {
+        if (!frameEligible || finalProj == null) {
+            return;
+        }
+        capturedProj.set(finalProj);
+        projCaptured = true;
+    }
+
+    /**
+     * 在 {@code LevelRenderer#render} 完成之后、{@code render3dHud} 清空主深度缓冲之前：
+     * <ol>
+     *   <li>按最终组合矩阵 {@code capturedProj * cameraState.viewRotationMatrix} 核对是否与预期
+     *       {@code oldBaseProj * bobPose * oldViewRot} 一致（原版将 {@code bobView} 乘入投影矩阵，
+     *       Iris {@code MixinModelViewBobbing} 则改乘入视图矩阵，两者组合 {@code VP} 严格相等）；</li>
+     *   <li>捕获世界深度；若当前激活了 Iris 光影管线，同时借助 {@code depthtex1/depthtex2} 差分提取像素级手部掩码。</li>
+     * </ol>
+     */
+    public void onAfterLevelRender(RenderTarget mainTarget, CameraRenderState cameraState) {
+        if (!frameEligible || mainTarget == null) {
+            return;
+        }
+        if (cameraState != null && cameraState.viewRotationMatrix != null) {
+            actualLevelViewRot.set(cameraState.viewRotationMatrix);
+            actualLevelViewRotCaptured = true;
+            if (projCaptured) {
+                canUseLiveProjThisFrame = oldPoseFolded
+                        && FrameWarpMath.matchesExpectedCombinedVP(
+                                oldExpectedCombinedVP,
+                                capturedProj,
+                                actualLevelViewRot,
+                                actualCombinedVPScratch,
+                                1e-4f);
+            }
+        }
+        VulkanCommandEncoder vce = currentVulkanEncoder();
+        if (vce == null) {
+            frameEligible = false;
+            FrameWarpState.INSTANCE.recordBypass("no-vk-enc");
+            return;
+        }
+        int w = mainTarget.width;
+        int h = mainTarget.height;
+        if (!VulkanFrameWarpEngine.INSTANCE.ensureReady(vce, w, h)) {
+            frameEligible = false;
+            return;
+        }
+        // ensureReady 可能因分辨率变化重建资源并清空 mailbox，若在异步路径则重新申请写入槽
+        if (asyncRenderFrameActive && mailbox.getWritingSlot() < 0) {
+            long completed = (vce instanceof VulkanSplitSubmitAccess s) ? s.reflex$queryCompletedSubmitIndex() : 0L;
+            activeWriteSlot = mailbox.acquireWriteSlot(completed);
+            if (activeWriteSlot < 0) {
+                frameEligible = false;
+                return;
+            }
+        }
+        frameWidth = w;
+        frameHeight = h;
+
+        GpuTexture mainDepth = mainTarget.getDepthTexture();
+        if (mainDepth == null || mainDepth.isClosed()) {
+            frameEligible = false;
+            FrameWarpState.INSTANCE.recordBypass("no-depth");
+            return;
+        }
+
+        boolean irisOn = IrisDepthBridge.queryIrisDepths(irisSnapshot);
+        irisActiveThisFrame = irisOn;
+        int captureMode = (irisOn && irisSnapshot.noTranslucentsDepth != null && irisSnapshot.noHandDepth != null) ? 1 : 0;
+
+        int slot = asyncRenderFrameActive ? activeWriteSlot : -1;
+        if (VulkanFrameWarpEngine.INSTANCE.recordCaptureDepthAndMask(
+                vce, mainDepth, irisSnapshot.noTranslucentsDepth, irisSnapshot.noHandDepth, captureMode, slot)) {
+            depthCaptured = true;
+            if (captureMode == 1) {
+                handMaskCaptured = true;
+            }
+        } else {
+            frameEligible = false;
+        }
+    }
+
+    /**
+     * 在 {@code GameRenderer#render3dHud} 入口调用：
+     * 原版且无后处理链时，将第一人称手部/手持物品/屏幕特效/3D 准星重定向到独立的透明 {@code HudRT}，
+     * 使 {@code mainRenderTarget} 保留 100% 完整无遮挡的世界颜色与深度，彻底消除原版手部背后的遮挡空洞与双倍手部残影。
+     * Iris 光影激活时手部已在 {@code LevelRenderer#render} 内随光影着色并由 {@code depthtex1/2} 标记，此处不介入。
+     */
+    public void onBeforeRender3dHud(RenderTarget mainTarget, boolean hasPostEffects) {
+        handLayerRedirectActive = false;
+        handLayeredThisFrame = false;
+        if (!frameEligible || !depthCaptured || irisActiveThisFrame || hasPostEffects || mainTarget == null) {
+            return;
+        }
+        if (mainTarget.width != frameWidth || mainTarget.height != frameHeight) {
+            return;
+        }
+        TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getOrCreateHudTarget(frameWidth, frameHeight);
+        if (hud != null && hud.getColorTexture() != null && hud.getDepthTexture() != null
+                && !hud.getColorTexture().isClosed() && !hud.getDepthTexture().isClosed()) {
+            CommandEncoder enc = RenderSystem.getDevice().createCommandEncoder();
+            enc.clearColorAndDepthTextures(hud.getColorTexture(), TRANSPARENT_CLEAR, hud.getDepthTexture(), 0.0);
+            handLayerRedirectActive = true;
+            handLayeredThisFrame = true;
+        }
+    }
+
+    /**
+     * 供 {@code GameRendererWarpMixin} 在 {@code render3dHud} / {@code renderItemInHand} 中重定向 {@code mainRenderTarget}。
+     */
+    public RenderTarget maybeRedirect3dHudTarget(RenderTarget vanillaMainTarget) {
+        if (!handLayerRedirectActive) {
+            return vanillaMainTarget;
+        }
+        TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getHudTarget();
+        if (hud == null) {
+            handLayerRedirectActive = false;
+            handLayeredThisFrame = false;
+            return vanillaMainTarget;
+        }
+        return hud;
+    }
+
+    /**
+     * 在 {@code GameRenderer#render3dHud} 结束时调用：
+     * 若本帧已完成原版独立手部分层，则无需采集手部掩码（世界图本身不含手部）；
+     * 若因存在原版后处理链未能分层，则回退为深度掩码模式（{@code mode=2}）。
+     */
+    public void onAfterRender3dHud(RenderTarget mainTarget, GpuTexture handDepthTexture, boolean hasPostEffects) {
+        handLayerRedirectActive = false;
+        if (handLayeredThisFrame) {
+            return;
+        }
+        if (!frameEligible || !depthCaptured || irisActiveThisFrame || handDepthTexture == null || handDepthTexture.isClosed()) {
+            return;
+        }
+        VulkanCommandEncoder vce = currentVulkanEncoder();
+        if (vce == null) {
+            return;
+        }
+        int slot = asyncRenderFrameActive ? activeWriteSlot : -1;
+        if (VulkanFrameWarpEngine.INSTANCE.recordCaptureDepthAndMask(vce, handDepthTexture, null, null, 2, slot)) {
+            handMaskCaptured = true;
+        }
+    }
+
+    /**
+     * 在世界与后处理全部绘制完成、{@code guiRenderer.render()} 开始前调用：
+     * 快照世界颜色并准备独立透明 {@code HudRT} 接管 2D HUD 绘制（若已分层渲染手部，则仅清深度保留手部颜色，使 2D HUD 叠加在手部之上）。
+     */
+    public void onAfterWorldPostEffects(RenderTarget mainTarget) {
+        hudRedirectActive = false;
+        hudDrawnThisFrame = false;
+        if (!frameEligible || !depthCaptured || mainTarget == null) {
+            restoreHandLayerToTargetIfNeeded(mainTarget);
+            return;
+        }
+        if (mainTarget.width != frameWidth || mainTarget.height != frameHeight) {
+            restoreHandLayerToTargetIfNeeded(mainTarget);
+            frameEligible = false;
+            FrameWarpState.INSTANCE.recordBypass("resize");
+            return;
+        }
+        VulkanCommandEncoder vce = currentVulkanEncoder();
+        if (vce == null) {
+            restoreHandLayerToTargetIfNeeded(mainTarget);
+            frameEligible = false;
+            return;
+        }
+        GpuTexture mainColor = mainTarget.getColorTexture();
+        if (mainColor == null || mainColor.isClosed()) {
+            restoreHandLayerToTargetIfNeeded(mainTarget);
+            frameEligible = false;
+            FrameWarpState.INSTANCE.recordBypass("no-color");
+            return;
+        }
+        int slot = asyncRenderFrameActive ? activeWriteSlot : -1;
+        if (!VulkanFrameWarpEngine.INSTANCE.recordCaptureWorldColor(vce, mainColor, slot)) {
+            restoreHandLayerToTargetIfNeeded(mainTarget);
+            frameEligible = false;
+            return;
+        }
+        colorCaptured = true;
+
+        TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getOrCreateHudTarget(frameWidth, frameHeight);
+        if (hud != null && hud.getColorTexture() != null && hud.getDepthTexture() != null) {
+            CommandEncoder enc = RenderSystem.getDevice().createCommandEncoder();
+            if (handLayeredThisFrame) {
+                // 手部/3D HUD 已在透明 HudRT 中，仅清空深度缓冲让 2D HUD 无遮挡叠加在手部前景之上
+                enc.clearDepthTexture(hud.getDepthTexture(), 0.0);
+                hudDrawnThisFrame = true;
+            } else {
+                enc.clearColorAndDepthTextures(hud.getColorTexture(), TRANSPARENT_CLEAR, hud.getDepthTexture(), 0.0);
+            }
+            hudRedirectActive = true;
+        } else if (handLayeredThisFrame) {
+            restoreHandLayerToTargetIfNeeded(mainTarget);
+        }
+    }
+
+    private void restoreHandLayerToTargetIfNeeded(RenderTarget mainTarget) {
+        if (!handLayeredThisFrame) {
+            return;
+        }
+        handLayeredThisFrame = false;
+        handLayerRedirectActive = false;
+        if (mainTarget == null || mainTarget.getColorTextureView() == null || mainTarget.getColorTextureView().isClosed()) {
+            return;
+        }
+        TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getHudTarget();
+        if (hud != null && hud.getColorTextureView() != null && !hud.getColorTextureView().isClosed()) {
+            try {
+                hud.blitAndBlendToTexture(mainTarget.getColorTextureView());
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * 供 {@code GuiRendererWarpMixin} 重定向 {@code GameRenderer#mainRenderTarget()}。
+     */
+    public RenderTarget maybeRedirectGuiTarget(RenderTarget vanillaMainTarget, boolean hasBlurDraws) {
+        if (!hudRedirectActive) {
+            return vanillaMainTarget;
+        }
+        if (hasBlurDraws) {
+            // 出现菜单背景模糊等需要读取底层世界的 GUI 时，若已分层手部先将其合成回主缓冲，再安全退回原版路径
+            restoreHandLayerToTargetIfNeeded(vanillaMainTarget);
+            hudRedirectActive = false;
+            hudDrawnThisFrame = false;
+            frameEligible = false;
+            if (asyncRenderFrameActive) {
+                pendingAsyncDeactivateAfterSubmit = true;
+            }
+            FrameWarpState.INSTANCE.recordBypass("gui-blur");
+            return vanillaMainTarget;
+        }
+        TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getHudTarget();
+        if (hud == null) {
+            restoreHandLayerToTargetIfNeeded(vanillaMainTarget);
+            hudRedirectActive = false;
+            return vanillaMainTarget;
+        }
+        hudDrawnThisFrame = true;
+        return hud;
+    }
+
+    public void onAfterGuiRender() {
+        hudRedirectActive = false;
+        if (asyncRenderFrameActive && frameEligible && hudDrawnThisFrame && activeWriteSlot >= 0) {
+            TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getHudTarget();
+            VulkanCommandEncoder vce = currentVulkanEncoder();
+            if (hud != null && hud.getColorTexture() != null && !hud.getColorTexture().isClosed() && vce != null) {
+                if (!VulkanFrameWarpEngine.INSTANCE.recordCaptureHudColor(vce, hud.getColorTexture(), activeWriteSlot)) {
+                    hudDrawnThisFrame = false;
+                }
+            } else {
+                hudDrawnThisFrame = false;
+            }
+        }
+    }
+
+    /**
+     * 在 {@code Minecraft#renderFrame} 调用 {@code CommandEncoder#submit()} 之前触发（解耦异步路径）：
+     * 将本帧世界+HUD 信箱槽位绑定即将发出的 {@code currentSubmitIndex} 并提交元数据，不阻塞等显卡。
+     */
+    public void onBeforeCommandSubmit(Minecraft mc) {
+        asyncCommittedThisFrame = false;
+        if (!asyncRenderFrameActive) {
+            return;
+        }
+        VulkanCommandEncoder vce = currentVulkanEncoder();
+        VulkanSplitSubmitAccess split = (vce instanceof VulkanSplitSubmitAccess s) ? s : null;
+        if (frameEligible && depthCaptured && colorCaptured && curCamPosValid
+                && activeWriteSlot >= 0 && split != null && mc != null) {
+            Matrix4fc slotProj = canUseLiveProjThisFrame ? oldBaseProj : capturedProj;
+            Matrix4fc slotViewRot = canUseLiveProjThisFrame
+                    ? oldFoldedViewRot
+                    : (actualLevelViewRotCaptured ? actualLevelViewRot : oldViewRot);
+            double slotCamX = canUseLiveProjThisFrame ? oldFoldedCamPos[0] : curCamPosX;
+            double slotCamY = canUseLiveProjThisFrame ? oldFoldedCamPos[1] : curCamPosY;
+            double slotCamZ = canUseLiveProjThisFrame ? oldFoldedCamPos[2] : curCamPosZ;
+            boolean matOk = FrameWarpMath.computeWarpMatrices(
+                    slotProj, slotViewRot, slotViewRot,
+                    oldVP, invOldVP, newVP, invNewVP);
+            if (matOk) {
+                long submitIdx = split.reflex$getCurrentSubmitIndex();
+                long reflexFrameId = asyncNativeFrameActive ? ReflexClient.getScheduler().getCurrentFrameId() : 0L;
+                FrameMailbox.FrameSlot committed = mailbox.commitWriteSlot(
+                        reflexFrameId,
+                        submitIdx,
+                        extractTimestampNs,
+                        continuityEpoch,
+                        frameWidth,
+                        frameHeight,
+                        mode6DoF,
+                        hudDrawnThisFrame,
+                        handMaskCaptured,
+                        handLayeredThisFrame,
+                        irisActiveThisFrame,
+                        canUseLiveProjThisFrame,
+                        slotCamX, slotCamY, slotCamZ,
+                        oldYRot, oldXRot,
+                        slotProj,
+                        slotViewRot,
+                        oldVP,
+                        invOldVP,
+                        mc.level);
+                if (committed != null) {
+                    asyncCommittedThisFrame = true;
+                }
+            }
+        }
+        if (!asyncCommittedThisFrame) {
+            mailbox.abortWriteSlot();
+        }
+        activeWriteSlot = -1;
+        frameEligible = false;
+        hudDrawnThisFrame = false;
+        handLayeredThisFrame = false;
+    }
+
+    /**
+     * 在 {@code Minecraft#renderFrame} 调用 {@code CommandEncoder#submit()} 之后触发（解耦异步路径）：
+     * 唤醒独立异步接收器线程，并替被跳过的原版 {@code present()} 闭合 {@link ReflexScheduler#endFrameForAsyncWarp}。
+     */
+    public void onAfterCommandSubmit(Minecraft mc) {
+        if (!asyncRenderFrameActive) {
+            return;
+        }
+        boolean committed = asyncCommittedThisFrame;
+        boolean needDeactivate = pendingAsyncDeactivateAfterSubmit;
+        boolean nativeThisFrame = asyncNativeFrameActive;
+        asyncCommittedThisFrame = false;
+        pendingAsyncDeactivateAfterSubmit = false;
+        asyncRenderFrameActive = false;
+        asyncNativeFrameActive = false;
+
+        long now = System.nanoTime();
+        // 解耦路径下主线程未调用 windowSurface.present()，在此精确闭合 ReflexScheduler 的帧统计；
+        // 若为 1:1 原厂 Reflex/Anti-Lag 帧且已提交进信箱，PRESENT_START/END 留给接收器线程围绕真实 vkQueuePresentKHR 补齐。
+        ReflexClient.getScheduler().endFrameForAsyncWarp(now, committed && nativeThisFrame);
+
+        if (needDeactivate) {
+            deactivateAsyncReceiver(false);
+            return;
+        }
+        if (committed) {
+            // 世界渲染帧提交完毕后（GameRenderer 已不再使用 mainCamera），经统一原版亚毫秒适配器刷新一次实时位姿，
+            // 保证 1:1 模式与高世界帧率下 livePose 同样保持亚毫秒精度与连续性。
+            try {
+                sampleAndPublishLivePose(mc, false);
+            } catch (Throwable ignored) {
+            }
+            VulkanSwapchainAccess vkSurf = unwrapVulkanSurface(mc);
+            VulkanCommandEncoder vce = currentVulkanEncoder();
+            long sem = (vce instanceof VulkanSplitSubmitAccess s) ? s.reflex$getSubmitSemaphore() : 0L;
+            if (vkSurf != null && sem != 0L && !vkSurf.reflex$isOutOfDateOrSuboptimal()) {
+                if (!AsyncWarpReceiver.INSTANCE.isEnabled()) {
+                    AsyncWarpReceiver.INSTANCE.resume(vkSurf, sem);
+                } else {
+                    AsyncWarpReceiver.INSTANCE.notifyWorkAvailable();
+                }
+            }
+        }
+    }
+
+    /**
+     * 同步回退路径（仅在 DXGI Surface 等无法由异步接收器接管 Vulkan Swapchain 时运行）：
+     * 在 {@code blitFromTexture} 前执行两阶段等待 + 帧尾重投影。
+     */
+    public GpuTextureView onBeforeBlitToSurface(Minecraft mc, CommandEncoder encoder, GpuTextureView originalView) {
+        if (asyncRenderFrameActive) {
+            return originalView;
+        }
+        if (!frameEligible || !depthCaptured || !colorCaptured || mc == null) {
+            return fallbackRestoreHudIfNeeded(originalView);
+        }
+        VulkanCommandEncoder vce = unwrapVulkanEncoder(encoder);
+        if (vce == null) {
+            return fallbackRestoreHudIfNeeded(originalView);
+        }
+
+        long gpuWaitNs = 0L;
+        if (vce instanceof VulkanSplitSubmitAccess splitAccess) {
+            long waitRet = splitAccess.reflex$flushWorldBatchAndWait(WORLD_BATCH_WAIT_TIMEOUT_NS);
+            if (waitRet >= 0L) {
+                gpuWaitNs = waitRet;
+            } else if (waitRet != Long.MIN_VALUE) {
+                gpuWaitNs = -(waitRet + 1L);
+                long now = System.nanoTime();
+                if (now - lastWaitTimeoutWarnNs >= 5_000_000_000L) {
+                    lastWaitTimeoutWarnNs = now;
+                    ReflexClient.LOGGER.warn(
+                            "[Reflex FrameWarp] 等待世界渲染批完成超时 ({}ms)，本帧已直接继续提交重投影",
+                            String.format(java.util.Locale.ROOT, "%.1f", gpuWaitNs / 1_000_000.0));
+                }
+            }
+            if (gpuWaitNs > 0L) {
+                ReflexClient.getScheduler().recordWarpGpuWait(gpuWaitNs);
+            }
+        }
+
+        long warpStartNs = System.nanoTime();
+        double elapsedMs = Math.max(0.0, (warpStartNs - extractTimestampNs) / 1_000_000.0);
+
+        double rawDx = 0.0;
+        double rawDy = 0.0;
+        try {
+            long winHandle = mc.getWindow().handle();
+            peekPendingSdlMouseMotion(winHandle, sdlPeepScratch);
+            rawDx = sdlPeepScratch[0];
+            rawDy = sdlPeepScratch[1];
+        } catch (Throwable ignored) {
+        }
+
+        double sens = mc.options.sensitivity().get();
+        boolean scoping = mc.player != null && mc.player.isScoping();
+        boolean invertX = mc.options.invertMouseX().get();
+        boolean invertY = mc.options.invertMouseY().get();
+
+        float dYawDeg = FrameWarpMath.computeAngleDeltaDeg(rawDx, sens, scoping, invertX);
+        float dPitchDeg = FrameWarpMath.computeAngleDeltaDeg(rawDy, sens, scoping, invertY);
+
+        float newYRot = oldYRot + dYawDeg;
+        float newXRot = FrameWarpMath.clampPitch(oldXRot + dPitchDeg);
+        float appliedPitchDelta = newXRot - oldXRot;
+
+        float dPosBlocks = 0.0f;
+        deltaPosOldMinusNew.set(0.0f, 0.0f, 0.0f);
+        if (mode6DoF && translationAllowed) {
+            dPosBlocks = FrameWarpMath.computeInterpolatedCameraDeltaOldMinusNew(
+                    prevEntityX, prevEntityY, prevEntityZ,
+                    curEntityX, curEntityY, curEntityZ,
+                    eyeHeightOld, eyeHeightCur,
+                    partialTickAtExtract,
+                    elapsedMs,
+                    msPerTick,
+                    curContinuityEpoch,
+                    continuityEpoch,
+                    deltaPosOldMinusNew);
+        }
+
+        boolean isIdentity = FrameWarpMath.isNegligibleDelta(dYawDeg, appliedPitchDelta, dPosBlocks);
+        if (isIdentity) {
+            newViewRot.set(oldViewRot);
+        } else {
+            FrameWarpMath.buildViewRotationMatrix(newYRot, newXRot, newViewRot);
+        }
+
+        boolean matOk = FrameWarpMath.computeWarpMatrices(
+                capturedProj, oldViewRot, newViewRot,
+                oldVP, invOldVP, newVP, invNewVP);
+        if (!matOk) {
+            isIdentity = true;
+            oldVP.identity();
+            invOldVP.identity();
+            newVP.identity();
+            invNewVP.identity();
+            deltaPosOldMinusNew.zero();
+        }
+
+        boolean useHistory = false;
+        histDeltaPosOldMinusNew.zero();
+        if (!isIdentity && matOk && historyValid
+                && histWidth == frameWidth && histHeight == frameHeight
+                && histIrisActive == irisActiveThisFrame
+                && curCamPosValid
+                && histContinuityEpoch == curContinuityEpoch
+                && curContinuityEpoch == continuityEpoch
+                && (warpStartNs - histExtractTimestampNs) <= HISTORY_MAX_AGE_NS
+                && histLevelRef != null && histLevelRef.get() == mc.level) {
+            useHistory = FrameWarpMath.computeContinuousHistoryDeltaOldMinusNew(
+                    histCamPosX, histCamPosY, histCamPosZ,
+                    curCamPosX, curCamPosY, curCamPosZ,
+                    deltaPosOldMinusNew,
+                    histContinuityEpoch,
+                    continuityEpoch,
+                    histDeltaPosOldMinusNew);
+        }
+
+        TextureTarget hud = hudDrawnThisFrame ? VulkanFrameWarpEngine.INSTANCE.getHudTarget() : null;
+        GpuTextureView hudView = (hud != null) ? hud.getColorTextureView() : null;
+        boolean hasHud = (hudView != null && !hudView.isClosed());
+
+        boolean effective6DoF = mode6DoF && !isIdentity && (dPosBlocks >= FrameWarpMath.IDENTITY_POS_EPS_BLOCKS);
+
+        GpuTextureView warpedView = VulkanFrameWarpEngine.INSTANCE.recordWarpAndComposite(
+                vce,
+                hudView,
+                effective6DoF,
+                hasHud,
+                isIdentity,
+                handMaskCaptured,
+                useHistory,
+                histHandMaskCaptured,
+                invOldVP,
+                newVP,
+                invNewVP,
+                oldVP,
+                invHistVP,
+                histVP,
+                deltaPosOldMinusNew,
+                histDeltaPosOldMinusNew);
+
+        if (warpedView == null) {
+            invalidateHistory();
+            return fallbackRestoreHudIfNeeded(originalView);
+        }
+
+        if (matOk && curCamPosValid) {
+            histVP.set(oldVP);
+            invHistVP.set(invOldVP);
+            histCamPosX = curCamPosX;
+            histCamPosY = curCamPosY;
+            histCamPosZ = curCamPosZ;
+            histHandMaskCaptured = handMaskCaptured;
+            histIrisActive = irisActiveThisFrame;
+            histWidth = frameWidth;
+            histHeight = frameHeight;
+            histExtractTimestampNs = extractTimestampNs;
+            histContinuityEpoch = curContinuityEpoch;
+            histLevelRef = new WeakReference<>(mc.level);
+            historyValid = true;
+            VulkanFrameWarpEngine.INSTANCE.advanceSnapshotSlot();
+        } else {
+            invalidateHistory();
+        }
+
+        double recordMs = (System.nanoTime() - warpStartNs) / 1_000_000.0;
+        FrameWarpState.INSTANCE.recordWarpedFrame(
+                mode6DoF,
+                irisActiveThisFrame,
+                hasHud,
+                useHistory,
+                handLayeredThisFrame,
+                dYawDeg,
+                appliedPitchDelta,
+                dPosBlocks,
+                gpuWaitNs / 1_000_000.0,
+                recordMs,
+                elapsedMs);
+
+        frameEligible = false;
+        hudDrawnThisFrame = false;
+        handLayeredThisFrame = false;
+        return warpedView;
+    }
+
+    /** 释放堆外 SDL 窥视缓冲并清空历史缓存（设备销毁时调用）。 */
+    public void releaseResources() {
+        deactivateAsyncReceiver(true);
+        invalidateHistory();
+        if (sdlPeepBuffer != null) {
+            try {
+                sdlPeepBuffer.free();
+            } catch (Throwable ignored) {
+            }
+            sdlPeepBuffer = null;
+        }
+    }
+
+    private GpuTextureView fallbackRestoreHudIfNeeded(GpuTextureView originalView) {
+        if (hudDrawnThisFrame && originalView != null && !originalView.isClosed()) {
+            TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getHudTarget();
+            if (hud != null) {
+                try {
+                    hud.blitAndBlendToTexture(originalView);
+                } catch (Throwable ignored) {
+                }
+            }
+            hudDrawnThisFrame = false;
+        }
+        handLayeredThisFrame = false;
+        handLayerRedirectActive = false;
+        frameEligible = false;
+        return originalView;
+    }
+
+    private void peekPendingSdlMouseMotion(long targetWindowHandle, double[] outDxDy) {
+        double sumX = 0.0;
+        double sumY = 0.0;
+        SDLEvents.SDL_PumpEvents();
+        SDL_Event.Buffer buf = this.sdlPeepBuffer;
+        if (buf == null) {
+            buf = SDL_Event.malloc(SDL_PEEP_CAPACITY);
+            this.sdlPeepBuffer = buf;
+        }
+        buf.clear();
+        int count = SDLEvents.SDL_PeepEvents(
+                buf,
+                SDLEvents.SDL_PEEKEVENT,
+                SDLEvents.SDL_EVENT_MOUSE_MOTION,
+                SDLEvents.SDL_EVENT_MOUSE_MOTION);
+        for (int i = 0; i < count; i++) {
+            SDL_Event ev = buf.get(i);
+            long evWin = SDLEvents.SDL_GetWindowFromEvent(ev);
+            if (targetWindowHandle == 0L || evWin == 0L || evWin == targetWindowHandle) {
+                SDL_MouseMotionEvent motion = ev.motion();
+                sumX += motion.xrel();
+                sumY += motion.yrel();
+            }
+        }
+        outDxDy[0] = sumX;
+        outDxDy[1] = sumY;
+    }
+}
+//?}

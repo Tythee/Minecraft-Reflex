@@ -12,6 +12,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(Minecraft.class)
 public abstract class MinecraftClientMixin {
+    //? if gte_26_4 {
+    @Shadow
+    private boolean windowSurfaceNeedsReconfiguring;
+
+    @Shadow
+    private boolean surfaceIsInvalid;
+    //?}
     //? if !gte_1_21_2 {
     /*@Shadow
     private int getFramerateLimit() {
@@ -25,6 +32,8 @@ public abstract class MinecraftClientMixin {
 
     @Unique
     private double reflex$cachedRefreshHz = 0.0;
+    @Unique
+    private boolean reflex$cachedOnPrimaryMonitor = true;
     @Unique
     private long reflex$lastRefreshQueryNs = 0L;
 
@@ -50,11 +59,25 @@ public abstract class MinecraftClientMixin {
                     if (vm != null && vm.getRefreshRate() > 1.0f) {
                         reflex$cachedRefreshHz = vm.getRefreshRate();
                     }
-                    //?} else {
+                    int winDisplay = org.lwjgl.sdl.SDLVideo.SDL_GetDisplayForWindow(win.handle());
+                    int priDisplay = org.lwjgl.sdl.SDLVideo.SDL_GetPrimaryDisplay();
+                    reflex$cachedOnPrimaryMonitor = (winDisplay == 0 || priDisplay == 0 || winDisplay == priDisplay);
+                    //?} elif gte_26_2 {
                     /*int hz = win.getRefreshRate();
                     if (hz > 1) {
                         reflex$cachedRefreshHz = hz;
                     }
+                    com.mojang.blaze3d.platform.Monitor monitor = win.findBestMonitor();
+                    long priMonitor = org.lwjgl.glfw.GLFW.glfwGetPrimaryMonitor();
+                    reflex$cachedOnPrimaryMonitor = (monitor == null || priMonitor == 0L || monitor.monitor() == priMonitor);
+                    *///?} else {
+                    /*int hz = win.getRefreshRate();
+                    if (hz > 1) {
+                        reflex$cachedRefreshHz = hz;
+                    }
+                    com.mojang.blaze3d.platform.Monitor monitor = win.findBestMonitor();
+                    long priMonitor = org.lwjgl.glfw.GLFW.glfwGetPrimaryMonitor();
+                    reflex$cachedOnPrimaryMonitor = (monitor == null || priMonitor == 0L || monitor.getMonitor() == priMonitor);
                     *///?}
                 }
             }
@@ -70,6 +93,9 @@ public abstract class MinecraftClientMixin {
                     if (hz > 1) {
                         reflex$cachedRefreshHz = hz;
                     }
+                    com.mojang.blaze3d.platform.Monitor monitor = win.findBestMonitor();
+                    long priMonitor = org.lwjgl.glfw.GLFW.glfwGetPrimaryMonitor();
+                    reflex$cachedOnPrimaryMonitor = (monitor == null || priMonitor == 0L || monitor.getMonitor() == priMonitor);
                 }
             }
             *///?} else {
@@ -86,12 +112,15 @@ public abstract class MinecraftClientMixin {
                             reflex$cachedRefreshHz = hz;
                         }
                     }
+                    long priMonitor = org.lwjgl.glfw.GLFW.glfwGetPrimaryMonitor();
+                    reflex$cachedOnPrimaryMonitor = (monitor == null || priMonitor == 0L || monitor.getMonitor() == priMonitor);
                 }
             }
             *///?}
         } catch (Throwable ignored) {
         }
-        ReflexClient.getScheduler().updateFrameEnvironment(vanillaLimit, reflex$cachedRefreshHz, iconified);
+        ReflexClient.getScheduler().updateFrameEnvironment(
+                vanillaLimit, reflex$cachedRefreshHz, iconified, reflex$cachedOnPrimaryMonitor);
     }
     // Mojang renamed this method from runTick(Z)V (pre-26.1) to renderFrame(Z)V (26.1+)
     @Unique
@@ -121,12 +150,41 @@ public abstract class MinecraftClientMixin {
     )
     private void onFrameStart(CallbackInfo ci) {
         reflex$syncFrameEnvironment();
+        //? if gte_26_4 {
+        if (io.tythee.warp.FrameWarpController.INSTANCE.onMainLoopStart(
+                (Minecraft) (Object) this,
+                this.windowSurfaceNeedsReconfiguring || this.surfaceIsInvalid)) {
+            return;
+        }
+        //?}
         long sleepNs = ReflexClient.getScheduler().sleep();
         //? if lt_26 {
         /*org.lwjgl.glfw.GLFW.glfwPollEvents();*///?}
         long sleepReturnTime = System.nanoTime();
         ReflexClient.getScheduler().startFrame(sleepReturnTime, sleepNs);
     }
+
+    //? if gte_26_4 {
+    @Redirect(
+            method = "runTick",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/Minecraft;renderFrame(Z)V"
+            )
+    )
+    private void reflex$maybeSkipDecoupledRenderFrame(Minecraft instance, boolean renderLevel) {
+        if (io.tythee.warp.FrameWarpController.INSTANCE.isSkipRenderThisIteration()) {
+            io.tythee.warp.FrameWarpController.INSTANCE.onDecoupledTickOnlyIteration(instance);
+            return;
+        }
+        instance.renderFrame(renderLevel);
+    }
+
+    @Inject(method = "close", at = @At("HEAD"))
+    private void reflex$onMinecraftClose(CallbackInfo ci) {
+        io.tythee.warp.FrameWarpController.INSTANCE.onGameShutdown();
+    }
+    //?}
 
     // INPUT_SAMPLE: 26+ 的 FRAME_START_TARGET 就是 pollEvents, AFTER 即输入轮询完成时刻。
     // pre-26 的 FRAME_START_TARGET 是 runTick 调用点, AFTER 会落到整帧末尾, 故排除 ——
@@ -167,6 +225,65 @@ public abstract class MinecraftClientMixin {
         ReflexClient.getScheduler().beforeRenderSubmit();
     }
 
+    //? if gte_26_4 {
+    @Redirect(
+            method = RENDER_FRAME,
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lcom/mojang/renderpearl/api/device/GpuSurface$PresentMode;getSupportedVsyncMode(Ljava/util/Collection;Z)Lcom/mojang/renderpearl/api/device/GpuSurface$PresentMode;"
+            )
+    )
+    private com.mojang.renderpearl.api.device.GpuSurface.PresentMode reflex$selectSwapchainPresentMode(
+            java.util.Collection<com.mojang.renderpearl.api.device.GpuSurface.PresentMode> supported,
+            boolean enableVsync) {
+        return io.tythee.warp.FrameWarpController.INSTANCE.selectSwapchainPresentMode(supported, enableVsync);
+    }
+
+    @Inject(
+            method = RENDER_FRAME,
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lcom/mojang/renderpearl/api/device/GpuSurface;configure(Lcom/mojang/renderpearl/api/device/GpuSurface$Configuration;)V"
+            )
+    )
+    private void reflex$beforeSurfaceConfigure(CallbackInfo ci) {
+        io.tythee.warp.FrameWarpController.INSTANCE.onBeforeSurfaceConfigure();
+    }
+
+    @Redirect(
+            method = RENDER_FRAME,
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lcom/mojang/renderpearl/api/device/GpuSurface;acquireNextTexture()V"
+            )
+    )
+    private void reflex$maybeBypassAcquireForAsyncWarp(com.mojang.renderpearl.api.device.GpuSurface surface)
+            throws com.mojang.renderpearl.api.device.SurfaceException {
+        if (io.tythee.warp.FrameWarpController.INSTANCE.shouldBypassMainSurfaceAcquire(
+                (Minecraft) (Object) this, surface)) {
+            return;
+        }
+        surface.acquireNextTexture();
+    }
+
+    @Redirect(
+            method = RENDER_FRAME,
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lcom/mojang/renderpearl/api/device/GpuSurface;blitFromTexture(Lcom/mojang/renderpearl/api/commands/CommandEncoder;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V"
+            )
+    )
+    private void reflex$lateWarpBeforeBlit(
+            com.mojang.renderpearl.api.device.GpuSurface surface,
+            com.mojang.renderpearl.api.commands.CommandEncoder encoder,
+            com.mojang.renderpearl.api.textures.GpuTextureView colorView) {
+        com.mojang.renderpearl.api.textures.GpuTextureView finalView =
+                io.tythee.warp.FrameWarpController.INSTANCE.onBeforeBlitToSurface(
+                        (Minecraft) (Object) this, encoder, colorView);
+        surface.blitFromTexture(encoder, finalView != null ? finalView : colorView);
+    }
+    //?}
+
     //? if gte_26_2 {
     // 26.2+ 在 CommandEncoder#submit() 之前落 GPU 结束时间戳（使其随本帧命令缓冲一并提交），
     // 在 submit() 返回之后再落 RENDERSUBMIT_END，保证真正的 vkQueueSubmit2KHR 落在 RENDERSUBMIT 区间内。
@@ -178,6 +295,9 @@ public abstract class MinecraftClientMixin {
             )
     )
     private void beforeCommandSubmit(CallbackInfo ci) {
+        //? if gte_26_4 {
+        io.tythee.warp.FrameWarpController.INSTANCE.onBeforeCommandSubmit((Minecraft) (Object) this);
+        //?}
         ReflexClient.getScheduler().beforeCommandSubmit();
     }
 
@@ -191,6 +311,9 @@ public abstract class MinecraftClientMixin {
     )
     private void afterRenderSubmit(CallbackInfo ci) {
         ReflexClient.getScheduler().afterCommandSubmitFallback();
+        //? if gte_26_4 {
+        io.tythee.warp.FrameWarpController.INSTANCE.onAfterCommandSubmit((Minecraft) (Object) this);
+        //?}
     }
     //?} else {
     /*@Inject(
@@ -252,6 +375,11 @@ public abstract class MinecraftClientMixin {
             )
     )
     private void reflex$maybeSkipVanillaFpsLimit(int framerateLimit) {
+        //? if gte_26_4 {
+        if (io.tythee.warp.FrameWarpController.INSTANCE.isDecoupledAsyncActive()) {
+            return;
+        }
+        //?}
         if (!ReflexClient.getScheduler().shouldSkipVanillaFpsLimiter()) {
             net.minecraft.client.FramerateLimiter.limitDisplayFPS(framerateLimit);
         }

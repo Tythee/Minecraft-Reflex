@@ -51,6 +51,7 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
     private volatile boolean faulted = false;
     private volatile String faultReason = null;
     private volatile boolean dxgiSurfaceActive = false;
+    private volatile boolean asyncWarpActive = false;
     private volatile boolean configDirty = true;
 
     private volatile long currentFrameId = 0L;
@@ -86,6 +87,7 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
         this.faulted = false;
         this.faultReason = null;
         this.dxgiSurfaceActive = false;
+        this.asyncWarpActive = false;
         this.configDirty = true;
         this.currentFrameId = 0L;
         this.lastSyncedFpsLimit = 0;
@@ -143,6 +145,7 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
         this.activeDevice = null;
         this.activeDeviceOwner = null;
         this.dxgiSurfaceActive = false;
+        this.asyncWarpActive = false;
         this.activeSwapchain = 0L;
         this.activePresentMode = -1;
         this.presentWaitSupported = false;
@@ -411,10 +414,40 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
         }
     }
 
+    /**
+     * 26.4 解耦异步 Frame Warp 启停通知：
+     * <ul>
+     *   <li>开启时：显式通知原生驱动关闭低延迟休眠态（NVIDIA {@code lowLatencyMode=false} / AMD {@code MODE_OFF}），
+     *       避免 Swapchain 由独立接收器线程呈现时驱动侧残留未配对的 {@code vkLatencySleepNV} / Anti-Lag 状态机；</li>
+     *   <li>关闭时：标记配置脏位，回到常规渲染路径后自动无缝恢复原厂 Reflex / Anti-Lag 2 调度。</li>
+     * </ul>
+     */
+    public void setAsyncWarpActive(boolean active) {
+        if (this.asyncWarpActive == active) {
+            return;
+        }
+        this.asyncWarpActive = active;
+        this.configDirty = true;
+        NativeLatencyBackend b = this.backend;
+        if (b != null && !faulted && b.isReady()) {
+            try {
+                syncModeIfNeeded(b);
+            } catch (Throwable t) {
+                tripFault("setAsyncWarpActive", t);
+            }
+        }
+    }
+
+    public boolean isAsyncWarpActive() {
+        return this.asyncWarpActive;
+    }
+
     // ==================== NativeLatencyBridge.Hooks 实现 ====================
 
     private boolean shouldDriverPace() {
-        return ModConfig.INSTANCE.isReflexEnabled() && !ModConfig.INSTANCE.isSoftwareBackendForced();
+        return ModConfig.INSTANCE.isReflexEnabled()
+                && !ModConfig.INSTANCE.isSoftwareBackendForced()
+                && !this.asyncWarpActive;
     }
 
     private int resolveNativeFpsLimit() {
@@ -464,6 +497,9 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
 
     @Override
     public boolean isNativeReady() {
+        if (this.asyncWarpActive) {
+            return false;
+        }
         NativeLatencyBackend b = this.backend;
         if (b == null || faulted) {
             return false;
@@ -490,6 +526,69 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
         } catch (Throwable t) {
             tripFault("sleep", t);
             return -1L;
+        }
+    }
+
+    @Override
+    public long pollSlicedSleep(long frameId, long sliceTimeoutNs) {
+        NativeLatencyBackend b = this.backend;
+        if (b == null || faulted || !isNativeReady()) {
+            return -1L;
+        }
+        this.currentFrameId = frameId;
+        try {
+            syncModeIfNeeded(b);
+            if (!shouldDriverPace()) {
+                return -1L;
+            }
+            long res = b.pollSlicedSleep(frameId, sliceTimeoutNs);
+            return (res == NativeLatencyBackend.SLICE_PENDING) ? NativeLatencyBridge.SLICE_PENDING : res;
+        } catch (Throwable t) {
+            tripFault("pollSlicedSleep", t);
+            return -1L;
+        }
+    }
+
+    /**
+     * 供 26.4 1:1 Frame Warp 接收器线程在 {@code vkQueuePresentKHR} 前补齐原厂 {@code PRESENT_START}
+     * 与 {@code VkPresentIdKHR} / AMD {@code PRESENT} 阶段归因（线程安全）。
+     */
+    public long beforeAsyncQueuePresent(long frameId, VkPresentInfoKHR presentInfo, MemoryStack stack) {
+        long oldPNext = presentInfo.pNext();
+        if (frameId <= 0L || this.asyncWarpActive) {
+            return oldPNext;
+        }
+        NativeLatencyBackend b = this.backend;
+        if (b == null || faulted || !isNativeReady()) {
+            return oldPNext;
+        }
+        try {
+            b.markPresentStart(frameId);
+            b.beforeQueuePresent(presentInfo, frameId, stack);
+        } catch (Throwable t) {
+            tripFault("beforeAsyncQueuePresent", t);
+            presentInfo.pNext(oldPNext);
+        }
+        return oldPNext;
+    }
+
+    /**
+     * 供 26.4 1:1 Frame Warp 接收器线程在 {@code vkQueuePresentKHR} 返回后恢复 {@code pNext}
+     * 并补齐原厂 {@code PRESENT_END} 标记。
+     */
+    public void afterAsyncQueuePresent(long frameId, VkPresentInfoKHR presentInfo, long savedPNext) {
+        NativeLatencyBackend b = this.backend;
+        if (presentInfo != null) {
+            presentInfo.pNext(savedPNext);
+        }
+        if (frameId <= 0L || this.asyncWarpActive || b == null || faulted || !isNativeReady()) {
+            return;
+        }
+        try {
+            b.afterQueuePresent(presentInfo, savedPNext);
+            b.markPresentEnd(frameId);
+        } catch (Throwable t) {
+            tripFault("afterAsyncQueuePresent", t);
         }
     }
 
@@ -804,6 +903,9 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
 
     @Override
     public String getInternalsTag() {
+        if (this.asyncWarpActive) {
+            return "backend:async-warp";
+        }
         NativeLatencyBackend b = this.backend;
         if (b == null) {
             return "backend:software";

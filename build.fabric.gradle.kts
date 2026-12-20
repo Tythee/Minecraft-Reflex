@@ -143,6 +143,15 @@ tasks {
             if (sc.current.parsed >= "26.4") {
                 add("D3D12GpuSurfaceMixin")
                 add("DebugColumnMixin")
+                add("ClientPacketListenerWarpMixin")
+                add("DeltaTrackerTimerMixin")
+                add("EntityWarpMixin")
+                add("GameRendererWarpMixin")
+                add("GuiRendererWarpMixin")
+                add("VulkanBackendQueueMixin")
+                add("VulkanQueueMixin")
+                add("VulkanQueueSubmissionMixin")
+                add("FrontendGpuSurfaceMixin")
             }
         }.joinToString(prefix = "[", postfix = "]") { "\"$it\"" }
         inputs.property("mixins_client", clientMixins)

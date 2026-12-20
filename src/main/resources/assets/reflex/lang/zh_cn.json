@@ -14,6 +14,15 @@
   "reflex.config.lowLatencyBoost": "NVIDIA Reflex + Boost",
   "reflex.config.lowLatencyBoost.tooltip": "仅在原厂 NVIDIA Reflex 生效时有效：保持 GPU 较高运行频率以进一步降低 CPU 瓶颈场景下的输入延迟（功耗略增）",
 
+  "reflex.config.frameWarpMode": "软件 Frame Warp 重投影 (26.4 Vulkan)",
+  "reflex.config.frameWarpMode.off": "关闭",
+  "reflex.config.frameWarpMode.late_3dof": "3DoF 帧尾视角重投影",
+  "reflex.config.frameWarpMode.late_6dof": "6DoF 旋转+位移深度重投影",
+  "reflex.config.frameWarpMode.tooltip": "独立线程异步重投影（兼容 Iris 光影、手部与 HUD 分层）：垂直同步统一跟随 Minecraft 视频设置，开启垂直同步时自动在每次屏幕刷新前扭曲上屏，并让世界帧刚好在扭曲前完工以压低延迟",
+
+  "reflex.config.frameWarpTargetFps": "Frame Warp 重投影输出帧数 (0=1:1 仅降延迟)",
+  "reflex.config.frameWarpTargetFps.tooltip": "设为 0 表示 1:1 同帧重投影（仅降延迟不补帧，输出帧率严格等于世界帧率）；设为 1~1000（如 120/144/240）则开启异步补帧到指定帧数（开垂直同步时不超过刷新率，开启 VRR 时自动受 VRR 安全上限保护）。原版/精确帧率上限控制世界本体的渲染帧率",
+
   "reflex.config.syncNativeFpsLimit": "同步游戏帧率上限到原厂驱动",
   "reflex.config.syncNativeFpsLimit.tooltip": "将帧率上限透传给原厂驱动（minimumIntervalUs / maxFPS）并跳过原版帧尾限帧，消除双重锁帧相位打架",
 
@@ -21,7 +30,7 @@
   "reflex.config.frameStartFpsCap.tooltip": "软件调度模式下在帧首（采样输入前）接管锁帧并跳过原版帧尾限帧，降低限帧场景下的输入延迟与抖动",
 
   "reflex.config.vrrAutoFpsCap": "VRR 自动低延迟帧率上限",
-  "reflex.config.vrrAutoFpsCap.tooltip": "适用于 G-SYNC / FreeSync + 垂直同步显示器：按当前刷新率自动施加略低于刷新率的上限（如 144Hz→138.5、240Hz→225），防止顶满刷新率退化为高延迟固定 V-Sync",
+  "reflex.config.vrrAutoFpsCap.tooltip": "如果你使用 G-SYNC / FreeSync 显示器且开启了垂直同步，建议打开：自动把上限压到略低于刷新率（如 144Hz→138、240Hz→225），防止顶满刷新率触发普通垂直同步的高延迟",
 
   "reflex.config.customFpsLimit": "精确帧率上限 (0=跟随原版)",
   "reflex.config.customFpsLimit.tooltip": "1 FPS 步进的精确帧率上限（1~1000，设为 0 则沿用原版视频设置中的帧率滑块）；同时作用于软件帧首锁帧与原厂驱动透传",

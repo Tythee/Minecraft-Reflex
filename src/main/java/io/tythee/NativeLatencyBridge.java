@@ -11,6 +11,9 @@ import io.tythee.config.ModConfig;
  */
 public final class NativeLatencyBridge {
 
+    /** 切片式原生休眠返回值：信号量尚未就绪，调用方可先执行输入/Tick 迭代。 */
+    public static final long SLICE_PENDING = Long.MIN_VALUE;
+
     public interface Hooks {
         /** 当前驱动是否已就绪且可供调度使用（不含 reflexEnabled 开关判断）。 */
         boolean isNativeReady();
@@ -22,6 +25,15 @@ public final class NativeLatencyBridge {
          * @return 实际休眠耗时（纳秒）；返回 {@code < 0} 表示本次未由原厂执行，应回退软件休眠
          */
         long sleep(long frameId);
+
+        /**
+         * 切片式原厂帧首休眠（供 26.4 1:1 Frame Warp 使用）：
+         * 返回 {@link #SLICE_PENDING} 表示本切片超时尚未唤醒；返回 {@code >= 0} 表示唤醒完成（值为总休眠纳秒）；
+         * 返回 {@code -1L} 表示未由原厂接管应回退软件。
+         */
+        default long pollSlicedSleep(long frameId, long sliceTimeoutNs) {
+            return sleep(frameId);
+        }
 
         void markInputSample(long frameId);
 
@@ -109,6 +121,17 @@ public final class NativeLatencyBridge {
             return -1L;
         }
         return h.sleep(frameId);
+    }
+
+    public static long pollSlicedSleep(long frameId, long sliceTimeoutNs) {
+        Hooks h = activeHooks;
+        if (h == null || !ModConfig.INSTANCE.isReflexEnabled() || ModConfig.INSTANCE.isSoftwareBackendForced()) {
+            return -1L;
+        }
+        if (!h.isNativeReady()) {
+            return -1L;
+        }
+        return h.pollSlicedSleep(frameId, sliceTimeoutNs);
     }
 
     public static void markInputSample(long frameId) {

@@ -32,8 +32,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * 若把这段阻塞算进 {@code renderSubmitEnd}，软件调度器的 {@code estSub} 会被虚抬到接近 {@code estGpu}，
  * 导致 {@code sleep = gpuFree - lead <= 0} 形成死锁（软件模式彻底停睡）。</p>
  */
+//? if gte_26_4 {
 @Mixin(VulkanCommandEncoder.class)
+public abstract class VulkanCommandEncoderMixin implements io.tythee.warp.VulkanSplitSubmitAccess {
+//?} else {
+/*@Mixin(VulkanCommandEncoder.class)
 public abstract class VulkanCommandEncoderMixin {
+*///?}
     @Shadow
     @Final
     private VulkanDevice device;
@@ -44,6 +49,14 @@ public abstract class VulkanCommandEncoderMixin {
 
     @Shadow
     private long currentSubmitIndex;
+
+    //? if gte_26_4 {
+    @Shadow
+    private long completedSubmitIndex;
+
+    @Shadow
+    public abstract void submit();
+    //?}
 
     //? if gte_26_3 {
     @Unique
@@ -77,5 +90,104 @@ public abstract class VulkanCommandEncoderMixin {
         // 字节码验证：Submission#close() 刚结束时 currentSubmitIndex 尚未 +1，正是本次 signalSemaphore 的值
         ReflexClient.getScheduler().onVulkanCommandSubmitted(this.currentSubmitIndex);
     }
+
+    //? if gte_26_4 {
+    @Override
+    public long reflex$getSubmitSemaphore() {
+        return this.submitSemaphore;
+    }
+
+    @Override
+    public long reflex$getCurrentSubmitIndex() {
+        return this.currentSubmitIndex;
+    }
+
+    @Override
+    public long reflex$queryCompletedSubmitIndex() {
+        if (this.device == null || this.submitSemaphore == 0L) {
+            return this.completedSubmitIndex;
+        }
+        try (org.lwjgl.system.MemoryStack stack = org.lwjgl.system.MemoryStack.stackPush()) {
+            java.nio.LongBuffer pVal = stack.mallocLong(1);
+            int res = org.lwjgl.vulkan.VK12.vkGetSemaphoreCounterValue(
+                    this.device.vkDevice(), this.submitSemaphore, pVal);
+            if (res == org.lwjgl.vulkan.VK10.VK_SUCCESS) {
+                long v = pVal.get(0);
+                if (v > this.completedSubmitIndex) {
+                    this.completedSubmitIndex = v;
+                }
+                return v;
+            }
+        } catch (Throwable ignored) {
+        }
+        return this.completedSubmitIndex;
+    }
+
+    @Override
+    public boolean reflex$waitSubmitIndex(long targetSubmitIndex, long timeoutNs) {
+        if (targetSubmitIndex <= 0L || this.completedSubmitIndex >= targetSubmitIndex) {
+            return true;
+        }
+        if (this.device == null || this.submitSemaphore == 0L) {
+            return false;
+        }
+        long clampedTimeout = Math.max(0L, timeoutNs);
+        try (org.lwjgl.system.MemoryStack stack = org.lwjgl.system.MemoryStack.stackPush()) {
+            org.lwjgl.vulkan.VkSemaphoreWaitInfo waitInfo = org.lwjgl.vulkan.VkSemaphoreWaitInfo.calloc(stack)
+                    .sType$Default()
+                    .flags(0)
+                    .semaphoreCount(1)
+                    .pSemaphores(stack.longs(this.submitSemaphore))
+                    .pValues(stack.longs(targetSubmitIndex));
+            int res = org.lwjgl.vulkan.VK12.vkWaitSemaphores(this.device.vkDevice(), waitInfo, clampedTimeout);
+            if (res == org.lwjgl.vulkan.VK10.VK_SUCCESS) {
+                if (this.completedSubmitIndex < targetSubmitIndex) {
+                    this.completedSubmitIndex = targetSubmitIndex;
+                }
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    @Override
+    public long reflex$flushWorldBatchAndWait(long timeoutNs) {
+        long worldSubmitIdx = this.currentSubmitIndex;
+        // 完整走 RenderPearl 原生 submit() 生命周期，保证 VulkanTransientMemory、
+        // CommandPool、DestructionQueue 与 Iris MixinVulkanCommandEncoder 状态严格一致。
+        this.submit();
+
+        if (this.completedSubmitIndex >= worldSubmitIdx) {
+            return 0L;
+        }
+        if (this.device == null || this.submitSemaphore == 0L || timeoutNs <= 0L) {
+            return Long.MIN_VALUE;
+        }
+        long waitStartNs = System.nanoTime();
+        try (org.lwjgl.system.MemoryStack stack = org.lwjgl.system.MemoryStack.stackPush()) {
+            org.lwjgl.vulkan.VkSemaphoreWaitInfo waitInfo = org.lwjgl.vulkan.VkSemaphoreWaitInfo.calloc(stack)
+                    .sType$Default()
+                    .flags(0)
+                    .semaphoreCount(1)
+                    .pSemaphores(stack.longs(this.submitSemaphore))
+                    .pValues(stack.longs(worldSubmitIdx));
+            int res = org.lwjgl.vulkan.VK12.vkWaitSemaphores(this.device.vkDevice(), waitInfo, timeoutNs);
+            long waitedNs = Math.max(0L, System.nanoTime() - waitStartNs);
+            if (res == org.lwjgl.vulkan.VK10.VK_SUCCESS) {
+                if (this.completedSubmitIndex < worldSubmitIdx) {
+                    this.completedSubmitIndex = worldSubmitIdx;
+                }
+                return waitedNs;
+            }
+            if (res == org.lwjgl.vulkan.VK10.VK_TIMEOUT) {
+                return -(waitedNs + 1L);
+            }
+            return Long.MIN_VALUE;
+        } catch (Throwable ignored) {
+            return Long.MIN_VALUE;
+        }
+    }
+    //?}
 }
 //?}

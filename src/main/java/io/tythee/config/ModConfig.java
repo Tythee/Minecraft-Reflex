@@ -2,6 +2,7 @@ package io.tythee.config;
 
 import java.io.File;
 import java.io.FileWriter;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Locale;
 
@@ -13,6 +14,7 @@ public class ModConfig {
 
     /** config/reflex.json 的上次观测修改时间: 运行时热重载用 (见 reloadIfChanged)。 */
     private static long lastSeenMtime = currentMtime();
+    private static long lastFailedMtime = -1L;
     private static long reloadCount = 0L;
 
     private static long currentMtime() {
@@ -29,15 +31,35 @@ public class ModConfig {
      *
      * 由 ReflexMetrics 在每秒边界调用(1Hz), 因此不落在逐帧热路径上。
      * 用途: 让"同一局游戏内切换 mod 开关 / 改配置"可被外部脚本驱动, 也不必让用户重启游戏。
+     * 容错: 若外部进程正在截断/重写文件导致读到空文件或半截 JSON, 严格保留现有内存配置 INSTANCE
+     * 且不推进 lastSeenMtime, 待下一秒自动重试, 避免热重载瞬间回退为默认配置 (如 frameWarpMode=OFF)。
      * 注意: 控制器状态(offset/bias)在切换时**有意保留** —— 这样才观测得到重新收敛的过程。
      */
     public static boolean reloadIfChanged() {
+        File configFile = new File("config/reflex.json");
         long m = currentMtime();
         if (m == lastSeenMtime) {
             return false;
         }
+        if (!configFile.exists() || m == 0L) {
+            // 文件处于原子替换间隙时保留现有内存配置，不回退默认值
+            return false;
+        }
+        ModConfig fresh = tryLoadFromFile(configFile, false);
+        if (fresh == null) {
+            if (m != lastFailedMtime) {
+                lastFailedMtime = m;
+                try {
+                    io.tythee.ReflexClient.LOGGER.warn(
+                            "[Reflex Config] skipped hot-reload of incomplete/invalid config/reflex.json (mtime={}); keeping active config",
+                            m);
+                } catch (Throwable ignored) {
+                }
+            }
+            return false;
+        }
         lastSeenMtime = m;
-        ModConfig fresh = load();
+        lastFailedMtime = -1L;
         INSTANCE = fresh;
         reloadCount++;
         try {
@@ -63,8 +85,22 @@ public class ModConfig {
         SOFTWARE
     }
 
+    /**
+     * 软件 Frame Warp（帧尾重投影降延迟，MC 26.4+ Vulkan 专用）:
+     *   OFF       - 关闭
+     *   LATE_3DOF - 3DoF 帧尾视角重投影 + HUD 分离（纯旋转零畸变，开销极低）
+     *   LATE_6DOF - 6DoF 帧尾旋转+位移深度重投影 + 深度感知背景补洞 + Iris/原版手部抠图
+     */
+    public enum FrameWarpMode {
+        OFF,
+        LATE_3DOF,
+        LATE_6DOF
+    }
+
     private boolean reflexEnabled = true;
     private LatencyBackendMode latencyBackendMode = LatencyBackendMode.AUTO;
+    private FrameWarpMode frameWarpMode = FrameWarpMode.OFF;
+    private int frameWarpTargetFps = 0;
     private boolean lowLatencyBoost = false;
     private boolean syncNativeFpsLimit = true;
     private boolean frameStartFpsCap = true;
@@ -95,6 +131,26 @@ public class ModConfig {
 
     public boolean isSoftwareBackendForced() {
         return getLatencyBackendMode() == LatencyBackendMode.SOFTWARE;
+    }
+
+    public FrameWarpMode getFrameWarpMode() {
+        return frameWarpMode != null ? frameWarpMode : FrameWarpMode.OFF;
+    }
+
+    public void setFrameWarpMode(FrameWarpMode mode) {
+        this.frameWarpMode = (mode != null) ? mode : FrameWarpMode.OFF;
+    }
+
+    public int getFrameWarpTargetFps() {
+        return frameWarpTargetFps;
+    }
+
+    public void setFrameWarpTargetFps(int targetFps) {
+        if (targetFps <= 0) {
+            this.frameWarpTargetFps = 0;
+        } else {
+            this.frameWarpTargetFps = Math.max(1, Math.min(1000, targetFps));
+        }
     }
 
     public boolean isLowLatencyBoost() {
@@ -197,50 +253,89 @@ public class ModConfig {
         this.manualSleepOffsetMs = manualSleepOffsetNs / 1_000_000.0;
     }
 
-    public static ModConfig load() {
-        File configFile = new File("config/reflex.json");
-        if (configFile.exists()) {
-            try {
-                Gson gson = new Gson();
-                String json = new String(Files.readAllBytes(configFile.toPath()));
-                ModConfig config = gson.fromJson(json, ModConfig.class);
-                if (config != null) {
-                    // 键名迁移: 历史顺序为 manualWaitOffsetNs(纳秒) → manualWaitOffsetMs(毫秒)
-                    // → manualSleepOffsetMs(随控制面词汇统一)。Gson 按字段名读写, 若不回退读旧键,
-                    // 老配置里的偏移量会被静默当作 0, 表现为"升级后手动偏移丢失"。
-                    if (config.manualSleepOffsetMs == 0.0) {
-                        try {
-                            // 用已建好的 Gson 实例反序列化, 而不是 JsonParser.parseString ——
-                            // 后者是 Gson 2.8.6+ 才有的静态方法, 1.17.x 自带的 Gson 2.8.0 上没有。
-                            com.google.gson.JsonObject obj = gson.fromJson(json, com.google.gson.JsonObject.class);
-                            if (!obj.has("manualSleepOffsetMs")) {
-                                if (obj.has("manualWaitOffsetMs")) {
-                                    config.manualSleepOffsetMs = obj.get("manualWaitOffsetMs").getAsDouble();
-                                } else if (obj.has("manualWaitOffsetNs")) {
-                                    config.manualSleepOffsetMs = obj.get("manualWaitOffsetNs").getAsLong() / 1_000_000.0;
-                                }
-                            }
-                        } catch (Throwable ignored) {
+    /**
+     * 严格解析 JSON 文本为 {@link ModConfig}；空文本、半截对象或语法错误时返回 {@code null}，
+     * 供热重载路径安全保底及单元测试校验使用。
+     */
+    public static ModConfig parseJsonStrict(String json) {
+        if (json == null) {
+            return null;
+        }
+        String trimmed = json.trim();
+        if (trimmed.isEmpty() || trimmed.charAt(0) != '{' || trimmed.charAt(trimmed.length() - 1) != '}') {
+            return null;
+        }
+        try {
+            Gson gson = new Gson();
+            ModConfig config = gson.fromJson(trimmed, ModConfig.class);
+            if (config == null) {
+                return null;
+            }
+            // 键名迁移: 历史顺序为 manualWaitOffsetNs(纳秒) → manualWaitOffsetMs(毫秒)
+            // → manualSleepOffsetMs(随控制面词汇统一)。Gson 按字段名读写, 若不回退读旧键,
+            // 老配置里的偏移量会被静默当作 0, 表现为"升级后手动偏移丢失"。
+            if (config.manualSleepOffsetMs == 0.0) {
+                try {
+                    // 用已建好的 Gson 实例反序列化, 而不是 JsonParser.parseString ——
+                    // 后者是 Gson 2.8.6+ 才有的静态方法, 1.17.x 自带的 Gson 2.8.0 上没有。
+                    com.google.gson.JsonObject obj = gson.fromJson(trimmed, com.google.gson.JsonObject.class);
+                    if (obj != null && !obj.has("manualSleepOffsetMs")) {
+                        if (obj.has("manualWaitOffsetMs")) {
+                            config.manualSleepOffsetMs = obj.get("manualWaitOffsetMs").getAsDouble();
+                        } else if (obj.has("manualWaitOffsetNs")) {
+                            config.manualSleepOffsetMs = obj.get("manualWaitOffsetNs").getAsLong() / 1_000_000.0;
                         }
                     }
-                    if (config.latencyBackendMode == null) {
-                        config.latencyBackendMode = LatencyBackendMode.AUTO;
-                    }
-                    config.setCustomFpsLimit(config.customFpsLimit);
-                    return config;
+                } catch (Throwable ignored) {
                 }
-            } catch (Exception e) {
+            }
+            if (config.latencyBackendMode == null) {
+                config.latencyBackendMode = LatencyBackendMode.AUTO;
+            }
+            if (config.frameWarpMode == null) {
+                config.frameWarpMode = FrameWarpMode.OFF;
+            }
+            config.setFrameWarpTargetFps(config.frameWarpTargetFps);
+            config.setCustomFpsLimit(config.customFpsLimit);
+            return config;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static ModConfig tryLoadFromFile(File configFile, boolean logError) {
+        if (configFile == null || !configFile.exists()) {
+            return null;
+        }
+        try {
+            byte[] raw = Files.readAllBytes(configFile.toPath());
+            if (raw.length == 0) {
+                return null;
+            }
+            ModConfig parsed = parseJsonStrict(new String(raw, StandardCharsets.UTF_8));
+            if (parsed == null && logError) {
+                System.err.println("[Reflex Config] Failed to parse config file: " + configFile.getPath());
+            }
+            return parsed;
+        } catch (Exception e) {
+            if (logError) {
                 e.printStackTrace();
             }
+            return null;
         }
-        return new ModConfig();
+    }
+
+    public static ModConfig load() {
+        ModConfig loaded = tryLoadFromFile(new File("config/reflex.json"), true);
+        return (loaded != null) ? loaded : new ModConfig();
     }
 
     /** 全部配置项的一行摘要: 启动时与每次改动后写入日志, 便于事后确认"当时是什么设置"。 */
     public String toLogString() {
         return String.format(Locale.ROOT,
-                "[Reflex Config] reflexEnabled=%s | backendMode=%s | boost=%s | syncFpsLimit=%s | frameStartFpsCap=%s | vrrAutoFpsCap=%s | customFpsLimit=%d | vulkanPresentWait=%s | vulkanSemaphoreWait=%s | manualSleepOffsetMs=%.3f | timelineDiagram=%s | showLatencyMetrics=%s | enableDiagnosticLogging=%s",
-                reflexEnabled, getLatencyBackendMode(), lowLatencyBoost, syncNativeFpsLimit,
+                "[Reflex Config] reflexEnabled=%s | backendMode=%s | frameWarpMode=%s | frameWarpTargetFps=%d | boost=%s | syncFpsLimit=%s | frameStartFpsCap=%s | vrrAutoFpsCap=%s | customFpsLimit=%d | vulkanPresentWait=%s | vulkanSemaphoreWait=%s | manualSleepOffsetMs=%.3f | timelineDiagram=%s | showLatencyMetrics=%s | enableDiagnosticLogging=%s",
+                reflexEnabled, getLatencyBackendMode(), getFrameWarpMode(), frameWarpTargetFps,
+                lowLatencyBoost, syncNativeFpsLimit,
                 frameStartFpsCap, vrrAutoFpsCap, customFpsLimit, vulkanPresentWait, vulkanSemaphoreWait,
                 manualSleepOffsetMs, timelineDiagram, showLatencyMetrics, enableDiagnosticLogging);
     }
@@ -248,9 +343,11 @@ public class ModConfig {
     /** 精简开关摘要: 只含影响调度行为的项, 随逐秒诊断日志输出。 */
     public String toShortLogString() {
         return String.format(Locale.ROOT,
-                "reflex:%s mode:%s boost:%s cap:%s(vrr:%s,custom:%d) pw:%s sem:%s manualOffset:%+.3fms",
+                "reflex:%s mode:%s warp:%s(fps:%d) boost:%s cap:%s(vrr:%s,custom:%d) pw:%s sem:%s manualOffset:%+.3fms",
                 reflexEnabled ? "on" : "off",
                 getLatencyBackendMode().name().toLowerCase(Locale.ROOT),
+                getFrameWarpMode().name().toLowerCase(Locale.ROOT),
+                frameWarpTargetFps,
                 lowLatencyBoost ? "on" : "off",
                 frameStartFpsCap ? "on" : "off",
                 vrrAutoFpsCap ? "on" : "off",

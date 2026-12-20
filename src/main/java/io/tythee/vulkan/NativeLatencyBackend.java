@@ -35,8 +35,21 @@ public interface NativeLatencyBackend {
     /** 同步驱动侧低延迟开关、Boost 与帧率上限。 */
     void updateSleepMode(boolean enabled, boolean boost, int maxFps);
 
+    /** 切片式原生休眠返回值：驱动休眠信号量尚未到达，主线程可先执行输入/Tick 后下轮续等。 */
+    long SLICE_PENDING = Long.MIN_VALUE;
+
     /** 执行原厂帧首休眠，返回实际休眠纳秒数；<0 表示本次未由原厂休眠。 */
     long sleep(long frameId);
+
+    /**
+     * 切片式原厂帧首休眠（供 26.4 1:1 Frame Warp 解耦主循环使用）：
+     * 支持非阻塞驱动信号量（如 NVIDIA {@code vkLatencySleepNV + vkWaitSemaphores}）的后端按
+     * {@code sliceTimeoutNs} 有界等待，超时返回 {@link #SLICE_PENDING} 让主线程刷新键鼠与 20Hz Tick；
+     * 同步阻塞式后端（如 AMD {@code vkAntiLagUpdateAMD}）默认直接执行完整 {@link #sleep(long)}。
+     */
+    default long pollSlicedSleep(long frameId, long sliceTimeoutNs) {
+        return sleep(frameId);
+    }
 
     void markInputSample(long frameId);
 
