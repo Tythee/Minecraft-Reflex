@@ -1,6 +1,6 @@
 package io.tythee.warp;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 

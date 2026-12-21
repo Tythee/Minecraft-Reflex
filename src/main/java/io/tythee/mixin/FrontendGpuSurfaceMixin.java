@@ -1,6 +1,6 @@
 package io.tythee.mixin;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
 import com.mojang.renderpearl.backend.api.GpuSurfaceBackend;
 import com.mojang.renderpearl.frontend.FrontendGpuSurface;
 import io.tythee.warp.FrontendGpuSurfaceAccess;

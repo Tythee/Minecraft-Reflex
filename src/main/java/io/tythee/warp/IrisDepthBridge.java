@@ -1,6 +1,6 @@
 package io.tythee.warp;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import io.tythee.ReflexClient;
 
@@ -68,6 +68,26 @@ public final class IrisDepthBridge {
         } catch (Throwable t) {
             irisPresent = false;
             ReflexClient.LOGGER.warn("[Reflex FrameWarp] Iris 深度反射初始化失败，将按原版深度路径处理: {}", t.toString());
+        }
+    }
+
+    /**
+     * 零分配快检当前是否处于激活的 Iris 光影管线（供超视场手部 FOV 同步等前置决策使用）。
+     */
+    public static boolean isIrisPipelineActive() {
+        ensureInitialized();
+        if (!irisPresent) {
+            return false;
+        }
+        try {
+            Object pm = irisGetPipelineManager.invoke(null);
+            if (pm == null) {
+                return false;
+            }
+            Object pipeline = pipelineManagerGetNullable.invoke(pm);
+            return pipeline != null && irisRenderingPipelineClass.isInstance(pipeline);
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 

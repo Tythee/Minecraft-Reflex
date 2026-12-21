@@ -32,7 +32,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * 若把这段阻塞算进 {@code renderSubmitEnd}，软件调度器的 {@code estSub} 会被虚抬到接近 {@code estGpu}，
  * 导致 {@code sleep = gpuFree - lead <= 0} 形成死锁（软件模式彻底停睡）。</p>
  */
-//? if gte_26_4 {
+//? if gte_26_3 {
 @Mixin(VulkanCommandEncoder.class)
 public abstract class VulkanCommandEncoderMixin implements io.tythee.warp.VulkanSplitSubmitAccess {
 //?} else {
@@ -50,7 +50,7 @@ public abstract class VulkanCommandEncoderMixin {
     @Shadow
     private long currentSubmitIndex;
 
-    //? if gte_26_4 {
+    //? if gte_26_3 {
     @Shadow
     private long completedSubmitIndex;
 
@@ -91,7 +91,7 @@ public abstract class VulkanCommandEncoderMixin {
         ReflexClient.getScheduler().onVulkanCommandSubmitted(this.currentSubmitIndex);
     }
 
-    //? if gte_26_4 {
+    //? if gte_26_3 {
     @Override
     public long reflex$getSubmitSemaphore() {
         return this.submitSemaphore;

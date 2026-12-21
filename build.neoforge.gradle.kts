@@ -91,18 +91,22 @@ tasks {
                 add("VulkanCommandEncoderMixin")
                 add("GlCommandEncoderMixin")
             }
-            if (sc.current.parsed >= "26.4") {
-                add("D3D12GpuSurfaceMixin")
-                add("DebugColumnMixin")
+            if (sc.current.parsed >= "26.3") {
+                add("CameraWarpMixin")
                 add("ClientPacketListenerWarpMixin")
                 add("DeltaTrackerTimerMixin")
                 add("EntityWarpMixin")
                 add("GameRendererWarpMixin")
                 add("GuiRendererWarpMixin")
+                add("ScreenshotWarpMixin")
                 add("VulkanBackendQueueMixin")
                 add("VulkanQueueMixin")
                 add("VulkanQueueSubmissionMixin")
                 add("FrontendGpuSurfaceMixin")
+            }
+            if (sc.current.parsed >= "26.4") {
+                add("D3D12GpuSurfaceMixin")
+                add("DebugColumnMixin")
             }
         }.joinToString(prefix = "[", postfix = "]") { "\"$it\"" }
         inputs.property("mixins_client", clientMixins)

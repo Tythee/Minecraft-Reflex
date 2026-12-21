@@ -91,6 +91,10 @@ public final class VBlankPacer {
         return activeLastFrame;
     }
 
+    public long getLastPeriodNs() {
+        return lastPeriodNs;
+    }
+
     public long getEstSubmitGapNs() {
         return estSubmitGapNs;
     }

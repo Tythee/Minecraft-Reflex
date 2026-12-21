@@ -1,6 +1,6 @@
 package io.tythee.mixin;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
 import io.tythee.warp.FrameWarpController;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.world.entity.Entity;

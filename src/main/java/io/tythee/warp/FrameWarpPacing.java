@@ -1,5 +1,6 @@
 package io.tythee.warp;
 
+import io.tythee.FrameDeadlinePolicy;
 import io.tythee.VBlankPacer;
 import io.tythee.config.ModConfig;
 
@@ -42,7 +43,7 @@ public final class FrameWarpPacing {
         private static final double INITIAL_PARK_OVERSHOOT_NS = 900_000.0;
         private static final long MAX_PARK_OVERSHOOT_SAMPLE_NS = 2_500_000L;
 
-        private static final long BASE_CPU_RECORD_NS = 250_000L;
+        public static final long BASE_CPU_RECORD_NS = 250_000L;
         public static final long MIN_EXTRA_LEAD_NS = 150_000L;
         public static final long INITIAL_EXTRA_LEAD_NS = 350_000L;
         private static final int DECAY_STREAK_REQUIRED = 48;
@@ -200,10 +201,10 @@ public final class FrameWarpPacing {
      * <ul>
      *   <li>当用户指定 {@code configuredTargetFps > 0} 时：
      *       <ul>
-     *         <li>垂直同步开启且开启 VRR 自动安全上限时，受 {@code ReflexScheduler.computeVrrSafeFps(displayHz)} 封顶，
-     *             防止在 FIFO 下顶穿 VRR 区间触发普通 V-Sync 高延迟；</li>
+     *         <li>开启 VRR 自动安全上限时（无论是否开启 V-Sync），统一在重投影输出侧施加
+     *             {@code ReflexScheduler.computeVrrSafeFps(displayHz)} 封顶，确保显示器留在 VRR 低延迟区间；</li>
      *         <li>普通垂直同步开启时，受物理刷新率 {@code displayHz} 封顶；</li>
-     *         <li>垂直同步关闭（IMMEDIATE）时，精确按 {@code configuredTargetFps} 输出；</li>
+     *         <li>垂直同步关闭且未开 VRR 上限时，精确按 {@code configuredTargetFps} 输出；</li>
      *       </ul>
      *   </li>
      *   <li>当 {@code configuredTargetFps == 0}（1:1 仅降延迟）时：返回显示器有效上限作为安全参考周期。</li>
@@ -224,16 +225,14 @@ public final class FrameWarpPacing {
         double displayHz = (displayRefreshHz > 1.0 && Double.isFinite(displayRefreshHz))
                 ? Math.max(20.0, Math.min(1000.0, displayRefreshHz))
                 : 60.0;
-        double ceilingHz = displayHz;
-        if (vsyncMode && vrrAutoCap) {
-            double vrrSafe = io.tythee.ReflexScheduler.computeVrrSafeFps(displayHz);
-            if (vrrSafe > 1.0) {
-                ceilingHz = Math.min(ceilingHz, vrrSafe);
-            }
-        }
+        double vrrSafe = vrrAutoCap ? FrameDeadlinePolicy.computeVrrSafeFps(displayHz) : 0.0;
+        double ceilingHz = (vrrSafe > 1.0) ? Math.min(displayHz, vrrSafe) : displayHz;
         if (configuredTargetFps > 0) {
             double req = Math.max(1.0, Math.min(1000.0, (double) configuredTargetFps));
-            return vsyncMode ? Math.min(req, ceilingHz) : req;
+            if (vsyncMode) {
+                return Math.min(req, ceilingHz);
+            }
+            return (vrrSafe > 1.0) ? Math.min(req, vrrSafe) : req;
         }
         return Math.max(30.0, ceilingHz);
     }
@@ -262,20 +261,71 @@ public final class FrameWarpPacing {
      * </ul>
      */
     public static int computeVBlankStepDivisor(double targetOutputHz, long vblankPeriodNs) {
-        if (vblankPeriodNs <= 0L || targetOutputHz <= 0.0 || !Double.isFinite(targetOutputHz)) {
+        if (targetOutputHz <= 0.0) {
             return 0;
         }
-        double vblankHz = 1_000_000_000.0 / (double) vblankPeriodNs;
-        if (targetOutputHz >= vblankHz - 0.5) {
-            return 1;
+        return FrameDeadlinePolicy.computeConsumerStepDivisor(targetOutputHz, vblankPeriodNs);
+    }
+
+    /**
+     * 按统一的三态物理消费信号传递规则，为异步重投影接收器解析向上游世界渲染暴露的消费信号（纯 Java 8，可无头单测）：
+     * <ul>
+     *   <li><b>多倍异步补帧（{@code multiFrameAsync=true}）</b>：接收器自身消化显示器的 VRR / V-Sync 约束并运行在独立节拍上，
+     *       优先向上游暴露接收器已发布的带相位 {@code FIXED_RATE} 拍点；首帧冷启动尚未产拍时，仅当显示器为带相位固定刷新
+     *       才把 VBlank 提前 {@code preWarpLeadNs} 作为临时拍点，VRR 约束由接收器出口吸收、不透传给世界侧；</li>
+     *   <li><b>1:1 透传模式（{@code multiFrameAsync=false}）</b>：接收器无独立补帧节拍，直接将显示器物理信号透传给世界侧——
+     *       {@code VRR(maxRefreshHz)} 与无相位 {@code FIXED_RATE} 原样透传，带相位 {@code FIXED_RATE}
+     *       提前 {@code preWarpLeadNs} 映射为 {@code pre-warp}，{@code FREE} 原样透传。</li>
+     * </ul>
+     */
+    public static void resolveReceiverUpstreamSignal(
+            long nowNs,
+            boolean multiFrameAsync,
+            FrameDeadlinePolicy.ConsumerSignal displaySignal,
+            FrameDeadlinePolicy.ConsumerSignal publishedReceiverSignal,
+            long preWarpLeadNs,
+            FrameDeadlinePolicy.ConsumerSignal out) {
+        if (out == null) {
+            return;
         }
-        double ratio = vblankHz / targetOutputHz;
-        int k = (int) Math.round(ratio);
-        double tol = Math.min(0.20, 0.02 * k);
-        if (k >= 2 && k <= 1000 && Math.abs(ratio - k) <= tol) {
-            return k;
+        if (multiFrameAsync) {
+            if (publishedReceiverSignal != null && publishedReceiverSignal.isFixedPhaseFreshAt(nowNs)) {
+                out.copyFrom(publishedReceiverSignal);
+                return;
+            }
+            if (displaySignal != null && displaySignal.hasFixedPhase()) {
+                long lead = (preWarpLeadNs > 0L)
+                        ? Math.min(preWarpLeadNs, Math.round(displaySignal.periodNs * 0.70))
+                        : 0L;
+                out.setFixedRate(displaySignal.anchorNs - lead, displaySignal.periodNs, "pre-warp");
+                return;
+            }
+            out.setFree();
+            return;
         }
-        return 0;
+
+        // 1:1 透传模式：按紧邻下游（显示器）的真实物理信号即时映射，热切换 VRR / V-Sync 零滞后
+        if (displaySignal == null || displaySignal.isFree()) {
+            out.setFree();
+            return;
+        }
+        if (displaySignal.isVrr()) {
+            out.copyFrom(displaySignal);
+            return;
+        }
+        if (displaySignal.hasFixedPhase()) {
+            if (publishedReceiverSignal != null && publishedReceiverSignal.isFixedPhaseFreshAt(nowNs)) {
+                out.copyFrom(publishedReceiverSignal);
+                return;
+            }
+            long lead = (preWarpLeadNs > 0L)
+                    ? Math.min(preWarpLeadNs, Math.round(displaySignal.periodNs * 0.70))
+                    : 0L;
+            out.setFixedRate(displaySignal.anchorNs - lead, displaySignal.periodNs, "pre-warp");
+            return;
+        }
+        // 无相位 FIXED_RATE（例如副屏/Linux FIFO）：原样透传给上游，由不直连交换链的世界侧自行按固定频率限速
+        out.copyFrom(displaySignal);
     }
 
     public static long selectNextVBlankTarget(

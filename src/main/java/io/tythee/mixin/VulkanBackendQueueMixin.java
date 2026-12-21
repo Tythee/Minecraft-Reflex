@@ -1,6 +1,6 @@
 package io.tythee.mixin;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
 import com.mojang.renderpearl.backend.vulkan.VulkanBackend;
 import io.tythee.ReflexClient;
 import io.tythee.warp.VulkanDedicatedQueueRegistry;
@@ -13,9 +13,10 @@ import org.lwjgl.vulkan.VkDeviceCreateInfo;
 import org.lwjgl.vulkan.VkDeviceQueueCreateInfo;
 import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkQueueFamilyProperties;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Redirect;
 
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
@@ -31,7 +32,7 @@ import java.nio.IntBuffer;
  */
 @Mixin(VulkanBackend.class)
 public abstract class VulkanBackendQueueMixin {
-    @Redirect(
+    @WrapOperation(
             method = "createDevice(Lcom/mojang/renderpearl/backend/vulkan/init/FeatureSet;Lcom/mojang/renderpearl/backend/vulkan/VulkanPhysicalDevice;)Lorg/lwjgl/vulkan/VkDevice;",
             at = @At(
                     value = "INVOKE",
@@ -42,14 +43,15 @@ public abstract class VulkanBackendQueueMixin {
             VkPhysicalDevice physDev,
             VkDeviceCreateInfo createInfo,
             VkAllocationCallbacks allocator,
-            PointerBuffer pDevice) {
+            PointerBuffer pDevice,
+            Operation<Integer> original) {
         if (physDev == null || createInfo == null || pDevice == null) {
-            return VK12.vkCreateDevice(physDev, createInfo, allocator, pDevice);
+            return original.call(physDev, createInfo, allocator, pDevice);
         }
         VkDeviceQueueCreateInfo.Buffer qcis = createInfo.pQueueCreateInfos();
         int qciCount = createInfo.queueCreateInfoCount();
         if (qcis == null || qciCount <= 0) {
-            return VK12.vkCreateDevice(physDev, createInfo, allocator, pDevice);
+            return original.call(physDev, createInfo, allocator, pDevice);
         }
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -57,7 +59,7 @@ public abstract class VulkanBackendQueueMixin {
             VK10.vkGetPhysicalDeviceQueueFamilyProperties(physDev, pFamilyCount, null);
             int familyCount = pFamilyCount.get(0);
             if (familyCount <= 0) {
-                return VK12.vkCreateDevice(physDev, createInfo, allocator, pDevice);
+                return original.call(physDev, createInfo, allocator, pDevice);
             }
             VkQueueFamilyProperties.Buffer familyProps = VkQueueFamilyProperties.calloc(familyCount, stack);
             VK10.vkGetPhysicalDeviceQueueFamilyProperties(physDev, pFamilyCount, familyProps);
@@ -87,7 +89,7 @@ public abstract class VulkanBackendQueueMixin {
             }
 
             if (targetEntry < 0) {
-                return VK12.vkCreateDevice(physDev, createInfo, allocator, pDevice);
+                return original.call(physDev, createInfo, allocator, pDevice);
             }
 
             VkDeviceQueueCreateInfo qci = qcis.get(targetEntry);
@@ -101,7 +103,7 @@ public abstract class VulkanBackendQueueMixin {
 
             int res;
             try {
-                res = VK12.vkCreateDevice(physDev, createInfo, allocator, pDevice);
+                res = original.call(physDev, createInfo, allocator, pDevice);
             } finally {
                 if (origPriorities != null) {
                     qci.pQueuePriorities(origPriorities);
@@ -119,11 +121,11 @@ public abstract class VulkanBackendQueueMixin {
 
             ReflexClient.LOGGER.warn(
                     "[Reflex FrameWarp] 预留独立重投影队列失败 (VkResult={})，回退共享图形队列", res);
-            return VK12.vkCreateDevice(physDev, createInfo, allocator, pDevice);
+            return original.call(physDev, createInfo, allocator, pDevice);
         } catch (Throwable t) {
             ReflexClient.LOGGER.warn(
                     "[Reflex FrameWarp] 预留独立重投影队列异常 ({})，回退共享图形队列", t.toString());
-            return VK12.vkCreateDevice(physDev, createInfo, allocator, pDevice);
+            return original.call(physDev, createInfo, allocator, pDevice);
         }
     }
 }

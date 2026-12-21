@@ -5,14 +5,20 @@ import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
+//? if gte_26_1 {
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+//?}
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
+//? if !gte_26_1 {
+/*import org.spongepowered.asm.mixin.injection.Redirect;
+*///?}
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(Minecraft.class)
 public abstract class MinecraftClientMixin {
-    //? if gte_26_4 {
+    //? if gte_26_3 {
     @Shadow
     private boolean windowSurfaceNeedsReconfiguring;
 
@@ -150,7 +156,7 @@ public abstract class MinecraftClientMixin {
     )
     private void onFrameStart(CallbackInfo ci) {
         reflex$syncFrameEnvironment();
-        //? if gte_26_4 {
+        //? if gte_26_3 {
         if (io.tythee.warp.FrameWarpController.INSTANCE.onMainLoopStart(
                 (Minecraft) (Object) this,
                 this.windowSurfaceNeedsReconfiguring || this.surfaceIsInvalid)) {
@@ -164,20 +170,21 @@ public abstract class MinecraftClientMixin {
         ReflexClient.getScheduler().startFrame(sleepReturnTime, sleepNs);
     }
 
-    //? if gte_26_4 {
-    @Redirect(
+    //? if gte_26_3 {
+    @WrapOperation(
             method = "runTick",
             at = @At(
                     value = "INVOKE",
                     target = "Lnet/minecraft/client/Minecraft;renderFrame(Z)V"
             )
     )
-    private void reflex$maybeSkipDecoupledRenderFrame(Minecraft instance, boolean renderLevel) {
+    private void reflex$maybeSkipDecoupledRenderFrame(
+            Minecraft instance, boolean renderLevel, Operation<Void> original) {
         if (io.tythee.warp.FrameWarpController.INSTANCE.isSkipRenderThisIteration()) {
             io.tythee.warp.FrameWarpController.INSTANCE.onDecoupledTickOnlyIteration(instance);
             return;
         }
-        instance.renderFrame(renderLevel);
+        original.call(instance, renderLevel);
     }
 
     @Inject(method = "close", at = @At("HEAD"))
@@ -225,8 +232,8 @@ public abstract class MinecraftClientMixin {
         ReflexClient.getScheduler().beforeRenderSubmit();
     }
 
-    //? if gte_26_4 {
-    @Redirect(
+    //? if gte_26_3 {
+    @WrapOperation(
             method = RENDER_FRAME,
             at = @At(
                     value = "INVOKE",
@@ -235,7 +242,11 @@ public abstract class MinecraftClientMixin {
     )
     private com.mojang.renderpearl.api.device.GpuSurface.PresentMode reflex$selectSwapchainPresentMode(
             java.util.Collection<com.mojang.renderpearl.api.device.GpuSurface.PresentMode> supported,
-            boolean enableVsync) {
+            boolean enableVsync,
+            Operation<com.mojang.renderpearl.api.device.GpuSurface.PresentMode> original) {
+        if (io.tythee.config.ModConfig.INSTANCE.getFrameWarpMode() == io.tythee.config.ModConfig.FrameWarpMode.OFF) {
+            return original.call(supported, enableVsync);
+        }
         return io.tythee.warp.FrameWarpController.INSTANCE.selectSwapchainPresentMode(supported, enableVsync);
     }
 
@@ -250,23 +261,24 @@ public abstract class MinecraftClientMixin {
         io.tythee.warp.FrameWarpController.INSTANCE.onBeforeSurfaceConfigure();
     }
 
-    @Redirect(
+    @WrapOperation(
             method = RENDER_FRAME,
             at = @At(
                     value = "INVOKE",
                     target = "Lcom/mojang/renderpearl/api/device/GpuSurface;acquireNextTexture()V"
             )
     )
-    private void reflex$maybeBypassAcquireForAsyncWarp(com.mojang.renderpearl.api.device.GpuSurface surface)
-            throws com.mojang.renderpearl.api.device.SurfaceException {
+    private void reflex$maybeBypassAcquireForAsyncWarp(
+            com.mojang.renderpearl.api.device.GpuSurface surface,
+            Operation<Void> original) {
         if (io.tythee.warp.FrameWarpController.INSTANCE.shouldBypassMainSurfaceAcquire(
                 (Minecraft) (Object) this, surface)) {
             return;
         }
-        surface.acquireNextTexture();
+        original.call(surface);
     }
 
-    @Redirect(
+    @WrapOperation(
             method = RENDER_FRAME,
             at = @At(
                     value = "INVOKE",
@@ -276,11 +288,12 @@ public abstract class MinecraftClientMixin {
     private void reflex$lateWarpBeforeBlit(
             com.mojang.renderpearl.api.device.GpuSurface surface,
             com.mojang.renderpearl.api.commands.CommandEncoder encoder,
-            com.mojang.renderpearl.api.textures.GpuTextureView colorView) {
+            com.mojang.renderpearl.api.textures.GpuTextureView colorView,
+            Operation<Void> original) {
         com.mojang.renderpearl.api.textures.GpuTextureView finalView =
                 io.tythee.warp.FrameWarpController.INSTANCE.onBeforeBlitToSurface(
                         (Minecraft) (Object) this, encoder, colorView);
-        surface.blitFromTexture(encoder, finalView != null ? finalView : colorView);
+        original.call(surface, encoder, finalView != null ? finalView : colorView);
     }
     //?}
 
@@ -295,7 +308,7 @@ public abstract class MinecraftClientMixin {
             )
     )
     private void beforeCommandSubmit(CallbackInfo ci) {
-        //? if gte_26_4 {
+        //? if gte_26_3 {
         io.tythee.warp.FrameWarpController.INSTANCE.onBeforeCommandSubmit((Minecraft) (Object) this);
         //?}
         ReflexClient.getScheduler().beforeCommandSubmit();
@@ -311,7 +324,7 @@ public abstract class MinecraftClientMixin {
     )
     private void afterRenderSubmit(CallbackInfo ci) {
         ReflexClient.getScheduler().afterCommandSubmitFallback();
-        //? if gte_26_4 {
+        //? if gte_26_3 {
         io.tythee.warp.FrameWarpController.INSTANCE.onAfterCommandSubmit((Minecraft) (Object) this);
         //?}
     }
@@ -367,21 +380,21 @@ public abstract class MinecraftClientMixin {
     // 当原厂驱动（minimumIntervalUs / maxFPS）或软件调度器已在帧首接管限帧时，
     // 跳过原版帧尾的 limitDisplayFPS，避免帧首与帧尾两套节拍器相位打架造成额外抖动。
     //? if gte_26_1 {
-    @Redirect(
+    @WrapOperation(
             method = RENDER_FRAME,
             at = @At(
                     value = "INVOKE",
                     target = "Lnet/minecraft/client/FramerateLimiter;limitDisplayFPS(I)V"
             )
     )
-    private void reflex$maybeSkipVanillaFpsLimit(int framerateLimit) {
-        //? if gte_26_4 {
+    private void reflex$maybeSkipVanillaFpsLimit(int framerateLimit, Operation<Void> original) {
+        //? if gte_26_3 {
         if (io.tythee.warp.FrameWarpController.INSTANCE.isDecoupledAsyncActive()) {
             return;
         }
         //?}
         if (!ReflexClient.getScheduler().shouldSkipVanillaFpsLimiter()) {
-            net.minecraft.client.FramerateLimiter.limitDisplayFPS(framerateLimit);
+            original.call(framerateLimit);
         }
     }
     //?} elif gte_1_15 {

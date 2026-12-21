@@ -14,7 +14,7 @@
   "reflex.config.lowLatencyBoost": "NVIDIA Reflex + Boost",
   "reflex.config.lowLatencyBoost.tooltip": "仅在原厂 NVIDIA Reflex 生效时有效：保持 GPU 较高运行频率以进一步降低 CPU 瓶颈场景下的输入延迟（功耗略增）",
 
-  "reflex.config.frameWarpMode": "软件 Frame Warp 重投影 (26.4 Vulkan)",
+  "reflex.config.frameWarpMode": "软件 Frame Warp 重投影 (26.3+ Vulkan)",
   "reflex.config.frameWarpMode.off": "关闭",
   "reflex.config.frameWarpMode.late_3dof": "3DoF 帧尾视角重投影",
   "reflex.config.frameWarpMode.late_6dof": "6DoF 旋转+位移深度重投影",
@@ -22,6 +22,10 @@
 
   "reflex.config.frameWarpTargetFps": "Frame Warp 重投影输出帧数 (0=1:1 仅降延迟)",
   "reflex.config.frameWarpTargetFps.tooltip": "设为 0 表示 1:1 同帧重投影（仅降延迟不补帧，输出帧率严格等于世界帧率）；设为 1~1000（如 120/144/240）则开启异步补帧到指定帧数（开垂直同步时不超过刷新率，开启 VRR 时自动受 VRR 安全上限保护）。原版/精确帧率上限控制世界本体的渲染帧率",
+
+  "reflex.config.frameWarpOverscanPercent": "Frame Warp 超视场渲染 (Overscan)",
+  "reflex.config.frameWarpOverscanPercent.off": "关闭 (0%)",
+  "reflex.config.frameWarpOverscanPercent.tooltip": "在世界渲染阶段按比例额外渲染屏幕外围视野与像素密度（保持中心 1:1 清晰度与原有 FOV），重投影时精准裁切输出，大幅减少快速甩动视角或移动时的屏幕边缘黑边/拉伸伪影。推荐 10%~20%；数值越高边缘余量越大，但会按平方增加世界渲染像素负载",
 
   "reflex.config.syncNativeFpsLimit": "同步游戏帧率上限到原厂驱动",
   "reflex.config.syncNativeFpsLimit.tooltip": "将帧率上限透传给原厂驱动（minimumIntervalUs / maxFPS）并跳过原版帧尾限帧，消除双重锁帧相位打架",

@@ -1,6 +1,6 @@
 package io.tythee.warp;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -15,10 +15,8 @@ import io.tythee.ReflexClient;
 import io.tythee.ReflexScheduler;
 import io.tythee.config.ModConfig;
 import net.minecraft.client.Camera;
-import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
-import net.minecraft.util.Util;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
@@ -65,67 +63,9 @@ public final class FrameWarpController {
     /** 解耦空闲循环相对异步接收器起跑时刻的提前采样窗口（0.50ms），使接收器消费极新鲜位姿且零外推。 */
     private static final long POSE_PRE_WARP_LEAD_NS = 500_000L;
 
-    /**
-     * 纯只读亚毫秒 {@link DeltaTracker} 包装器：仅补回 {@code Util.getMillis()} 截断掉的纳秒余数并严格钳制在
-     * {@code [0, 1]}，不修改原版计时器状态、绝不越界外推，交由原版 {@code Camera#update} 与
-     * {@code extractRenderState} 直接产出零锯齿、兼容所有相机 Mod 的标准相机快照。
-     */
-    private static final class SubMsDeltaTracker implements DeltaTracker {
-        private DeltaTracker delegate;
-        private float cachedPartialNotFrozen;
-        private float cachedPartialIgnoreFreeze;
-
-        void prepare(Minecraft mc) {
-            DeltaTracker base = (mc != null) ? mc.getDeltaTracker() : null;
-            this.delegate = base;
-            if (base == null) {
-                this.cachedPartialNotFrozen = 0.0f;
-                this.cachedPartialIgnoreFreeze = 0.0f;
-                return;
-            }
-            float baseP0 = base.getGameTimeDeltaPartialTick(false);
-            float baseP1 = base.getGameTimeDeltaPartialTick(true);
-            this.cachedPartialNotFrozen = baseP0;
-            this.cachedPartialIgnoreFreeze = baseP1;
-            if (mc.level == null || !(base instanceof DeltaTrackerTimerAccess timer)) {
-                return;
-            }
-            if (timer.reflex$isPaused() || mc.isPaused()) {
-                return;
-            }
-            float mspt = mc.level.tickRateManager().millisecondsPerTick();
-            if (!(mspt >= 1.0f && Float.isFinite(mspt))) {
-                return;
-            }
-            long maxSubMsNs = Math.round((double) mspt * 1_000_000.0);
-            long subMsNs = FrameWarpMath.computeSubMsRemainderNs(Util.getNanos(), timer.reflex$getLastMs(), maxSubMsNs);
-            if (subMsNs <= 0L) {
-                return;
-            }
-            float extraTicks = (float) ((double) subMsNs / ((double) mspt * 1_000_000.0));
-            if (!timer.reflex$isFrozen()) {
-                this.cachedPartialNotFrozen = Math.max(0.0f, Math.min(1.0f, baseP0 + extraTicks));
-            }
-            this.cachedPartialIgnoreFreeze = Math.max(0.0f, Math.min(1.0f, baseP1 + extraTicks));
-        }
-
-        @Override
-        public float getGameTimeDeltaTicks() {
-            return (delegate != null) ? delegate.getGameTimeDeltaTicks() : 0.0f;
-        }
-
-        @Override
-        public float getGameTimeDeltaPartialTick(boolean runsNormally) {
-            return runsNormally ? cachedPartialIgnoreFreeze : cachedPartialNotFrozen;
-        }
-
-        @Override
-        public float getRealtimeDeltaTicks() {
-            return (delegate != null) ? delegate.getRealtimeDeltaTicks() : 0.0f;
-        }
-    }
-
     private final FrameMailbox mailbox = new FrameMailbox();
+    private final OverscanManager overscan = new OverscanManager();
+    private final LivePoseSampler livePoseSampler = new LivePoseSampler();
     private final IrisDepthBridge.IrisDepthSnapshot irisSnapshot = new IrisDepthBridge.IrisDepthSnapshot();
     private SDL_Event.Buffer sdlPeepBuffer = null;
     private final double[] sdlPeepScratch = new double[2];
@@ -138,31 +78,24 @@ public final class FrameWarpController {
     private boolean asyncNativeFrameActive = false;
     private boolean asyncCommittedThisFrame = false;
     private boolean pendingAsyncDeactivateAfterSubmit = false;
+    private boolean screenshotCapturePendingSubmit = false;
     private int activeWriteSlot = -1;
 
-    // 原版相机采样适配器复用缓冲（全部仅主线程读写，零每帧堆分配）
-    private final SubMsDeltaTracker subMsDeltaTracker = new SubMsDeltaTracker();
-    private CameraRenderState scratchCameraState = null;
-    private final PoseStack scratchPoseStack = new PoseStack();
-    private final double[] liveEffPosScratch = new double[3];
-    private final Matrix4f liveEffViewRotScratch = new Matrix4f();
-
     // 世界帧刚体归一缓冲（直接调用原版 bobHurt/bobView，按最终组合 VP 核对以同时兼容原版与 Iris 等将 bob 移入视图矩阵的光影）
+    private final PoseStack scratchPoseStack = new PoseStack();
     private final Matrix4f oldBaseProj = new Matrix4f();
+    private final Matrix4f oldNominalBaseProj = new Matrix4f();
     private final Matrix4f oldExpectedCombinedVP = new Matrix4f();
     private final Matrix4f actualLevelViewRot = new Matrix4f();
     private final Matrix4f actualCombinedVPScratch = new Matrix4f();
     private final Matrix4f oldFoldedViewRot = new Matrix4f();
+    private final Matrix4f nominalProjScratch = new Matrix4f();
+    private final Matrix4f nominalVPScratch = new Matrix4f();
+    private final Matrix4f invNominalVPScratch = new Matrix4f();
     private final double[] oldFoldedCamPos = new double[3];
     private boolean oldPoseFolded = false;
     private boolean actualLevelViewRotCaptured = false;
     private boolean canUseLiveProjThisFrame = false;
-
-    // 显式事件驱动的相机连续性纪元：仅由引擎精确语义（切维度/切世界/切附身实体、传送包/实体硬改坐标）递增，
-    // 绝不做黑盒速度阈值猜测，确保加速药水急停折返与任意高速飞行 Mod 零误杀。
-    private long continuityEpoch = 1L;
-    private WeakReference<Object> trackedLevelRef = null;
-    private WeakReference<Entity> trackedEntityRef = null;
     // 交换链呈现模式切换按配置签名去重：若驱动拒绝或回退所选模式，每组配置仅尝试重建一次，绝不周期循环重建
     private boolean surfaceReconfigAttempted = false;
     private ModConfig.FrameWarpMode lastReconfigWarpMode = null;
@@ -172,6 +105,10 @@ public final class FrameWarpController {
     private boolean lastReconfigHasVBlank = false;
     private GpuSurface.PresentMode lastReconfigDesiredMode = null;
     private final long[] vblankProbeScratch = new long[2];
+    private final io.tythee.FrameDeadlinePolicy.ConsumerSignal rxDisplayProbeSignal =
+            new io.tythee.FrameDeadlinePolicy.ConsumerSignal();
+    private final io.tythee.FrameDeadlinePolicy.ConsumerSignal rxUpstreamSignal =
+            new io.tythee.FrameDeadlinePolicy.ConsumerSignal();
 
     // 每帧捕获状态
     private boolean frameEligible = false;
@@ -188,6 +125,12 @@ public final class FrameWarpController {
 
     private int frameWidth = 0;
     private int frameHeight = 0;
+    private int frameDstWidth = 0;
+    private int frameDstHeight = 0;
+    private int frameMarginX = 0;
+    private int frameMarginY = 0;
+    private int frameOverscanPercent = 0;
+    private boolean frameExactCenterCrop = true;
     private long extractTimestampNs = 0L;
 
     // extract() 时刻相机姿态（同步 DXGI 回退路径另保留实体位移参数）
@@ -219,6 +162,8 @@ public final class FrameWarpController {
     private boolean histIrisActive = false;
     private int histWidth = 0;
     private int histHeight = 0;
+    private int histDstWidth = 0;
+    private int histDstHeight = 0;
     private long histExtractTimestampNs = 0L;
     private long histContinuityEpoch = 0L;
     private double histCamPosX, histCamPosY, histCamPosZ;
@@ -264,15 +209,121 @@ public final class FrameWarpController {
         oldPoseFolded = false;
         actualLevelViewRotCaptured = false;
         canUseLiveProjThisFrame = false;
+        frameDstWidth = 0;
+        frameDstHeight = 0;
+        frameMarginX = 0;
+        frameMarginY = 0;
+        frameOverscanPercent = 0;
+        frameExactCenterCrop = true;
         irisSnapshot.reset();
     }
 
-    private void resetContinuityTracking(boolean bumpEpoch) {
-        if (bumpEpoch) {
-            continuityEpoch++;
+    /**
+     * 帧尾统一收尾清理（同时覆盖异步与同步路径）：清空每帧状态与超视场规划，
+     * 防止绕过 {@code extract()} 的界面切换或第三方 Mod 重绘误沿用上一帧的超视场尺寸。
+     */
+    private void endFrameCleanup() {
+        resetFrameFlags();
+        overscan.clear();
+        activeWriteSlot = -1;
+    }
+
+    public void onBeforeGameRendererUpdate(Minecraft mc, Camera camera) {
+        overscan.beginWorldCameraUpdate(mc, camera, isGameplayEligibleForAsync(mc));
+    }
+
+    public void onAfterGameRendererUpdate() {
+        overscan.endWorldCameraUpdate();
+    }
+
+    public float onCameraCalculateFov(float nominalFovDeg) {
+        return overscan.onCameraCalculateFov(nominalFovDeg);
+    }
+
+    public float getOverscanPerspectiveWidth(float nominalWidth) {
+        return overscan.getPerspectiveWidth(nominalWidth);
+    }
+
+    public float getOverscanPerspectiveHeight(float nominalHeight) {
+        return overscan.getPerspectiveHeight(nominalHeight);
+    }
+
+    public float getOverscanCullFovyRad(float fovyRad) {
+        return overscan.getCullFovyRad(fovyRad);
+    }
+
+    public float getOverscanCullAspect(float nominalAspect) {
+        return overscan.getCullAspect(nominalAspect);
+    }
+
+    public int getDesiredMainTargetWidth(int windowWidth) {
+        return overscan.getDesiredMainTargetWidth(frameEligible, windowWidth);
+    }
+
+    public int getDesiredMainTargetHeight(int windowHeight) {
+        return overscan.getDesiredMainTargetHeight(frameEligible, windowHeight);
+    }
+
+    public float resolveHandHudFovForLevelRender(float nominalHudFovDeg, boolean hasPostEffects) {
+        return overscan.resolveHandHudFovForLevelRender(frameEligible, nominalHudFovDeg, hasPostEffects);
+    }
+
+    /**
+     * 供 {@link io.tythee.mixin.ScreenshotWarpMixin} 在玩家按 F2 截图时调用：
+     * 当 Frame Warp 激活且最近一次重投影合成缓冲有效时，暂停异步接收器排空在途写操作，
+     * 将已裁切、含分层手部与 2D HUD 的完整显示画面拷贝到截图目标返回，做到所见即所得。
+     */
+    public RenderTarget resolveF2ScreenshotTarget(Minecraft mc, RenderTarget vanillaMainTarget) {
+        if (mc == null || vanillaMainTarget == null) {
+            return vanillaMainTarget;
         }
-        trackedLevelRef = null;
-        trackedEntityRef = null;
+        if (ModConfig.INSTANCE.getFrameWarpMode() == ModConfig.FrameWarpMode.OFF) {
+            return vanillaMainTarget;
+        }
+        if (!isGameplayEligibleForAsync(mc)) {
+            return vanillaMainTarget;
+        }
+        if (!VulkanFrameWarpEngine.INSTANCE.hasValidWarpOutput()) {
+            return vanillaMainTarget;
+        }
+        int dispW = mc.getWindow().getWidth();
+        int dispH = mc.getWindow().getHeight();
+        if (dispW <= 0 || dispH <= 0) {
+            return vanillaMainTarget;
+        }
+        VulkanCommandEncoder vce = currentVulkanEncoder();
+        if (vce == null) {
+            return vanillaMainTarget;
+        }
+        // 排空异步接收器：确保 warpOutStorageImage 写完且在本次 CommandEncoder#submit() 完成前不会被覆写
+        if (AsyncWarpReceiver.INSTANCE.isEnabledOrInCycle()) {
+            AsyncWarpReceiver.INSTANCE.pauseAndDrain();
+        }
+        TextureTarget ssTarget = VulkanFrameWarpEngine.INSTANCE.prepareScreenshotTargetFromWarpOut(vce, dispW, dispH);
+        if (ssTarget != null) {
+            screenshotCapturePendingSubmit = true;
+            return ssTarget;
+        }
+        return vanillaMainTarget;
+    }
+
+    /**
+     * 供 {@link io.tythee.mixin.GameRendererWarpMixin} 在单人世界自动缩略图（{@code takeAutoScreenshot}）时调用：
+     * 若本帧开启超视场，将超视场 {@code mainRenderTarget} 中心裁切回名义分辨率，避免缩略图带入广角外圈。
+     */
+    public RenderTarget resolveWorldAutoScreenshotTarget(RenderTarget mainTarget) {
+        if (mainTarget == null || !frameEligible || frameOverscanPercent <= 0
+                || frameDstWidth <= 0 || frameDstHeight <= 0
+                || mainTarget.width != frameWidth || mainTarget.height != frameHeight) {
+            return mainTarget;
+        }
+        VulkanCommandEncoder vce = currentVulkanEncoder();
+        if (vce == null) {
+            return mainTarget;
+        }
+        TextureTarget cropped = VulkanFrameWarpEngine.INSTANCE.prepareScreenshotTargetFromOverscanCrop(
+                vce, mainTarget.getColorTexture(), frameMarginX, frameMarginY, frameDstWidth, frameDstHeight);
+        return (cropped != null) ? cropped : mainTarget;
     }
 
     /** 使同步历史缓存与异步信箱失效（分辨率变更、切世界/菜单、设备重建或关闭 Warp 时调用）。 */
@@ -281,10 +332,12 @@ public final class FrameWarpController {
         histHandMaskCaptured = false;
         histWidth = 0;
         histHeight = 0;
+        histDstWidth = 0;
+        histDstHeight = 0;
         histExtractTimestampNs = 0L;
         histContinuityEpoch = 0L;
         histLevelRef = null;
-        resetContinuityTracking(true);
+        livePoseSampler.resetContinuityTracking(true);
         mailbox.invalidateAll();
     }
 
@@ -352,8 +405,9 @@ public final class FrameWarpController {
         pendingAsyncDeactivateAfterSubmit = false;
         activeWriteSlot = -1;
         ReflexClient.getScheduler().resetDecoupledWaitState();
+        overscan.clear();
         if (clearMailbox) {
-            resetContinuityTracking(true);
+            livePoseSampler.resetContinuityTracking(true);
             mailbox.invalidateAll();
         } else {
             mailbox.abortWriteSlot();
@@ -489,6 +543,11 @@ public final class FrameWarpController {
             if (decoupledAsyncActive || AsyncWarpReceiver.INSTANCE.isEnabled()) {
                 deactivateAsyncReceiver(true);
             }
+            if (VulkanFrameWarpEngine.INSTANCE.hasResolutionResources()) {
+                invalidateHistory();
+                endFrameCleanup();
+                VulkanFrameWarpEngine.INSTANCE.releaseResolutionResources();
+            }
             return false;
         }
 
@@ -528,8 +587,10 @@ public final class FrameWarpController {
 
         decoupledAsyncActive = true;
 
-        // 首帧（或刚重建资源后信箱为空）：立即执行一次异步世界渲染填充信箱
-        if (mailbox.getLatestSubmittedFrameSeq() == 0L || !VulkanFrameWarpEngine.INSTANCE.isReadyForAsync()) {
+        // 首帧、刚重建资源信箱为空或上一轮 F2 截图等待提交：立即执行一次异步世界渲染以触发 CommandEncoder#submit()
+        if (screenshotCapturePendingSubmit
+                || mailbox.getLatestSubmittedFrameSeq() == 0L
+                || !VulkanFrameWarpEngine.INSTANCE.isReadyForAsync()) {
             sched.resetDecoupledWaitState();
             asyncRenderFrameActive = true;
             asyncNativeFrameActive = !multiFrameAsync && io.tythee.NativeLatencyBridge.isNativeSchedulingActive();
@@ -571,14 +632,19 @@ public final class FrameWarpController {
         }
 
         boolean vsyncActive = vanillaVsync || vkSurf.reflex$isFifoPresentMode();
-        long rxBeatNs = AsyncWarpReceiver.INSTANCE.getPublishedBeatNs();
-        long rxPeriodNs = AsyncWarpReceiver.INSTANCE.getPublishedPeriodNs();
-        boolean rxBeatIsVBlank = AsyncWarpReceiver.INSTANCE.isPublishedBeatVBlank();
-        long rxWarpLeadNs = AsyncWarpReceiver.INSTANCE.getPublishedVBlankLeadNs();
+        boolean windowIconified = mc.getWindow() != null && mc.getWindow().isIconified();
+        AsyncWarpReceiver.INSTANCE.resolveUpstreamSignal(
+                System.nanoTime(),
+                multiFrameAsync,
+                vsyncActive,
+                ModConfig.INSTANCE.isVrrAutoFpsCap(),
+                windowIconified,
+                vblankProbeScratch,
+                rxDisplayProbeSignal,
+                rxUpstreamSignal);
 
         if (sched.pollDecoupledFrameWake(
-                maxWaitSliceNs, inFlightFrames, earliestInFlightSub,
-                vsyncActive, rxBeatNs, rxPeriodNs, rxBeatIsVBlank, rxWarpLeadNs)) {
+                maxWaitSliceNs, inFlightFrames, earliestInFlightSub, rxUpstreamSignal)) {
             asyncRenderFrameActive = true;
             asyncNativeFrameActive = false;
             return true;
@@ -619,7 +685,8 @@ public final class FrameWarpController {
                 long targetSampleNs = nextWarpStartNs - POSE_PRE_WARP_LEAD_NS;
                 long toSampleNs = targetSampleNs - nowNs;
                 if (toSampleNs <= 250_000L) {
-                    long rxPeriodNs = AsyncWarpReceiver.INSTANCE.getPublishedPeriodNs();
+                    io.tythee.FrameDeadlinePolicy.ConsumerSignal rxSig = AsyncWarpReceiver.INSTANCE.getPublishedConsumerSignal();
+                    long rxPeriodNs = (rxSig != null && rxSig.isFixedRate()) ? rxSig.periodNs : 0L;
                     if (rxPeriodNs > 0L) {
                         toSampleNs += rxPeriodNs;
                     }
@@ -632,111 +699,12 @@ public final class FrameWarpController {
         return sliceNs;
     }
 
-    /**
-     * 更新相机空间归属连续性：仅在维度/世界或相机附着实体发生真实切换时递增 {@code continuityEpoch}，
-     * 不做任何基于位移或速度阈值的黑盒猜测。
-     */
-    private void updateCameraDomainContinuity(Minecraft mc, Camera cam) {
-        Object curLevel = (mc != null) ? mc.level : null;
-        Entity camEntity = (cam != null) ? cam.entity() : ((mc != null) ? mc.player : null);
-
-        Object prevLevel = (trackedLevelRef != null) ? trackedLevelRef.get() : null;
-        Entity prevEntity = (trackedEntityRef != null) ? trackedEntityRef.get() : null;
-        if (curLevel == null || curLevel != prevLevel || camEntity != prevEntity) {
-            resetContinuityTracking(prevLevel != null || prevEntity != null);
-            trackedLevelRef = (curLevel != null) ? new WeakReference<>(curLevel) : null;
-            trackedEntityRef = (camEntity != null) ? new WeakReference<>(camEntity) : null;
-        }
-    }
-
-    /**
-     * 上游 MC 精确传送事件入口（由 {@code ClientPacketListener} 硬传送包或 {@code Entity#snapTo/absSnapTo/teleportSetPosition} 触发）：
-     * 仅当被硬改坐标的实体就是当前相机实体或其承载载具时递增 {@code continuityEpoch}，
-     * 正常速度积分移动（无论疾跑、高等级加速药水急停折返或高速飞行 Mod）永不触发。
-     */
     public void onClientEntityHardTeleport(Entity target) {
-        if (target == null) {
-            return;
-        }
-        Minecraft mc = Minecraft.getInstance();
-        if (mc == null || !mc.isSameThread() || mc.level == null) {
-            return;
-        }
-        Entity camEntity = null;
-        if (mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null) {
-            camEntity = mc.gameRenderer.mainCamera().entity();
-        }
-        if (camEntity == null) {
-            camEntity = mc.player;
-        }
-        if (camEntity == null) {
-            return;
-        }
-        if (target == camEntity || target.hasIndirectPassenger(camEntity)) {
-            continuityEpoch++;
-        }
+        livePoseSampler.onClientEntityHardTeleport(target);
     }
 
-    /**
-     * 主线程统一原版相机采样适配器：
-     * 通过只读亚毫秒 {@link SubMsDeltaTracker} 直接调用原版 {@code Camera#update}、{@code Camera#extractRenderState}
-     * 与 {@code GameRenderer#bobHurt/bobView}，并将得到的局部相机变换刚体归一为标准
-     * {@code (effCamPos, effViewRot, pureProj)} 发布至 {@link FrameMailbox}。
-     */
     private FrameMailbox.LiveCameraPose sampleAndPublishLivePose(Minecraft mc, boolean notifyReceiverIfChanged) {
-        if (mc == null || mc.level == null || mc.gameRenderer == null) {
-            return null;
-        }
-        Camera cam = mc.gameRenderer.mainCamera();
-        if (cam == null) {
-            return null;
-        }
-        subMsDeltaTracker.prepare(mc);
-        cam.update(subMsDeltaTracker);
-        if (!cam.isInitialized() || cam.isDetached() || cam.isPanoramicMode()) {
-            return null;
-        }
-        if (scratchCameraState == null) {
-            scratchCameraState = new CameraRenderState();
-        }
-        cam.extractRenderState(scratchCameraState, subMsDeltaTracker);
-        Vec3 pos = (scratchCameraState.pos != null) ? scratchCameraState.pos : cam.position();
-        if (pos == null) {
-            return null;
-        }
-
-        updateCameraDomainContinuity(mc, cam);
-
-        scratchPoseStack.setIdentity();
-        boolean applyBobView = mc.options != null && Boolean.TRUE.equals(mc.options.bobView().get());
-        if (mc.gameRenderer instanceof GameRendererWarpAccess grAccess) {
-            grAccess.reflex$applyCameraPoseEffects(scratchCameraState, scratchPoseStack, applyBobView);
-        }
-        boolean folded = FrameWarpMath.foldLocalViewPose(
-                pos.x, pos.y, pos.z,
-                scratchCameraState.viewRotationMatrix,
-                scratchPoseStack.last().pose(),
-                liveEffPosScratch,
-                liveEffViewRotScratch);
-        double pubX = folded ? liveEffPosScratch[0] : pos.x;
-        double pubY = folded ? liveEffPosScratch[1] : pos.y;
-        double pubZ = folded ? liveEffPosScratch[2] : pos.z;
-        Matrix4fc pubViewRot = folded ? liveEffViewRotScratch : scratchCameraState.viewRotationMatrix;
-
-        FrameMailbox.LiveCameraPose prevPose = mailbox.getLivePose();
-        FrameMailbox.LiveCameraPose curPose = mailbox.publishLivePose(
-                pubX, pubY, pubZ,
-                pos.x, pos.y, pos.z,
-                scratchCameraState.yRot, scratchCameraState.xRot,
-                pubViewRot,
-                scratchCameraState.viewRotationMatrix,
-                scratchCameraState.projectionMatrix,
-                mc.level,
-                continuityEpoch);
-        if (notifyReceiverIfChanged && !curPose.isEquivalentTo(prevPose)) {
-            AsyncWarpReceiver.INSTANCE.notifyWorkAvailable();
-        }
-        return curPose;
+        return livePoseSampler.sampleAndPublish(mc, mailbox, notifyReceiverIfChanged);
     }
 
     /**
@@ -791,10 +759,14 @@ public final class FrameWarpController {
     /**
      * 在 {@code GameRenderer#extract} 入口清空每帧标志，避免主菜单/窗口最小化等跳过渲染时残留上一帧状态。
      */
-    public void onBeginExtract() {
+    public void onBeginExtract(boolean renderLevel) {
         resetFrameFlags();
         activeWriteSlot = -1;
+        if (!renderLevel) {
+            overscan.clear();
+        }
         if (ModConfig.INSTANCE.getFrameWarpMode() == ModConfig.FrameWarpMode.OFF) {
+            overscan.clear();
             invalidateHistory();
             FrameWarpState.INSTANCE.recordBypass("off");
         }
@@ -808,39 +780,53 @@ public final class FrameWarpController {
 
         ModConfig.FrameWarpMode cfgMode = ModConfig.INSTANCE.getFrameWarpMode();
         if (cfgMode == ModConfig.FrameWarpMode.OFF) {
+            overscan.abortAndRestoreProjection(state);
             invalidateHistory();
             FrameWarpState.INSTANCE.recordBypass("off");
             return;
         }
         if (!VulkanFrameWarpEngine.INSTANCE.isAvailable()) {
+            overscan.abortAndRestoreProjection(state);
             invalidateHistory();
             FrameWarpState.INSTANCE.recordBypass("no-vulkan");
             return;
         }
         if (mc == null || camera == null || state == null || mc.level == null || mc.player == null) {
+            overscan.abortAndRestoreProjection(state);
             invalidateHistory();
             FrameWarpState.INSTANCE.recordBypass("no-world");
             return;
         }
         if (mc.isPaused() || mc.gui.screen() != null || mc.gui.overlay() != null) {
+            overscan.abortAndRestoreProjection(state);
             invalidateHistory();
             FrameWarpState.INSTANCE.recordBypass("gui-open");
             return;
         }
         if (!mc.isWindowActive() || !mc.mouseHandler.isMouseGrabbed()) {
+            overscan.abortAndRestoreProjection(state);
             invalidateHistory();
             FrameWarpState.INSTANCE.recordBypass("ungrabbed");
             return;
         }
         if (mc.options.smoothCamera) {
+            overscan.abortAndRestoreProjection(state);
             invalidateHistory();
             FrameWarpState.INSTANCE.recordBypass("smooth-cam");
             return;
         }
         if (!state.initialized || !state.isFirstPerson || state.isPanoramicMode || camera.isDetached()) {
+            overscan.abortAndRestoreProjection(state);
             invalidateHistory();
             FrameWarpState.INSTANCE.recordBypass("non-fpv");
             return;
+        }
+
+        // 核对超视场布局与当前窗口尺寸是否一致；若期间发生缩放则安全退回无超视场并恢复名义投影
+        int curWinW = mc.getWindow().getWidth();
+        int curWinH = mc.getWindow().getHeight();
+        if (overscan.isPlanned() && (curWinW != overscan.getDisplayW() || curWinH != overscan.getDisplayH())) {
+            overscan.abortAndRestoreProjection(state);
         }
 
         frameEligible = true;
@@ -851,6 +837,23 @@ public final class FrameWarpController {
         oldViewRot.set(state.viewRotationMatrix);
         capturedProj.set(state.projectionMatrix);
         oldBaseProj.set(state.projectionMatrix);
+        if (overscan.isPlanned()) {
+            overscan.unscaleProjection(oldBaseProj, oldNominalBaseProj);
+            frameDstWidth = overscan.getDisplayW();
+            frameDstHeight = overscan.getDisplayH();
+            frameMarginX = overscan.getMarginX();
+            frameMarginY = overscan.getMarginY();
+            frameOverscanPercent = overscan.getPlannedPercent();
+            frameExactCenterCrop = overscan.isExactCenterCrop();
+        } else {
+            oldNominalBaseProj.set(oldBaseProj);
+            frameDstWidth = curWinW;
+            frameDstHeight = curWinH;
+            frameMarginX = 0;
+            frameMarginY = 0;
+            frameOverscanPercent = 0;
+            frameExactCenterCrop = true;
+        }
         oldPoseFolded = false;
         actualLevelViewRotCaptured = false;
         canUseLiveProjThisFrame = false;
@@ -861,8 +864,8 @@ public final class FrameWarpController {
             curCamPosY = camPos.y;
             curCamPosZ = camPos.z;
             curCamPosValid = true;
-            updateCameraDomainContinuity(mc, camera);
-            curContinuityEpoch = continuityEpoch;
+            livePoseSampler.updateCameraDomainContinuity(mc, camera);
+            curContinuityEpoch = livePoseSampler.getContinuityEpoch();
         }
 
         if (asyncRenderFrameActive) {
@@ -881,7 +884,7 @@ public final class FrameWarpController {
                         poseMat,
                         oldFoldedCamPos,
                         oldFoldedViewRot);
-                // 冷启动尚无 livePose 时先种子发布；常态下不以 1ms 截断的 extract 坐标倒退覆盖亚毫秒 livePose
+                // 冷启动尚无 livePose 时先种子发布名义投影位姿；常态下不以 1ms 截断的 extract 坐标倒退覆盖亚毫秒 livePose
                 if (mailbox.getLivePose() == null) {
                     double pubX = oldPoseFolded ? oldFoldedCamPos[0] : curCamPosX;
                     double pubY = oldPoseFolded ? oldFoldedCamPos[1] : curCamPosY;
@@ -893,15 +896,16 @@ public final class FrameWarpController {
                             oldYRot, oldXRot,
                             pubRot,
                             oldViewRot,
-                            oldPoseFolded ? oldBaseProj : null,
+                            oldPoseFolded ? oldNominalBaseProj : null,
                             mc.level,
-                            continuityEpoch);
+                            livePoseSampler.getContinuityEpoch());
                 }
             }
             VulkanCommandEncoder vce = currentVulkanEncoder();
             long completed = (vce instanceof VulkanSplitSubmitAccess s) ? s.reflex$queryCompletedSubmitIndex() : 0L;
             activeWriteSlot = mailbox.acquireWriteSlot(completed);
             if (activeWriteSlot < 0) {
+                overscan.abortAndRestoreProjection(state);
                 frameEligible = false;
                 return;
             }
@@ -977,7 +981,19 @@ public final class FrameWarpController {
         }
         int w = mainTarget.width;
         int h = mainTarget.height;
-        if (!VulkanFrameWarpEngine.INSTANCE.ensureReady(vce, w, h)) {
+        int dstW = (overscan.isPlanned() && w == overscan.getWorldW() && h == overscan.getWorldH() && frameDstWidth > 0)
+                ? frameDstWidth : w;
+        int dstH = (overscan.isPlanned() && w == overscan.getWorldW() && h == overscan.getWorldH() && frameDstHeight > 0)
+                ? frameDstHeight : h;
+        if (dstW == w && dstH == h) {
+            frameDstWidth = w;
+            frameDstHeight = h;
+            frameMarginX = 0;
+            frameMarginY = 0;
+            frameOverscanPercent = 0;
+            frameExactCenterCrop = true;
+        }
+        if (!VulkanFrameWarpEngine.INSTANCE.ensureReady(vce, w, h, dstW, dstH)) {
             frameEligible = false;
             return;
         }
@@ -1031,7 +1047,7 @@ public final class FrameWarpController {
         if (mainTarget.width != frameWidth || mainTarget.height != frameHeight) {
             return;
         }
-        TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getOrCreateHudTarget(frameWidth, frameHeight);
+        TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getOrCreateHudTarget(frameDstWidth, frameDstHeight);
         if (hud != null && hud.getColorTexture() != null && hud.getDepthTexture() != null
                 && !hud.getColorTexture().isClosed() && !hud.getDepthTexture().isClosed()) {
             CommandEncoder enc = RenderSystem.getDevice().createCommandEncoder();
@@ -1118,7 +1134,7 @@ public final class FrameWarpController {
         }
         colorCaptured = true;
 
-        TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getOrCreateHudTarget(frameWidth, frameHeight);
+        TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getOrCreateHudTarget(frameDstWidth, frameDstHeight);
         if (hud != null && hud.getColorTexture() != null && hud.getDepthTexture() != null) {
             CommandEncoder enc = RenderSystem.getDevice().createCommandEncoder();
             if (handLayeredThisFrame) {
@@ -1134,6 +1150,39 @@ public final class FrameWarpController {
         }
     }
 
+    /**
+     * 当本帧已启用超视场且中途退回原版绘制/上屏路径（例如 {@code gui-blur}）时，
+     * 将 {@code mainRenderTarget} 恢复为名义显示尺寸并用已快照的世界颜色中心裁切回填，
+     * 确保后续原版手部叠合、模糊 GUI 与 {@code VulkanGpuSurface#blitFromTexture} 保持严格 1:1 居中对齐。
+     */
+    private void restoreOverscanMainTargetForVanillaFallback(RenderTarget mainTarget) {
+        if (mainTarget == null || !colorCaptured || frameOverscanPercent <= 0
+                || frameDstWidth <= 0 || frameDstHeight <= 0
+                || (mainTarget.width == frameDstWidth && mainTarget.height == frameDstHeight)) {
+            return;
+        }
+        VulkanCommandEncoder vce = currentVulkanEncoder();
+        if (vce == null) {
+            return;
+        }
+        try {
+            int slot = asyncRenderFrameActive ? activeWriteSlot : -1;
+            mainTarget.resize(frameDstWidth, frameDstHeight);
+            GpuTexture resizedColor = mainTarget.getColorTexture();
+            if (resizedColor != null && !resizedColor.isClosed()) {
+                VulkanFrameWarpEngine.INSTANCE.recordCropSlotColorToTexture(
+                        vce, slot, frameMarginX, frameMarginY, frameDstWidth, frameDstHeight, resizedColor);
+            }
+            frameWidth = frameDstWidth;
+            frameHeight = frameDstHeight;
+            frameMarginX = 0;
+            frameMarginY = 0;
+            frameOverscanPercent = 0;
+            overscan.clear();
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void restoreHandLayerToTargetIfNeeded(RenderTarget mainTarget) {
         if (!handLayeredThisFrame) {
             return;
@@ -1146,7 +1195,11 @@ public final class FrameWarpController {
         TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getHudTarget();
         if (hud != null && hud.getColorTextureView() != null && !hud.getColorTextureView().isClosed()) {
             try {
+                //? if gte_26_4 {
                 hud.blitAndBlendToTexture(mainTarget.getColorTextureView());
+                //?} else {
+                /*hud.blitAndBlendToTexture(mainTarget.getColorTextureView(), null);*/
+                //?}
             } catch (Throwable ignored) {
             }
         }
@@ -1160,7 +1213,9 @@ public final class FrameWarpController {
             return vanillaMainTarget;
         }
         if (hasBlurDraws) {
-            // 出现菜单背景模糊等需要读取底层世界的 GUI 时，若已分层手部先将其合成回主缓冲，再安全退回原版路径
+            // 出现菜单背景模糊等需要读取底层世界的 GUI 时：
+            // 若当前处于超视场，先将主缓冲缩回名义分辨率并从世界快照中心裁切还原，避免原版菜单/手部/blitFromTexture 错位
+            restoreOverscanMainTargetForVanillaFallback(vanillaMainTarget);
             restoreHandLayerToTargetIfNeeded(vanillaMainTarget);
             hudRedirectActive = false;
             hudDrawnThisFrame = false;
@@ -1209,7 +1264,15 @@ public final class FrameWarpController {
         VulkanSplitSubmitAccess split = (vce instanceof VulkanSplitSubmitAccess s) ? s : null;
         if (frameEligible && depthCaptured && colorCaptured && curCamPosValid
                 && activeWriteSlot >= 0 && split != null && mc != null) {
-            Matrix4fc slotProj = canUseLiveProjThisFrame ? oldBaseProj : capturedProj;
+            Matrix4fc slotOldProj = canUseLiveProjThisFrame ? oldBaseProj : capturedProj;
+            Matrix4fc slotNominalProj;
+            if (canUseLiveProjThisFrame) {
+                slotNominalProj = oldNominalBaseProj;
+            } else if (frameOverscanPercent > 0) {
+                slotNominalProj = overscan.unscaleProjection(capturedProj, nominalProjScratch);
+            } else {
+                slotNominalProj = capturedProj;
+            }
             Matrix4fc slotViewRot = canUseLiveProjThisFrame
                     ? oldFoldedViewRot
                     : (actualLevelViewRotCaptured ? actualLevelViewRot : oldViewRot);
@@ -1217,8 +1280,16 @@ public final class FrameWarpController {
             double slotCamY = canUseLiveProjThisFrame ? oldFoldedCamPos[1] : curCamPosY;
             double slotCamZ = canUseLiveProjThisFrame ? oldFoldedCamPos[2] : curCamPosZ;
             boolean matOk = FrameWarpMath.computeWarpMatrices(
-                    slotProj, slotViewRot, slotViewRot,
+                    slotOldProj, slotViewRot, slotViewRot,
                     oldVP, invOldVP, newVP, invNewVP);
+            if (matOk && frameOverscanPercent > 0) {
+                nominalVPScratch.set(slotNominalProj).mul(slotViewRot);
+                invNominalVPScratch.set(nominalVPScratch).invert();
+                matOk = Float.isFinite(invNominalVPScratch.m00()) && Float.isFinite(invNominalVPScratch.m33());
+            } else if (matOk) {
+                nominalVPScratch.set(oldVP);
+                invNominalVPScratch.set(invOldVP);
+            }
             if (matOk) {
                 long submitIdx = split.reflex$getCurrentSubmitIndex();
                 long reflexFrameId = asyncNativeFrameActive ? ReflexClient.getScheduler().getCurrentFrameId() : 0L;
@@ -1226,9 +1297,15 @@ public final class FrameWarpController {
                         reflexFrameId,
                         submitIdx,
                         extractTimestampNs,
-                        continuityEpoch,
+                        livePoseSampler.getContinuityEpoch(),
                         frameWidth,
                         frameHeight,
+                        frameDstWidth,
+                        frameDstHeight,
+                        frameMarginX,
+                        frameMarginY,
+                        frameOverscanPercent,
+                        frameExactCenterCrop,
                         mode6DoF,
                         hudDrawnThisFrame,
                         handMaskCaptured,
@@ -1237,10 +1314,12 @@ public final class FrameWarpController {
                         canUseLiveProjThisFrame,
                         slotCamX, slotCamY, slotCamZ,
                         oldYRot, oldXRot,
-                        slotProj,
+                        slotNominalProj,
                         slotViewRot,
                         oldVP,
                         invOldVP,
+                        nominalVPScratch,
+                        invNominalVPScratch,
                         mc.level);
                 if (committed != null) {
                     asyncCommittedThisFrame = true;
@@ -1250,18 +1329,21 @@ public final class FrameWarpController {
         if (!asyncCommittedThisFrame) {
             mailbox.abortWriteSlot();
         }
-        activeWriteSlot = -1;
-        frameEligible = false;
-        hudDrawnThisFrame = false;
-        handLayeredThisFrame = false;
+        endFrameCleanup();
     }
 
     /**
-     * 在 {@code Minecraft#renderFrame} 调用 {@code CommandEncoder#submit()} 之后触发（解耦异步路径）：
-     * 唤醒独立异步接收器线程，并替被跳过的原版 {@code present()} 闭合 {@link ReflexScheduler#endFrameForAsyncWarp}。
+     * 在 {@code Minecraft#renderFrame} 调用 {@code CommandEncoder#submit()} 之后触发：
+     * <ul>
+     *   <li>统一清零所有每帧状态与超视场规划，杜绝残留到非 Warp 帧或跨界面重绘；</li>
+     *   <li>解耦异步路径下唤醒独立异步接收器线程，并替被跳过的原版 {@code present()} 闭合 {@link ReflexScheduler#endFrameForAsyncWarp}。</li>
+     * </ul>
      */
     public void onAfterCommandSubmit(Minecraft mc) {
+        boolean screenshotSubmitted = screenshotCapturePendingSubmit;
+        screenshotCapturePendingSubmit = false;
         if (!asyncRenderFrameActive) {
+            endFrameCleanup();
             return;
         }
         boolean committed = asyncCommittedThisFrame;
@@ -1271,6 +1353,7 @@ public final class FrameWarpController {
         pendingAsyncDeactivateAfterSubmit = false;
         asyncRenderFrameActive = false;
         asyncNativeFrameActive = false;
+        endFrameCleanup();
 
         long now = System.nanoTime();
         // 解耦路径下主线程未调用 windowSurface.present()，在此精确闭合 ReflexScheduler 的帧统计；
@@ -1281,7 +1364,7 @@ public final class FrameWarpController {
             deactivateAsyncReceiver(false);
             return;
         }
-        if (committed) {
+        if (committed || screenshotSubmitted) {
             // 世界渲染帧提交完毕后（GameRenderer 已不再使用 mainCamera），经统一原版亚毫秒适配器刷新一次实时位姿，
             // 保证 1:1 模式与高世界帧率下 livePose 同样保持亚毫秒精度与连续性。
             try {
@@ -1364,6 +1447,7 @@ public final class FrameWarpController {
 
         float dPosBlocks = 0.0f;
         deltaPosOldMinusNew.set(0.0f, 0.0f, 0.0f);
+        long curEpoch = livePoseSampler.getContinuityEpoch();
         if (mode6DoF && translationAllowed) {
             dPosBlocks = FrameWarpMath.computeInterpolatedCameraDeltaOldMinusNew(
                     prevEntityX, prevEntityY, prevEntityZ,
@@ -1373,20 +1457,27 @@ public final class FrameWarpController {
                     elapsedMs,
                     msPerTick,
                     curContinuityEpoch,
-                    continuityEpoch,
+                    curEpoch,
                     deltaPosOldMinusNew);
         }
 
-        boolean isIdentity = FrameWarpMath.isNegligibleDelta(dYawDeg, appliedPitchDelta, dPosBlocks);
-        if (isIdentity) {
+        boolean negligibleDelta = FrameWarpMath.isNegligibleDelta(dYawDeg, appliedPitchDelta, dPosBlocks);
+        boolean isIdentity = frameExactCenterCrop && negligibleDelta;
+        if (negligibleDelta) {
             newViewRot.set(oldViewRot);
         } else {
             FrameWarpMath.buildViewRotationMatrix(newYRot, newXRot, newViewRot);
         }
 
-        boolean matOk = FrameWarpMath.computeWarpMatrices(
-                capturedProj, oldViewRot, newViewRot,
-                oldVP, invOldVP, newVP, invNewVP);
+        Matrix4fc targetProj = (frameOverscanPercent > 0)
+                ? overscan.unscaleProjection(capturedProj, nominalProjScratch)
+                : capturedProj;
+        oldVP.set(capturedProj).mul(oldViewRot);
+        newVP.set(targetProj).mul(newViewRot);
+        invOldVP.set(oldVP).invert();
+        invNewVP.set(newVP).invert();
+        boolean matOk = Float.isFinite(invOldVP.m00()) && Float.isFinite(invNewVP.m00())
+                && Float.isFinite(invOldVP.m33()) && Float.isFinite(invNewVP.m33());
         if (!matOk) {
             isIdentity = true;
             oldVP.identity();
@@ -1400,10 +1491,11 @@ public final class FrameWarpController {
         histDeltaPosOldMinusNew.zero();
         if (!isIdentity && matOk && historyValid
                 && histWidth == frameWidth && histHeight == frameHeight
+                && histDstWidth == frameDstWidth && histDstHeight == frameDstHeight
                 && histIrisActive == irisActiveThisFrame
                 && curCamPosValid
                 && histContinuityEpoch == curContinuityEpoch
-                && curContinuityEpoch == continuityEpoch
+                && curContinuityEpoch == curEpoch
                 && (warpStartNs - histExtractTimestampNs) <= HISTORY_MAX_AGE_NS
                 && histLevelRef != null && histLevelRef.get() == mc.level) {
             useHistory = FrameWarpMath.computeContinuousHistoryDeltaOldMinusNew(
@@ -1411,7 +1503,7 @@ public final class FrameWarpController {
                     curCamPosX, curCamPosY, curCamPosZ,
                     deltaPosOldMinusNew,
                     histContinuityEpoch,
-                    continuityEpoch,
+                    curEpoch,
                     histDeltaPosOldMinusNew);
         }
 
@@ -1430,6 +1522,8 @@ public final class FrameWarpController {
                 handMaskCaptured,
                 useHistory,
                 histHandMaskCaptured,
+                frameMarginX,
+                frameMarginY,
                 invOldVP,
                 newVP,
                 invNewVP,
@@ -1454,6 +1548,8 @@ public final class FrameWarpController {
             histIrisActive = irisActiveThisFrame;
             histWidth = frameWidth;
             histHeight = frameHeight;
+            histDstWidth = frameDstWidth;
+            histDstHeight = frameDstHeight;
             histExtractTimestampNs = extractTimestampNs;
             histContinuityEpoch = curContinuityEpoch;
             histLevelRef = new WeakReference<>(mc.level);
@@ -1470,6 +1566,7 @@ public final class FrameWarpController {
                 hasHud,
                 useHistory,
                 handLayeredThisFrame,
+                frameOverscanPercent,
                 dYawDeg,
                 appliedPitchDelta,
                 dPosBlocks,
@@ -1477,9 +1574,7 @@ public final class FrameWarpController {
                 recordMs,
                 elapsedMs);
 
-        frameEligible = false;
-        hudDrawnThisFrame = false;
-        handLayeredThisFrame = false;
+        endFrameCleanup();
         return warpedView;
     }
 
@@ -1487,6 +1582,7 @@ public final class FrameWarpController {
     public void releaseResources() {
         deactivateAsyncReceiver(true);
         invalidateHistory();
+        endFrameCleanup();
         if (sdlPeepBuffer != null) {
             try {
                 sdlPeepBuffer.free();
@@ -1497,20 +1593,45 @@ public final class FrameWarpController {
     }
 
     private GpuTextureView fallbackRestoreHudIfNeeded(GpuTextureView originalView) {
-        if (hudDrawnThisFrame && originalView != null && !originalView.isClosed()) {
+        GpuTextureView targetView = originalView;
+        // 超视场帧中途退回同步上屏：先将超视场画面中心裁切到名义显示分辨率，避免 VulkanGpuSurface#blitFromTexture 截取左上角偏位
+        if (originalView != null && !originalView.isClosed()
+                && frameOverscanPercent > 0 && frameDstWidth > 0 && frameDstHeight > 0
+                && originalView.getWidth(0) > frameDstWidth) {
+            VulkanCommandEncoder vce = currentVulkanEncoder();
+            if (vce != null) {
+                GpuTextureView cropped = null;
+                if (colorCaptured) {
+                    cropped = VulkanFrameWarpEngine.INSTANCE.recordFallbackCenterCropView(
+                            vce, frameMarginX, frameMarginY, frameDstWidth, frameDstHeight);
+                }
+                if (cropped == null) {
+                    TextureTarget ssCrop = VulkanFrameWarpEngine.INSTANCE.prepareScreenshotTargetFromOverscanCrop(
+                            vce, originalView.texture(), frameMarginX, frameMarginY, frameDstWidth, frameDstHeight);
+                    if (ssCrop != null && ssCrop.getColorTextureView() != null && !ssCrop.getColorTextureView().isClosed()) {
+                        cropped = ssCrop.getColorTextureView();
+                    }
+                }
+                if (cropped != null) {
+                    targetView = cropped;
+                }
+            }
+        }
+        if (hudDrawnThisFrame && targetView != null && !targetView.isClosed()) {
             TextureTarget hud = VulkanFrameWarpEngine.INSTANCE.getHudTarget();
             if (hud != null) {
                 try {
-                    hud.blitAndBlendToTexture(originalView);
+                    //? if gte_26_4 {
+                    hud.blitAndBlendToTexture(targetView);
+                    //?} else {
+                    /*hud.blitAndBlendToTexture(targetView, null);*/
+                    //?}
                 } catch (Throwable ignored) {
                 }
             }
-            hudDrawnThisFrame = false;
         }
-        handLayeredThisFrame = false;
-        handLayerRedirectActive = false;
-        frameEligible = false;
-        return originalView;
+        endFrameCleanup();
+        return targetView;
     }
 
     private void peekPendingSdlMouseMotion(long targetWindowHandle, double[] outDxDy) {

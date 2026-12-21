@@ -1,6 +1,6 @@
 package io.tythee.mixin;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
 import io.tythee.warp.DeltaTrackerTimerAccess;
 import net.minecraft.client.DeltaTracker;
 import org.spongepowered.asm.mixin.Mixin;

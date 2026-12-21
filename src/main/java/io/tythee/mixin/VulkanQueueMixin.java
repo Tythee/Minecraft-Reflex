@@ -1,13 +1,13 @@
 package io.tythee.mixin;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.renderpearl.backend.vulkan.VulkanQueue;
 import io.tythee.warp.VulkanQueueLock;
-import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkQueue;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Redirect;
 
 /**
  * 为 {@code VulkanQueue#waitIdle()} 加上微秒级队列互斥锁，
@@ -15,17 +15,17 @@ import org.spongepowered.asm.mixin.injection.Redirect;
  */
 @Mixin(VulkanQueue.class)
 public abstract class VulkanQueueMixin {
-    @Redirect(
+    @WrapOperation(
             method = "waitIdle",
             at = @At(
                     value = "INVOKE",
                     target = "Lorg/lwjgl/vulkan/VK12;vkQueueWaitIdle(Lorg/lwjgl/vulkan/VkQueue;)I"
             )
     )
-    private int reflex$lockedQueueWaitIdle(VkQueue queue) {
+    private int reflex$lockedQueueWaitIdle(VkQueue queue, Operation<Integer> original) {
         VulkanQueueLock.lock();
         try {
-            return VK12.vkQueueWaitIdle(queue);
+            return original.call(queue);
         } finally {
             VulkanQueueLock.unlock();
         }

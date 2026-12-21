@@ -102,7 +102,7 @@ public class ConfigScreen {
                         .build());
         //?}
 
-        //? if gte_26_4 {
+        //? if gte_26_3 {
         generalCategory.addEntry(
                 entryBuilder.startEnumSelector(
                                 label("reflex.config.frameWarpMode"),
@@ -130,6 +130,20 @@ public class ConfigScreen {
                         .setMax(1000)
                         .setTooltip(text(raw("reflex.config.frameWarpTargetFps.tooltip")))
                         .setSaveConsumer(ModConfig.INSTANCE::setFrameWarpTargetFps)
+                        .build());
+
+        generalCategory.addEntry(
+                entryBuilder.startIntSlider(
+                                label("reflex.config.frameWarpOverscanPercent"),
+                                ModConfig.INSTANCE.getFrameWarpOverscanPercent(),
+                                0,
+                                40)
+                        .setDefaultValue(0)
+                        .setTextGetter(v -> v <= 0
+                                ? text(raw("reflex.config.frameWarpOverscanPercent.off"))
+                                : text("+" + v + "%"))
+                        .setTooltip(text(raw("reflex.config.frameWarpOverscanPercent.tooltip")))
+                        .setSaveConsumer(ModConfig.INSTANCE::setFrameWarpOverscanPercent)
                         .build());
         //?}
 

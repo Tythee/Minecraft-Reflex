@@ -1249,16 +1249,24 @@ public class NativeAndLayoutTest {
         String immSuffix = st.getInternalsSuffix();
         st.recordBypass("off");
 
-        // 6) 解耦世界渲染上限跟随 frameWarpTargetFps（90 FPS < 240Hz => 世界限到 90 FPS 省算力）
-        decSched.updateFrameEnvironment(260, 240.0, false);
-        decDeque.clear();
-        fGpuEndDec.set(decSched, System.nanoTime());
-        decSched.pollDecoupledFrameWake(1_000_000L, 0, 0L, false);
-        String internalsTarget90 = decSched.getInternalsString();
+        // 6) 解耦多倍异步模式下：不再由世界侧冗余叠加 <= warpTargetFps 或 VRR 软件锁帧，而是由接收器拍点直接通过 PRE_WARP 对齐完成锁帧
+        ReflexScheduler decSched90 = new ReflexScheduler();
+        decSched90.updateFrameEnvironment(260, 240.0, false);
+        long now90 = System.nanoTime();
+        long period90 = Math.round(1_000_000_000.0 / 90.0);
+        fGpuEndDec.set(decSched90, now90 - 5_000_000L);
+        decSched90.updateGpuTime(2_000_000L);
+        fSimDec.set(decSched90, 500_000L);
+        fSubDec.set(decSched90, 1_000_000L);
+        // 非 V-Sync 下接收器暴露 90Hz 固定拍点信号 -> 世界侧直接进入 ALIGN_CONSUMER（跳过独立软件锁帧定时器，不走 cap）
+        FrameDeadlinePolicy.ConsumerSignal rxSig90 =
+                FrameDeadlinePolicy.ConsumerSignal.fixedRate(now90 + period90, period90, "pre-warp");
+        boolean wake90 = decSched90.pollDecoupledFrameWake(500_000L, 0, 0L, rxSig90);
+        String internalsPreWarp90 = decSched90.getInternalsString();
         cfgDec.setFrameWarpTargetFps(0);
 
         boolean n9jOk = clampedZero == 0 && clampedMax == 1000 && validTarget == 90
-                && shortLog.contains("fps:90)")
+                && shortLog.contains("fps:90")
                 && Math.abs(effImm240 - 240.0) < 1e-6
                 && Math.abs(effFifo240 - 144.0) < 1e-6
                 && Math.abs(effFifo72 - 72.0) < 1e-6
@@ -1282,11 +1290,13 @@ public class NativeAndLayoutTest {
                 && pacedSuffix != null && pacedSuffix.contains("q:ded tgt:120 vs:mbx+vb")
                 && "Warp 6DoF 1:1".equals(immBadge)
                 && immSuffix != null && immSuffix.contains("q:shr tgt:1:1 vs:imm")
-                && internalsTarget90.contains("cap:90.0");
+                && !wake90
+                && internalsPreWarp90.contains("[pre-warp]")
+                && internalsPreWarp90.contains("cap:off");
         check(String.format(Locale.ROOT,
-                        "N9j Frame Warp 统一原版VSync/扭曲前对齐(eff=%.0f/%.0f div=%d/%d/%d/%d preWarp=%s badge=%s cap90=%s)",
+                        "N9j Frame Warp 统一原版VSync/非VSync扭曲前对齐(eff=%.0f/%.0f div=%d/%d/%d/%d preWarp=%s badge=%s nonVsyncPreWarp=%s)",
                         effImm240, effFifo240, div240, div120, div80, div100, preWarpAlignedOk, pacedBadge,
-                        internalsTarget90.contains("cap:90.0")),
+                        !wake90 && internalsPreWarp90.contains("[pre-warp]") && internalsPreWarp90.contains("cap:off")),
                 n9jOk);
 
         // N9k: 6 处根治验证 —— 自适应 park 过冲自旋门槛 + 闭环 VBlank 提前量 + DWM 全屏锚点续推 + 配置严格热重载 + 信箱无锁探测
@@ -1450,51 +1460,146 @@ public class NativeAndLayoutTest {
                         hasWarpFullLine, narrowBudgetsOk, singleModeHasFps, hiddenAfterPause),
                 hasWarpFullLine && narrowBudgetsOk && singleModeHasFps && hiddenAfterPause);
 
-        // N9m: 完整方案重构验证 —— FrameDeadlinePolicy 四模式抽象 + VRR/1:1 PresentMode + bobView 解耦 + 高速飞行连续位移 + 原生切片睡眠
+        // N9m: 完整方案重构验证 —— DisplayConsumer 三态纯物理信号（FREE / VRR / FIXED_RATE）+ 消费信号链 + VRR/1:1 PresentMode + bobView 解耦 + 高速飞行连续位移 + 原生切片睡眠
         FrameDeadlinePolicy.DeadlinePlan dPlan = new FrameDeadlinePolicy.DeadlinePlan();
-        // 1) Sync: 固定刷 V-Sync 轻负载 -> VBLANK_SCANOUT；重负载 GPU -> GPU_ONLY；VRR -> FPS_CAP
-        FrameDeadlinePolicy.resolveSync(0.0, true, false, false, true, true,
-                anchor0, period240, 600_000L, 1_500_000L, dPlan);
-        boolean syncVblankOk = dPlan.mode == FrameDeadlinePolicy.DeadlineMode.VBLANK_SCANOUT
-                && dPlan.usesPeriodicDeadline() && "vblank".equals(dPlan.debugReason);
-        FrameDeadlinePolicy.resolveSync(0.0, true, false, false, true, true,
-                anchor0, period240, 1_000_000L, 15_000_000L, dPlan);
+        long rxBeatNow = anchor0 + 1_000_000L;
+        FrameDeadlinePolicy.ConsumerSignal dispFixed240 = new FrameDeadlinePolicy.ConsumerSignal();
+        io.tythee.DisplayConsumer.resolveSignal(240.0, true, false, false, true, anchor0, period240, dispFixed240);
+        FrameDeadlinePolicy.ConsumerSignal dispUnphased120 = new FrameDeadlinePolicy.ConsumerSignal();
+        io.tythee.DisplayConsumer.resolveSignal(120.0, true, false, false, false, 0L, 0L, dispUnphased120);
+        FrameDeadlinePolicy.ConsumerSignal dispVrr240 = new FrameDeadlinePolicy.ConsumerSignal();
+        io.tythee.DisplayConsumer.resolveSignal(240.0, true, true, false, true, anchor0, period240, dispVrr240);
+        FrameDeadlinePolicy.ConsumerSignal dispOff = new FrameDeadlinePolicy.ConsumerSignal();
+        io.tythee.DisplayConsumer.resolveSignal(240.0, false, false, false, true, anchor0, period240, dispOff);
+
+        // 1) DisplayConsumer 纯物理信号输出 + 纯 Reflex 1（下游消费者 = DisplayConsumer）：
+        //    - 固定刷 V-Sync + 时钟 -> FIXED_RATE(anchor>0, "vblank")；1x 与整数分频 120 FPS (2x) 均进 ALIGN_CONSUMER
+        //    - 固定刷 V-Sync 无时钟 -> FIXED_RATE(anchor=0, 120Hz)；直连交换链(capUnphased=false)走硬件 FIFO (GPU_ONLY)，
+        //      不直连交换链(capUnphased=true)按 120Hz 自限速 (SELF_CAP)
+        //    - 重负载 GPU -> GPU_ONLY
+        //    - VRR 显示器 -> VRR(raw 240.0Hz，不夹带余量公式)；上游 FrameDeadlinePolicy 自行算出 225.0Hz 走 SELF_CAP
+        FrameDeadlinePolicy.resolve(rxBeatNow, dispFixed240, 0.0, true, false, 600_000L, 1_500_000L, dPlan);
+        boolean syncVblankOk = dispFixed240.hasFixedPhase()
+                && dispUnphased120.isFixedRate() && !dispUnphased120.hasFixedPhase()
+                && Math.abs(dispUnphased120.getFixedRateHz() - 120.0) < 0.05
+                && dispOff.isFree()
+                && dPlan.mode == FrameDeadlinePolicy.DeadlineMode.ALIGN_CONSUMER
+                && dPlan.usesConsumerAlignment()
+                && dPlan.stepMultiple == 1
+                && "vblank".equals(dPlan.debugReason);
+        FrameDeadlinePolicy.resolve(rxBeatNow, dispFixed240, 120.0, true, false, 600_000L, 1_500_000L, dPlan);
+        syncVblankOk = syncVblankOk
+                && dPlan.mode == FrameDeadlinePolicy.DeadlineMode.ALIGN_CONSUMER
+                && dPlan.stepMultiple == 2
+                && dPlan.stepPeriodNs == period240 * 2L
+                && "vblank".equals(dPlan.debugReason);
+        FrameDeadlinePolicy.resolve(rxBeatNow, dispUnphased120, 0.0, true, false, 600_000L, 1_500_000L, dPlan);
+        syncVblankOk = syncVblankOk && dPlan.mode == FrameDeadlinePolicy.DeadlineMode.GPU_ONLY;
+        FrameDeadlinePolicy.resolve(rxBeatNow, dispUnphased120, 0.0, true, true, 600_000L, 1_500_000L, dPlan);
+        syncVblankOk = syncVblankOk
+                && dPlan.mode == FrameDeadlinePolicy.DeadlineMode.SELF_CAP
+                && Math.abs(dPlan.effectiveFpsCap - 120.0) < 0.05;
+        FrameDeadlinePolicy.resolve(rxBeatNow, dispFixed240, 0.0, true, false, 1_000_000L, 15_000_000L, dPlan);
         boolean syncHeavyFallbackOk = dPlan.mode == FrameDeadlinePolicy.DeadlineMode.GPU_ONLY
-                && !dPlan.usesPeriodicDeadline();
-        FrameDeadlinePolicy.resolveSync(225.0, true, true, false, true, true,
-                anchor0, period240, 600_000L, 1_500_000L, dPlan);
-        boolean syncVrrCapOk = dPlan.mode == FrameDeadlinePolicy.DeadlineMode.FPS_CAP
+                && !dPlan.usesConsumerAlignment();
+        FrameDeadlinePolicy.resolve(rxBeatNow, dispVrr240, 0.0, true, false, 600_000L, 1_500_000L, dPlan);
+        boolean syncVrrCapOk = dispVrr240.isVrr()
+                && Math.abs(dispVrr240.maxRefreshHz - 240.0) < 1e-6
+                && dPlan.mode == FrameDeadlinePolicy.DeadlineMode.SELF_CAP
+                && Math.abs(dPlan.effectiveFpsCap - 225.0) < 0.05
                 && "fps-cap".equals(dPlan.debugReason);
 
-        // 2) Decoupled: 固定刷 PRE_WARP（带 rxWarpLead 偏移）、VRR 相位拍 PRE_WARP（零额外 lead）、重光影自动退让 GPU_ONLY
-        long rxBeatNow = anchor0 + 1_000_000L;
-        FrameDeadlinePolicy.resolveDecoupled(rxBeatNow, 10.0, true, false, false,
-                true, anchor0, period240, rxBeatNow + period240, period240, true, 800_000L,
-                1_000_000L, 2_000_000L, dPlan);
-        boolean decPreWarp10Ok = dPlan.mode == FrameDeadlinePolicy.DeadlineMode.PRE_WARP
-                && dPlan.stepMultiple == 24
-                && dPlan.deadlineAnchorNs == (rxBeatNow + period240 - 800_000L)
+        // 2) 两级串联物理消费信号链（DisplayConsumer -> AsyncWarpReceiver -> 世界渲染）：
+        //    - 接收器在 240Hz VBlank 下锁 120 FPS -> 自身进入 ALIGN_CONSUMER(2x)，向上游暴露 120Hz pre-warp 信号
+        FrameDeadlinePolicy.resolve(rxBeatNow, dispFixed240, 120.0, true, false, 250_000L, 500_000L, dPlan);
+        long rxNextStart120 = (rxBeatNow + period240 * 2L) - 800_000L;
+        FrameDeadlinePolicy.ConsumerSignal rxSig120 =
+                FrameDeadlinePolicy.ConsumerSignal.fixedRate(rxNextStart120, dPlan.stepPeriodNs, "pre-warp");
+        boolean rxStageDiv2Ok = dPlan.mode == FrameDeadlinePolicy.DeadlineMode.ALIGN_CONSUMER
+                && dPlan.stepMultiple == 2
+                && dPlan.stepPeriodNs == period240 * 2L;
+        //    - 上游世界渲染只认接收器的 120Hz 信号：锁 10 FPS -> 整分频 12x 进 ALIGN_CONSUMER("pre-warp")
+        FrameDeadlinePolicy.resolve(rxBeatNow, rxSig120, 10.0, true, true, 1_000_000L, 2_000_000L, dPlan);
+        boolean decPreWarp10Ok = rxStageDiv2Ok
+                && dPlan.mode == FrameDeadlinePolicy.DeadlineMode.ALIGN_CONSUMER
+                && dPlan.stepMultiple == 12
+                && dPlan.deadlineAnchorNs == rxNextStart120
                 && "pre-warp".equals(dPlan.debugReason);
-        long vrrPeriod225 = Math.round(1_000_000_000.0 / 225.0);
-        FrameDeadlinePolicy.resolveDecoupled(rxBeatNow, 225.0, true, true, false,
-                false, 0L, 0L, rxBeatNow + vrrPeriod225, vrrPeriod225, false, 900_000L,
-                600_000L, 1_200_000L, dPlan);
-        boolean decVrrPreWarpOk = dPlan.mode == FrameDeadlinePolicy.DeadlineMode.PRE_WARP
+        //    - 多倍异步 + VRR：接收器自行消化 DisplayConsumer 的 VRR(240Hz)，在出口跑 SELF_CAP@225Hz
+        //      并向上游暴露带相位 FIXED_RATE(225Hz, "pre-warp")；冷启动未产拍时暴露 FREE（不把 VRR 泄漏给世界侧）；
+        //      而 1:1 透传 + VRR 时，接收器把原始 VRR(240Hz) 原样透传给世界侧，由世界侧策略自行算 225Hz
+        FrameDeadlinePolicy.resolve(rxBeatNow, dispVrr240, 240.0, true, false, 250_000L, 500_000L, dPlan);
+        long vrrPeriod225 = dPlan.capIntervalNs;
+        boolean rxAbsorbsVrrOk = dPlan.mode == FrameDeadlinePolicy.DeadlineMode.SELF_CAP
+                && Math.abs(dPlan.effectiveFpsCap - 225.0) < 0.05;
+        FrameDeadlinePolicy.ConsumerSignal rxPubVrr225 =
+                FrameDeadlinePolicy.ConsumerSignal.fixedRate(rxBeatNow + vrrPeriod225, vrrPeriod225, "pre-warp");
+        FrameDeadlinePolicy.ConsumerSignal upMultiVrr = new FrameDeadlinePolicy.ConsumerSignal();
+        io.tythee.warp.FrameWarpPacing.resolveReceiverUpstreamSignal(
+                rxBeatNow, true, dispVrr240, rxPubVrr225, 800_000L, upMultiVrr);
+        FrameDeadlinePolicy.ConsumerSignal upMultiVrrCold = new FrameDeadlinePolicy.ConsumerSignal();
+        io.tythee.warp.FrameWarpPacing.resolveReceiverUpstreamSignal(
+                rxBeatNow, true, dispVrr240, null, 800_000L, upMultiVrrCold);
+        FrameDeadlinePolicy.ConsumerSignal upOneToOneVrr = new FrameDeadlinePolicy.ConsumerSignal();
+        io.tythee.warp.FrameWarpPacing.resolveReceiverUpstreamSignal(
+                rxBeatNow, false, dispVrr240, null, 800_000L, upOneToOneVrr);
+        FrameDeadlinePolicy.ConsumerSignal upOneToOneUnphased = new FrameDeadlinePolicy.ConsumerSignal();
+        io.tythee.warp.FrameWarpPacing.resolveReceiverUpstreamSignal(
+                rxBeatNow, false, dispUnphased120, null, 800_000L, upOneToOneUnphased);
+        FrameDeadlinePolicy.resolve(rxBeatNow, upMultiVrr, 0.0, true, true, 600_000L, 1_200_000L, dPlan);
+        boolean decVrrPreWarpOk = rxAbsorbsVrrOk
+                && upMultiVrr.hasFixedPhase()
+                && upMultiVrrCold.isFree()
+                && upOneToOneVrr.isVrr()
+                && Math.abs(upOneToOneVrr.maxRefreshHz - 240.0) < 1e-6
+                && upOneToOneUnphased.isFixedRate() && !upOneToOneUnphased.hasFixedPhase()
+                && dPlan.mode == FrameDeadlinePolicy.DeadlineMode.ALIGN_CONSUMER
                 && dPlan.stepMultiple == 1
                 && dPlan.deadlineAnchorNs == rxBeatNow + vrrPeriod225;
-        FrameDeadlinePolicy.resolveDecoupled(rxBeatNow, 0.0, true, false, false,
-                true, anchor0, period240, rxBeatNow + period240, period240, true, 800_000L,
-                2_000_000L, 15_000_000L, dPlan);
+        FrameDeadlinePolicy.resolve(rxBeatNow, upOneToOneVrr, 0.0, true, true, 600_000L, 1_200_000L, dPlan);
+        decVrrPreWarpOk = decVrrPreWarpOk
+                && dPlan.mode == FrameDeadlinePolicy.DeadlineMode.SELF_CAP
+                && Math.abs(dPlan.effectiveFpsCap - 225.0) < 0.05;
+        //    - 接收器在非 V-Sync 下 SELF_CAP@240Hz 并暴露 240Hz 信号 -> 世界锁 60 FPS 命中 4x ALIGN_CONSUMER
+        FrameDeadlinePolicy.ConsumerSignal rxSig240 =
+                FrameDeadlinePolicy.ConsumerSignal.fixedRate(rxBeatNow + period240, period240, "pre-warp");
+        FrameDeadlinePolicy.resolve(rxBeatNow, rxSig240, 60.0, true, true, 1_000_000L, 2_000_000L, dPlan);
+        boolean decNonVsyncPreWarpOk = dPlan.mode == FrameDeadlinePolicy.DeadlineMode.ALIGN_CONSUMER
+                && dPlan.stepMultiple == 4
+                && dPlan.deadlineAnchorNs == rxBeatNow + period240;
+        //    - 非整数分频（100 FPS on 240Hz 消费信号）-> 尊重用户显式锁帧，退回 SELF_CAP
+        FrameDeadlinePolicy.resolve(rxBeatNow, rxSig240, 100.0, true, true, 1_000_000L, 2_000_000L, dPlan);
+        boolean decNonDivFpsCapOk = dPlan.mode == FrameDeadlinePolicy.DeadlineMode.SELF_CAP
+                && "fps-cap".equals(dPlan.debugReason);
+        //    - 重光影超 0.90T 且用户未设世界上限 -> 退让回纯 GPU_ONLY（绝不切进无锚软件 SELF_CAP）
+        FrameDeadlinePolicy.resolve(rxBeatNow, rxSig240, 0.0, true, true, 2_000_000L, 15_000_000L, dPlan);
         boolean decHeavyFallbackOk = dPlan.mode == FrameDeadlinePolicy.DeadlineMode.GPU_ONLY;
+        //    - 同步路径（纯 Reflex 1）对齐激活时，configureFrameStartCap 关闭独立软件锁帧定时器但保留跳过原版限帧标记
+        ReflexScheduler syncDivSched = new ReflexScheduler();
+        Method mCfgCap = ReflexScheduler.class.getDeclaredMethod(
+                "configureFrameStartCap", long.class, double.class, boolean.class);
+        mCfgCap.setAccessible(true);
+        long suppressedCapTarget = (Long) mCfgCap.invoke(syncDivSched, Math.round(1e9 / 120.0), 120.0, true);
+        boolean syncSuppressCapOk = suppressedCapTarget == 0L
+                && syncDivSched.shouldSkipVanillaFpsLimiter()
+                && Math.abs(syncDivSched.getActiveSoftwareFpsCap() - 120.0) < 0.01;
+        long suppressedUncapped = (Long) mCfgCap.invoke(syncDivSched, 0L, 0.0, true);
+        syncSuppressCapOk = syncSuppressCapOk
+                && suppressedUncapped == 0L
+                && !syncDivSched.shouldSkipVanillaFpsLimiter()
+                && syncDivSched.getActiveSoftwareFpsCap() == 0.0;
+        syncVblankOk = syncVblankOk && syncSuppressCapOk;
 
-        // 3) VRR 安全上限、1:1 vs 多倍异步 PresentMode 区分、10 FPS on 240Hz 分频=24
+        // 3) VRR 安全上限（接收器侧无论开/关 V-Sync 均生效）、1:1 vs 多倍异步 PresentMode 区分、10 FPS on 240Hz 分频=24
         double effVrr240 = io.tythee.warp.FrameWarpPacing.resolveEffectiveOutputHz(240, 240.0, true, true);
+        double effVrrImm240 = io.tythee.warp.FrameWarpPacing.resolveEffectiveOutputHz(240, 240.0, false, true);
         int div10On240 = io.tythee.warp.FrameWarpPacing.computeVBlankStepDivisor(10.0, period240);
         int pmOneToOneVsOn = io.tythee.warp.FrameWarpPacing.selectPresentModeCode(
                 ModConfig.FrameWarpMode.LATE_6DOF, false, true, false, true, true, true, true, true);
         int pmMultiAsyncVsOn = io.tythee.warp.FrameWarpPacing.selectPresentModeCode(
                 ModConfig.FrameWarpMode.LATE_6DOF, true, true, false, true, true, true, true, true);
         boolean pacingVrrAnd1to1Ok = Math.abs(effVrr240 - ReflexScheduler.computeVrrSafeFps(240.0)) < 1e-6
+                && Math.abs(effVrrImm240 - ReflexScheduler.computeVrrSafeFps(240.0)) < 1e-6
                 && effVrr240 < 230.0
                 && div10On240 == 24
                 && pmOneToOneVsOn == io.tythee.warp.FrameWarpPacing.MODE_FIFO
@@ -1620,18 +1725,261 @@ public class NativeAndLayoutTest {
         ModConfig.INSTANCE = cfgDec;
 
         boolean n9mOk = syncVblankOk && syncHeavyFallbackOk && syncVrrCapOk
-                && decPreWarp10Ok && decVrrPreWarpOk && decHeavyFallbackOk
+                && decPreWarp10Ok && decVrrPreWarpOk && decNonVsyncPreWarpOk && decNonDivFpsCapOk && decHeavyFallbackOk
                 && pacingVrrAnd1to1Ok
                 && bobInvertibleOk && combinedVpOk && continuousDeltaOk && subMsEvalOk
                 && slicedNativeOk;
         check(String.format(Locale.ROOT,
                         "N9m 完整重构套件(policy=%s/%s vrr+1:1=%s fold+sky+vp+epoch+subMs=%s nativeSlice=%s)",
                         syncVblankOk && syncHeavyFallbackOk && syncVrrCapOk,
-                        decPreWarp10Ok && decVrrPreWarpOk && decHeavyFallbackOk,
+                        decPreWarp10Ok && decVrrPreWarpOk && decNonVsyncPreWarpOk && decNonDivFpsCapOk && decHeavyFallbackOk,
                         pacingVrrAnd1to1Ok,
                         bobInvertibleOk && combinedVpOk && continuousDeltaOk && subMsEvalOk,
                         slicedNativeOk),
                 n9mOk);
+
+        // N9n: 超视场渲染（Overscan）全链路单测 —— 整数边距布局/纹理上限钳制 + 像素保真 FOV/投影还原 + 8°甩镜零离屏 + 信箱/诊断/配置
+        Method mOsLayout = mathCls.getMethod("computeOverscanLayout",
+                int.class, int.class, int.class, int.class, int[].class);
+        Method mOsFov = mathCls.getMethod("computeOverscanFovDeg", float.class, int.class, int.class);
+        Method mOsExact = mathCls.getMethod("isOverscanFovExact", float.class, int.class, int.class);
+        Method mOsUnscale = mathCls.getMethod("unscaleOverscanProjection",
+                mat4fcCls, float.class, float.class, mat4fCls);
+
+        int[] layOff = new int[4];
+        mOsLayout.invoke(null, 2560, 1440, 0, 16384, layOff);
+        int[] lay20 = new int[4];
+        mOsLayout.invoke(null, 2560, 1440, 20, 16384, lay20);
+        int[] layClamp = new int[4];
+        mOsLayout.invoke(null, 2560, 1440, 40, 3000, layClamp);
+        int[] layAtLimit = new int[4];
+        mOsLayout.invoke(null, 2560, 1440, 20, 2560, layAtLimit);
+        boolean osLayoutOk = layOff[0] == 2560 && layOff[1] == 1440 && layOff[2] == 0 && layOff[3] == 0
+                && lay20[0] == 3072 && lay20[1] == 1728 && lay20[2] == 256 && lay20[3] == 144
+                && lay20[0] == 2560 + 2 * lay20[2] && lay20[1] == 1440 + 2 * lay20[3]
+                && layClamp[0] <= 3000 && layClamp[1] <= 3000 && layClamp[2] > 0 && layClamp[3] > 0
+                && layClamp[0] == 2560 + 2 * layClamp[2] && layClamp[1] == 1440 + 2 * layClamp[3]
+                && layAtLimit[0] == 2560 && layAtLimit[1] == 1440 && layAtLimit[2] == 0 && layAtLimit[3] == 0;
+
+        float fov70Os = (Float) mOsFov.invoke(null, 70.0f, 1440, 1728);
+        boolean fov70Exact = (Boolean) mOsExact.invoke(null, 70.0f, 1440, 1728);
+        double expectedTan = Math.tan(Math.toRadians(35.0)) * (1728.0 / 1440.0);
+        double actualTan = Math.tan(Math.toRadians(fov70Os * 0.5));
+        float fov168Os = (Float) mOsFov.invoke(null, 168.0f, 1440, 2016);
+        boolean fov168Exact = (Boolean) mOsExact.invoke(null, 168.0f, 1440, 2016);
+        boolean osFovOk = Math.abs(actualTan - expectedTan) < 1e-4
+                && fov70Exact
+                && Math.abs(fov168Os - 170.0f) < 1e-4f
+                && !fov168Exact;
+
+        // 投影矩阵精确还原 + 静止帧中心裁切映射到整数像素边距 + 8° 甩镜左边缘仍留在超视场画幅内（零离屏）
+        Object pNom = mat4fCls.getConstructor().newInstance();
+        mat4fCls.getMethod("setPerspective", float.class, float.class, float.class, float.class, boolean.class)
+                .invoke(pNom, (float) Math.toRadians(70.0), 2560.0f / 1440.0f, 512.0f, 0.05f, true);
+        Object pOs = mat4fCls.getConstructor().newInstance();
+        mat4fCls.getMethod("setPerspective", float.class, float.class, float.class, float.class, boolean.class)
+                .invoke(pOs, (float) Math.toRadians(fov70Os), 3072.0f / 1728.0f, 512.0f, 0.05f, true);
+        Object pRestored = mat4fCls.getConstructor().newInstance();
+        mOsUnscale.invoke(null, pOs, 3072.0f / 2560.0f, 1728.0f / 1440.0f, pRestored);
+        boolean osUnscaleOk = (Boolean) mMatchCombinedVp.invoke(null, pNom, pRestored, identMat, vpScratch, 1e-4f);
+
+        // 70° 16:9 水平半视场 51.22°，+20% 超视场扩至 56.20°（单侧余量 ~4.98°）：
+        // 验证同一 4° 左转：无超视场时左边缘离屏 (u < 0)，开启 +20% 超视场时完整落在外圈边距内 (0 < u < marginU)
+        Object osView0 = mat4fCls.getConstructor().newInstance();
+        mathCls.getMethod("buildViewRotationMatrix", float.class, float.class, mat4fCls).invoke(null, 0.0f, 0.0f, osView0);
+        Object osViewTurn4 = mat4fCls.getConstructor().newInstance();
+        mathCls.getMethod("buildViewRotationMatrix", float.class, float.class, mat4fCls).invoke(null, -4.0f, 0.0f, osViewTurn4);
+
+        Object osOldVP = mat4fCls.getConstructor(mat4fcCls).newInstance(pOs);
+        mat4fCls.getMethod("mul", mat4fcCls).invoke(osOldVP, osView0);
+        Object osNomVP = mat4fCls.getConstructor(mat4fcCls).newInstance(pNom);
+        mat4fCls.getMethod("mul", mat4fcCls).invoke(osNomVP, osView0);
+        Object osInvNomVP = mat4fCls.getConstructor(mat4fcCls).newInstance(osNomVP);
+        mat4fCls.getMethod("invert").invoke(osInvNomVP);
+        Object osTurnVP = mat4fCls.getConstructor(mat4fcCls).newInstance(pNom);
+        mat4fCls.getMethod("mul", mat4fcCls).invoke(osTurnVP, osViewTurn4);
+        Object osInvTurnVP = mat4fCls.getConstructor(mat4fcCls).newInstance(osTurnVP);
+        mat4fCls.getMethod("invert").invoke(osInvTurnVP);
+
+        Object uvTL = vec2fCls.getConstructor().newInstance();
+        Object uvBR = vec2fCls.getConstructor().newInstance();
+        Object uvEdgeNoOs = vec2fCls.getConstructor().newInstance();
+        Object uvEdgeTurn = vec2fCls.getConstructor().newInstance();
+        boolean tlOk = (Boolean) mReprojDir.invoke(null, 0.0f, 0.0f, osInvNomVP, osOldVP, uvTL);
+        boolean brOk = (Boolean) mReprojDir.invoke(null, 1.0f, 1.0f, osInvNomVP, osOldVP, uvBR);
+        boolean noOsTurnOk = (Boolean) mReprojDir.invoke(null, 0.0f, 0.5f, osInvTurnVP, osNomVP, uvEdgeNoOs);
+        boolean turnOk = (Boolean) mReprojDir.invoke(null, 0.0f, 0.5f, osInvTurnVP, osOldVP, uvEdgeTurn);
+        float expMarginU = 256.0f / 3072.0f;
+        float expMarginV = 144.0f / 1728.0f;
+        float noOsEdgeU = vec2fCls.getField("x").getFloat(uvEdgeNoOs);
+        float turnEdgeU = vec2fCls.getField("x").getFloat(uvEdgeTurn);
+        boolean osGeomOk = tlOk && brOk && !noOsTurnOk && turnOk
+                && Math.abs(vec2fCls.getField("x").getFloat(uvTL) - expMarginU) < 1e-4f
+                && Math.abs(vec2fCls.getField("y").getFloat(uvTL) - expMarginV) < 1e-4f
+                && Math.abs(vec2fCls.getField("x").getFloat(uvBR) - (1.0f - expMarginU)) < 1e-4f
+                && Math.abs(vec2fCls.getField("y").getFloat(uvBR) - (1.0f - expMarginV)) < 1e-4f
+                && noOsEdgeU < 0.0f
+                && turnEdgeU > 0.0f && turnEdgeU < expMarginU;
+
+        // FrameMailbox 超视场槽位元数据往返 + FrameWarpState 徽章/Internals + ModConfig 钳制/严格解析
+        Method mCommitFull = mailboxCls.getMethod("commitWriteSlot",
+                long.class, long.class, long.class, long.class,
+                int.class, int.class, int.class, int.class, int.class, int.class, int.class, boolean.class,
+                boolean.class, boolean.class, boolean.class, boolean.class, boolean.class, boolean.class,
+                double.class, double.class, double.class, float.class, float.class,
+                mat4fcCls, mat4fcCls, mat4fcCls, mat4fcCls, mat4fcCls, mat4fcCls, Object.class);
+        Object mbOs = mailboxCls.getConstructor().newInstance();
+        int osW0 = (Integer) mAcqWrite.invoke(mbOs, 0L);
+        mCommitFull.invoke(mbOs,
+                1L, 100L, ts0, 3L,
+                3072, 1728, 2560, 1440, 256, 144, 20, true,
+                true, true, false, true, false, true,
+                0.0, 64.0, 0.0, 0.0f, 0.0f,
+                pNom, osView0, osOldVP, osInvNomVP, osNomVP, osInvNomVP, worldToken);
+        Object osPair = pairCls.getConstructor().newInstance();
+        boolean osPairOk = (Boolean) mAcqPair.invoke(mbOs, 100L, osPair);
+        Object osSlot = pairCls.getField("current").get(osPair);
+        boolean osMailboxOk = osW0 >= 0 && osPairOk && osSlot != null
+                && osSlot.getClass().getField("width").getInt(osSlot) == 3072
+                && osSlot.getClass().getField("height").getInt(osSlot) == 1728
+                && osSlot.getClass().getField("dstWidth").getInt(osSlot) == 2560
+                && osSlot.getClass().getField("dstHeight").getInt(osSlot) == 1440
+                && osSlot.getClass().getField("marginX").getInt(osSlot) == 256
+                && osSlot.getClass().getField("marginY").getInt(osSlot) == 144
+                && osSlot.getClass().getField("overscanPercent").getInt(osSlot) == 20
+                && osSlot.getClass().getField("exactCenterCrop").getBoolean(osSlot);
+        mRelPair.invoke(mbOs);
+
+        st.clearFault();
+        st.recordAsyncPresent(true, true, true, true, false,
+                120, io.tythee.warp.FrameWarpPacing.MODE_MAILBOX, true, true, true, 20,
+                0.5f, 0.0f, 0.02f, 0.12, 10.0, 120.0);
+        String osBadge = st.getBadgeForF3();
+        String osSuffix = st.getInternalsSuffix();
+        st.recordBypass("off");
+
+        ModConfig cfgOs = new ModConfig();
+        cfgOs.setFrameWarpOverscanPercent(-5);
+        int osClampLow = cfgOs.getFrameWarpOverscanPercent();
+        cfgOs.setFrameWarpOverscanPercent(99);
+        int osClampHigh = cfgOs.getFrameWarpOverscanPercent();
+        ModConfig parsedOs = ModConfig.parseJsonStrict("{\"frameWarpOverscanPercent\":15}");
+        boolean osConfigAndStateOk = osClampLow == 0 && osClampHigh == 40
+                && parsedOs != null && parsedOs.getFrameWarpOverscanPercent() == 15
+                && parsedOs.toLogString().contains("frameWarpOverscan=15%")
+                && parsedOs.toShortLogString().contains("os:15%")
+                && "Async Warp 6DoF+Iris+OS20% @120 VSync".equals(osBadge)
+                && osSuffix != null && osSuffix.contains("os:20%");
+
+        check(String.format(Locale.ROOT,
+                        "N9n 超视场渲染(layout=%dx%d+%d/%d fov=%.1f° unscale=%s turnEdgeU=%.3f mb=%s badge=%s)",
+                        lay20[0], lay20[1], lay20[2], lay20[3], fov70Os, osUnscaleOk, turnEdgeU, osMailboxOk, osBadge),
+                osLayoutOk && osFovOk && osUnscaleOk && osGeomOk && osMailboxOk && osConfigAndStateOk);
+
+        // N9o: 模块化重构验证 —— WarpComputeRecorder std140 UBO 448B 精确偏移编码 + 标志位打包 + OverscanManager 帧尾清理隔离
+        Class<?> recCls = Class.forName("io.tythee.warp.WarpComputeRecorder");
+        Method mPackFlags = recCls.getDeclaredMethod("packFlags",
+                boolean.class, boolean.class, boolean.class, boolean.class, boolean.class, boolean.class);
+        mPackFlags.setAccessible(true);
+        int flagsAll = (Integer) mPackFlags.invoke(null, true, true, false, true, true, true);
+        int flagsNoHistMask = (Integer) mPackFlags.invoke(null, false, true, true, false, false, true);
+
+        Method mUboAlloc = memUtilCls.getMethod("nmemAlloc", long.class);
+        Method mUboFree = memUtilCls.getMethod("nmemFree", long.class);
+        Method mUboBuf = memUtilCls.getMethod("memByteBuffer", long.class, int.class);
+        Method mWriteUbo = recCls.getDeclaredMethod("writeWarpParamsUbo",
+                long.class,
+                int.class, int.class, int.class, int.class, int.class, int.class, int.class,
+                mat4fcCls, mat4fcCls, mat4fcCls, mat4fcCls, mat4fcCls, mat4fcCls,
+                Class.forName("org.joml.Vector3fc"), Class.forName("org.joml.Vector3fc"));
+        mWriteUbo.setAccessible(true);
+
+        long uboAddr = (Long) mUboAlloc.invoke(null, 512L);
+        boolean uboLayoutOk = false;
+        try {
+            Object dPos = vec3fCls.getConstructor(float.class, float.class, float.class).newInstance(1.25f, -0.5f, 2.75f);
+            Object hPos = vec3fCls.getConstructor(float.class, float.class, float.class).newInstance(-0.25f, 0.75f, -1.5f);
+            mWriteUbo.invoke(null, uboAddr,
+                    2560, 1440, 3072, 1728, 256, 144, flagsAll,
+                    osInvNomVP, osNomVP, osInvTurnVP, osOldVP, osInvNomVP, osOldVP, dPos, hPos);
+            java.nio.ByteBuffer bb = (java.nio.ByteBuffer) mUboBuf.invoke(null, uboAddr, 448);
+            uboLayoutOk = Math.abs(bb.getFloat(384) - 1.25f) < 1e-6f
+                    && Math.abs(bb.getFloat(388) + 0.5f) < 1e-6f
+                    && Math.abs(bb.getFloat(392) - 2.75f) < 1e-6f
+                    && Math.abs(bb.getFloat(400) + 0.25f) < 1e-6f
+                    && Math.abs(bb.getFloat(404) - 0.75f) < 1e-6f
+                    && Math.abs(bb.getFloat(408) + 1.5f) < 1e-6f
+                    && bb.getInt(416) == 2560
+                    && bb.getInt(420) == 1440
+                    && bb.getInt(424) == flagsAll
+                    && bb.getInt(428) == 0
+                    && bb.getInt(432) == 3072
+                    && bb.getInt(436) == 1728
+                    && bb.getInt(440) == 256
+                    && bb.getInt(444) == 144;
+        } finally {
+            mUboFree.invoke(null, uboAddr);
+        }
+
+        // OverscanManager 帧尾 clear() 后状态归零，避免残留到非 Warp 帧
+        Class<?> osMgrCls = Class.forName("io.tythee.warp.OverscanManager");
+        java.lang.reflect.Constructor<?> osMgrCtor = osMgrCls.getDeclaredConstructor();
+        osMgrCtor.setAccessible(true);
+        Object osMgr = osMgrCtor.newInstance();
+        Field fPlanned = osMgrCls.getDeclaredField("plannedThisFrame");
+        Field fDispW = osMgrCls.getDeclaredField("displayW");
+        Field fWorldW = osMgrCls.getDeclaredField("worldW");
+        fPlanned.setAccessible(true);
+        fDispW.setAccessible(true);
+        fWorldW.setAccessible(true);
+        fPlanned.setBoolean(osMgr, true);
+        fDispW.setInt(osMgr, 2560);
+        fWorldW.setInt(osMgr, 3072);
+        Method mDesiredW = osMgrCls.getDeclaredMethod("getDesiredMainTargetWidth", boolean.class, int.class);
+        mDesiredW.setAccessible(true);
+        int wEligible = (Integer) mDesiredW.invoke(osMgr, true, 2560);
+        int wNotEligible = (Integer) mDesiredW.invoke(osMgr, false, 2560);
+        Method mOsClear = osMgrCls.getDeclaredMethod("clear");
+        mOsClear.setAccessible(true);
+        mOsClear.invoke(osMgr);
+        int wAfterClear = (Integer) mDesiredW.invoke(osMgr, true, 2560);
+        boolean osMgrOk = wEligible == 3072 && wNotEligible == 2560 && wAfterClear == 2560;
+
+        check(String.format(Locale.ROOT,
+                        "N9o 共享录制器 UBO(448B=%s flags=%d/%d) + OverscanManager 清理隔离(%d->%d/%d)",
+                        uboLayoutOk, flagsAll, flagsNoHistMask, wEligible, wNotEligible, wAfterClear),
+                uboLayoutOk && flagsAll == (1 | 2 | 8 | 16 | 32) && flagsNoHistMask == (2 | 4) && osMgrOk);
+
+        // N9p: 超视场贴近 maxTextureSize 上限时的横纵等比保护 + FrameWarpState OOM 自动降级 F3/Internals 反馈
+        int[] limitLayout = new int[4];
+        mOsLayout.invoke(null, 7680, 2160, 20, 8192, limitLayout);
+        double limScaleX = (double) limitLayout[0] / 7680.0;
+        double limScaleY = (double) limitLayout[1] / 2160.0;
+        double limEdgeErrPx = Math.abs(limitLayout[0] - 7680.0 * limScaleY) / (2.0 * Math.max(1.0, limScaleY));
+        boolean limitUniformOk = limitLayout[0] <= 8192 && limitLayout[1] <= 8192
+                && limitLayout[2] > 0 && limitLayout[3] > 0
+                && Math.abs(limScaleX - limScaleY) < 0.002
+                && limEdgeErrPx < 0.55;
+
+        st.clearFault();
+        st.setOverscanOomDegraded(3584, 2016);
+        st.recordAsyncPresent(true, true, true, false, false,
+                240, 1, true, true, true, 0,
+                0.0f, 0.0f, 0.0f, 0.12, 12.0, 240.0);
+        String oomNotice = st.getStatusNoticeForF3();
+        String oomInternals = st.getInternalsSuffix();
+        st.clearOverscanOomDegraded();
+        String clearedNotice = st.getStatusNoticeForF3();
+        String clearedInternals = st.getInternalsSuffix();
+        boolean oomStateOk = oomNotice != null && oomNotice.contains("3584x2016")
+                && oomInternals != null && oomInternals.contains("os:oom-off")
+                && clearedNotice == null
+                && clearedInternals != null && !clearedInternals.contains("os:oom-off");
+
+        check(String.format(Locale.ROOT,
+                        "N9p 超视场上限等比保护(%dx%d edgeErr=%.2fpx) + OOM降级F3反馈(ok=%s)",
+                        limitLayout[0], limitLayout[1], limEdgeErrPx, oomStateOk),
+                limitUniformOk && oomStateOk);
     }
 
     /** 近似 MC 默认字体宽度（忽略 § 颜色码，ASCII=6px，空格=4px，窄符号=2px，方块=6px，中文=9px）。 */

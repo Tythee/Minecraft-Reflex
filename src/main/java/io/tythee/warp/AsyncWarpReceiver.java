@@ -1,8 +1,9 @@
 package io.tythee.warp;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
-import io.tythee.DisplayVBlankClock;
+import io.tythee.DisplayConsumer;
+import io.tythee.FrameDeadlinePolicy;
 import io.tythee.ReflexClient;
 import io.tythee.ReflexScheduler;
 import io.tythee.VBlankPacer;
@@ -26,8 +27,6 @@ import org.lwjgl.vulkan.VkCommandBufferBeginInfo;
 import org.lwjgl.vulkan.VkCommandBufferSubmitInfo;
 import org.lwjgl.vulkan.VkCommandPoolCreateInfo;
 import org.lwjgl.vulkan.VkDependencyInfo;
-import org.lwjgl.vulkan.VkDescriptorBufferInfo;
-import org.lwjgl.vulkan.VkDescriptorImageInfo;
 import org.lwjgl.vulkan.VkDescriptorPoolCreateInfo;
 import org.lwjgl.vulkan.VkDescriptorPoolSize;
 import org.lwjgl.vulkan.VkDescriptorSetAllocateInfo;
@@ -46,9 +45,7 @@ import org.lwjgl.vulkan.VkSemaphoreCreateInfo;
 import org.lwjgl.vulkan.VkSemaphoreSubmitInfo;
 import org.lwjgl.vulkan.VkSemaphoreWaitInfo;
 import org.lwjgl.vulkan.VkSubmitInfo2;
-import org.lwjgl.vulkan.VkWriteDescriptorSet;
 
-import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.concurrent.locks.LockSupport;
@@ -73,9 +70,8 @@ import java.util.concurrent.locks.LockSupport;
 public final class AsyncWarpReceiver {
     public static final AsyncWarpReceiver INSTANCE = new AsyncWarpReceiver();
 
-    private static final int WORKGROUP_SIZE = 16;
     private static final int MAX_SWAPCHAIN_IMAGES = 12;
-    private static final int UBO_USED_BYTES = 432;
+    private static final int UBO_USED_BYTES = WarpComputeRecorder.UBO_USED_BYTES;
     private static final long ACQUIRE_TIMEOUT_NS = 16_000_000L; // 16ms 短超时，确保 pauseAndDrain 快速响应
     private static final long FENCE_TIMEOUT_NS = 500_000_000L;
     private static final long IDLE_PARK_FALLBACK_NS = 10_000_000L; // 统一由 LockSupport.unpark 毫秒/微秒级即时唤醒，10ms 仅作兜底
@@ -101,9 +97,7 @@ public final class AsyncWarpReceiver {
     private volatile boolean vsyncEnabled = false;
     private volatile long publishedVBlankLeadNs =
             FrameWarpPacing.DEFAULT_RX_GPU_WORK_NS + FrameWarpPacing.AdaptivePacer.INITIAL_EXTRA_LEAD_NS + 250_000L;
-    private volatile long publishedBeatNs = 0L;
-    private volatile long publishedPeriodNs = 0L;
-    private volatile boolean publishedBeatIsVBlank = true;
+    private volatile FrameDeadlinePolicy.ConsumerSignal publishedConsumerSignal = null;
     private volatile long publishedNextWarpStartNs = 0L;
 
     // 接收器线程独占的 Vulkan 对象（仅在 workerThread 上创建/使用，暂停或退出后销毁）
@@ -149,6 +143,9 @@ public final class AsyncWarpReceiver {
     private long lastSubmittedVBlankPeriodNs = 0L;
     private boolean lastCycleVsyncMode = false;
     private final long[] vblankClockScratch = new long[2];
+    private final FrameDeadlinePolicy.ConsumerSignal rxDisplaySignal = new FrameDeadlinePolicy.ConsumerSignal();
+    private final FrameDeadlinePolicy.ConsumerSignal rxEffectiveDisplaySignal = new FrameDeadlinePolicy.ConsumerSignal();
+    private final FrameDeadlinePolicy.DeadlinePlan rxDeadlinePlan = new FrameDeadlinePolicy.DeadlinePlan();
 
     private AsyncWarpReceiver() {
     }
@@ -161,16 +158,41 @@ public final class AsyncWarpReceiver {
         return this.publishedVBlankLeadNs;
     }
 
-    public long getPublishedBeatNs() {
-        return this.publishedBeatNs;
+    /** 返回本接收器已发布的周期消费信号快照（尚未产拍或处于透传态时为 {@code null}）。 */
+    public FrameDeadlinePolicy.ConsumerSignal getPublishedConsumerSignal() {
+        return this.publishedConsumerSignal;
     }
 
-    public long getPublishedPeriodNs() {
-        return this.publishedPeriodNs;
-    }
-
-    public boolean isPublishedBeatVBlank() {
-        return this.publishedBeatIsVBlank;
+    /**
+     * 解析本接收器面向紧邻上游（世界渲染）的实时消费信号（由主线程无锁调用，零堆分配）：
+     * 从 {@link DisplayConsumer} 采样显示器信号，再由 {@link FrameWarpPacing#resolveReceiverUpstreamSignal}
+     * 按当前多倍补帧 / 1:1 透传模式决定吸收或透传 VRR / VBlank 信号。
+     */
+    public void resolveUpstreamSignal(
+            long nowNs,
+            boolean multiFrameAsync,
+            boolean vsyncActive,
+            boolean vrrEnabled,
+            boolean windowIconified,
+            long[] callerVBlankScratch,
+            FrameDeadlinePolicy.ConsumerSignal callerDisplayScratch,
+            FrameDeadlinePolicy.ConsumerSignal out) {
+        DisplayConsumer.sample(
+                this.targetRefreshHz,
+                vsyncActive,
+                vrrEnabled,
+                windowIconified,
+                this.onPrimaryMonitor,
+                true,
+                callerVBlankScratch,
+                callerDisplayScratch);
+        FrameWarpPacing.resolveReceiverUpstreamSignal(
+                nowNs,
+                multiFrameAsync,
+                callerDisplayScratch,
+                this.publishedConsumerSignal,
+                this.publishedVBlankLeadNs,
+                out);
     }
 
     /** 返回接收器下一次准备采样位姿并启动重投影的纳秒时刻（供主线程在解耦空闲期紧贴该时刻前采样本帧位姿）。 */
@@ -223,9 +245,7 @@ public final class AsyncWarpReceiver {
         this.nextVBlankTargetNs = 0L;
         this.lastSubmittedVBlankTargetNs = 0L;
         this.lastSubmittedVBlankPeriodNs = 0L;
-        this.publishedBeatNs = 0L;
-        this.publishedPeriodNs = 0L;
-        this.publishedBeatIsVBlank = true;
+        this.publishedConsumerSignal = null;
         this.publishedNextWarpStartNs = 0L;
         this.pacer.resetSession();
     }
@@ -579,39 +599,72 @@ public final class AsyncWarpReceiver {
             return false;
         }
 
-        // 输出节拍门控（在借用信箱槽位与 acquireNextImage 之前完成，保证不提前锁槽且在临界点消费最新世界帧与位姿）：
-        //   1) 原版垂直同步开启（非 VRR）且硬件 VBlank 时钟可用且目标为刷新率整数分频 -> 闭环 Just-in-Time VBlank 前一刻扭曲（兼容 MAILBOX/FIFO）；
-        //   2) 指定输出帧数（任意非整数分频或关闭 V-Sync）或 VRR 自动防撞顶模式 -> 零累积漂移相位锁步定时器；
-        //   3) 自动关闭 V-Sync 仅降延迟 -> 新世界帧零等待立刻上屏，中间重投影帧按刷新率上限节流；
-        //   4) 无硬件 VBlank 时钟的自动 FIFO -> 交给交换链硬件背压自然同步。
+        // 统一三态物理消费信号策略门控（在借用信箱槽位与 acquireNextImage 之前完成，保证不提前锁槽且在临界点消费最新世界帧与位姿）：
+        //   下游消费者 = DisplayConsumer（只汇报 FREE / VRR(maxRefreshHz) / FIXED_RATE 三类物理事实）；
+        //   多倍异步模式下由接收器消费显示器信号并按策略层自行消化 VRR 上限；
+        //   1:1 透传模式下仅在带相位 FIXED_RATE 时做 VBlank 前扭曲，VRR 与无相位 FIXED_RATE 透传给上游世界侧处理。
         long committedVBlankTargetNs = 0L;
         long committedVBlankPeriodNs = 0L;
+        int committedVBlankStepDiv = 1;
         boolean missedVBlankBeatThisCycle = false;
         long committedPhaseIntervalNs = 0L;
         long phaseWakeNs = 0L;
         boolean vblankAlignedThisCycle = false;
 
-        boolean tryVBlankLattice = vsyncMode && !vrrAutoCap
-                && DisplayVBlankClock.sample(targetRefreshHz, onPrimaryMonitor, vblankClockScratch);
-        int vblankStepDiv = 0;
-        if (tryVBlankLattice) {
-            vblankStepDiv = explicitTargetFps
-                    ? FrameWarpPacing.computeVBlankStepDivisor(effectiveOutputHz, vblankClockScratch[1])
-                    : 1;
+        DisplayConsumer.sample(
+                targetRefreshHz,
+                vsyncMode,
+                vrrAutoCap,
+                false,
+                onPrimaryMonitor,
+                true,
+                vblankClockScratch,
+                rxDisplaySignal);
+
+        double rxOwnCapHz = 0.0;
+        if (explicitTargetFps) {
+            double reqHz = Math.max(1.0, Math.min(1000.0, (double) configuredTargetFps));
+            // 无相位 FIXED_RATE（副屏/Linux FIFO）且满刷目标：直连交换链硬件 FIFO 背压同步，不叠无锚软件定时器
+            boolean unphasedFixed = rxDisplaySignal.isFixedRate() && !rxDisplaySignal.hasFixedPhase();
+            double displayFixedHz = rxDisplaySignal.getFixedRateHz();
+            boolean deferToHardwareFifo = unphasedFixed && fifoMode
+                    && displayFixedHz > 1.0 && reqHz >= displayFixedHz - 0.5;
+            if (!deferToHardwareFifo) {
+                rxOwnCapHz = (rxDisplaySignal.isFixedRate() && displayFixedHz > 1.0)
+                        ? Math.min(reqHz, displayFixedHz)
+                        : reqHz;
+            }
+            rxEffectiveDisplaySignal.copyFrom(rxDisplaySignal);
+        } else if (rxDisplaySignal.hasFixedPhase()) {
+            rxEffectiveDisplaySignal.copyFrom(rxDisplaySignal);
+        } else {
+            // 1:1 透传且非带相位 VBlank（FREE / VRR / 无相位 FIFO）：接收器本身零等待即时重投影，限速由上游世界侧承担
+            rxEffectiveDisplaySignal.setFree();
         }
 
-        if (tryVBlankLattice && vblankStepDiv >= 1) {
-            long nowNs = System.nanoTime();
-            long vbAnchor = vblankClockScratch[0];
-            long vbPeriod = vblankClockScratch[1];
+        long paceNowNs = System.nanoTime();
+        FrameDeadlinePolicy.resolve(
+                paceNowNs,
+                rxEffectiveDisplaySignal,
+                rxOwnCapHz,
+                true,
+                false,
+                FrameWarpPacing.AdaptivePacer.BASE_CPU_RECORD_NS,
+                pacer.getSmoothedGpuWorkNs(),
+                rxDeadlinePlan);
+
+        if (rxDeadlinePlan.usesConsumerAlignment()) {
+            long vbAnchor = rxDeadlinePlan.deadlineAnchorNs;
+            long vbPeriod = rxDeadlinePlan.baseLatticePeriodNs;
+            int vblankStepDiv = rxDeadlinePlan.stepMultiple;
             long rxLeadNs = pacer.computeVBlankLeadNs(vbPeriod);
             this.publishedVBlankLeadNs = rxLeadNs;
             long minCommitWindowNs = pacer.computeMinCommitWindowNs(rxLeadNs);
             long targetVb = FrameWarpPacing.selectNextVBlankTarget(
-                    nowNs, nextVBlankTargetNs, vbAnchor, vbPeriod, rxLeadNs, minCommitWindowNs, vblankStepDiv);
+                    paceNowNs, nextVBlankTargetNs, vbAnchor, vbPeriod, rxLeadNs, minCommitWindowNs, vblankStepDiv);
             long wakeTargetNs = targetVb - rxLeadNs;
             this.publishedNextWarpStartNs = wakeTargetNs;
-            long remainNs = wakeTargetNs - nowNs;
+            long remainNs = wakeTargetNs - paceNowNs;
             long parkBudgetNs = pacer.computeParkBudgetNs(remainNs, PACE_MAX_PARK_CHUNK_NS);
             if (parkBudgetNs > 0L) {
                 nextParkNanos = parkBudgetNs;
@@ -627,70 +680,63 @@ public final class AsyncWarpReceiver {
             if (explicitTargetFps && nextVBlankTargetNs > 0L) {
                 long expectedNext = VBlankPacer.snapToLattice(
                         nextVBlankTargetNs + vbPeriod * vblankStepDiv, vbAnchor, vbPeriod);
-                if (targetVb > expectedNext + (vbPeriod >>> 1) && (nowNs - expectedNext) < vbPeriod * 4L) {
+                if (targetVb > expectedNext + (vbPeriod >>> 1) && (paceNowNs - expectedNext) < vbPeriod * 4L) {
                     missedVBlankBeatThisCycle = true;
                 }
             }
             committedVBlankTargetNs = targetVb;
             committedVBlankPeriodNs = vbPeriod;
+            committedVBlankStepDiv = vblankStepDiv;
             vblankAlignedThisCycle = true;
             nextPhaseTargetNs = 0L;
             lastPhaseIntervalNs = 0L;
-        } else {
-            // 若硬件 VBlank 时钟不可用且处于 FIFO 满刷目标（>= 物理刷新率），交由硬件 FIFO 背压自然同步，避免无锚软件定时器与硬件刷新率相位打架
-            boolean deferToHardwareFifo = fifoMode && !vrrAutoCap
-                    && targetRefreshHz > 1.0 && effectiveOutputHz >= targetRefreshHz - 0.5;
-            double phasePaceHz = explicitTargetFps
-                    ? (deferToHardwareFifo ? 0.0 : effectiveOutputHz)
-                    : 0.0;
-            if (phasePaceHz > 1.0) {
-                long intervalNs = Math.max(1_000_000L, Math.round(1_000_000_000.0 / phasePaceHz));
-                if (intervalNs != lastPhaseIntervalNs) {
-                    lastPhaseIntervalNs = intervalNs;
-                    nextPhaseTargetNs = 0L;
-                }
-                long nowNs = System.nanoTime();
-                if (nextPhaseTargetNs > 0L) {
-                    this.publishedNextWarpStartNs = nextPhaseTargetNs;
-                    long remainNs = nextPhaseTargetNs - nowNs;
-                    long parkBudgetNs = pacer.computeParkBudgetNs(remainNs, PACE_MAX_PARK_CHUNK_NS);
-                    if (parkBudgetNs > 0L) {
-                        nextParkNanos = parkBudgetNs;
-                        nextParkIsPacing = true;
-                        return false;
-                    }
-                    if (remainNs > 50_000L) {
-                        spinUntil(nextPhaseTargetNs);
-                    }
-                    if (pauseRequested || !enabled) {
-                        return false;
-                    }
-                }
-                phaseWakeNs = System.nanoTime();
-                committedPhaseIntervalNs = intervalNs;
-                nextVBlankTargetNs = 0L;
-            } else {
+        } else if (rxDeadlinePlan.mode == FrameDeadlinePolicy.DeadlineMode.SELF_CAP
+                && rxDeadlinePlan.capIntervalNs > 0L) {
+            long intervalNs = Math.max(1_000_000L, rxDeadlinePlan.capIntervalNs);
+            if (intervalNs != lastPhaseIntervalNs) {
+                lastPhaseIntervalNs = intervalNs;
                 nextPhaseTargetNs = 0L;
-                lastPhaseIntervalNs = 0L;
-                nextVBlankTargetNs = 0L;
-                if (!hasNewGameFrame && !fifoMode) {
-                    // 等待 rxFence 期间可能有新世界帧完工，先复查一次避免白白节流
-                    long refreshedSubmit = querySemaphoreCounter(dev.vkDevice(), sem);
-                    if (refreshedSubmit > completedSubmit) {
-                        completedSubmit = refreshedSubmit;
-                        long refreshedSeq = mailbox.peekLatestCompletedFrameSeq(completedSubmit);
-                        if (refreshedSeq > 0L && refreshedSeq != lastPresentedFrameSeq) {
-                            hasNewGameFrame = true;
-                        }
+            }
+            if (nextPhaseTargetNs > 0L) {
+                this.publishedNextWarpStartNs = nextPhaseTargetNs;
+                long remainNs = nextPhaseTargetNs - paceNowNs;
+                long parkBudgetNs = pacer.computeParkBudgetNs(remainNs, PACE_MAX_PARK_CHUNK_NS);
+                if (parkBudgetNs > 0L) {
+                    nextParkNanos = parkBudgetNs;
+                    nextParkIsPacing = true;
+                    return false;
+                }
+                if (remainNs > 50_000L) {
+                    spinUntil(nextPhaseTargetNs);
+                }
+                if (pauseRequested || !enabled) {
+                    return false;
+                }
+            }
+            phaseWakeNs = System.nanoTime();
+            committedPhaseIntervalNs = intervalNs;
+            nextVBlankTargetNs = 0L;
+        } else {
+            nextPhaseTargetNs = 0L;
+            lastPhaseIntervalNs = 0L;
+            nextVBlankTargetNs = 0L;
+            if (!hasNewGameFrame && !fifoMode) {
+                // 等待 rxFence 期间可能有新世界帧完工，先复查一次避免白白节流
+                long refreshedSubmit = querySemaphoreCounter(dev.vkDevice(), sem);
+                if (refreshedSubmit > completedSubmit) {
+                    completedSubmit = refreshedSubmit;
+                    long refreshedSeq = mailbox.peekLatestCompletedFrameSeq(completedSubmit);
+                    if (refreshedSeq > 0L && refreshedSeq != lastPresentedFrameSeq) {
+                        hasNewGameFrame = true;
                     }
-                    if (!hasNewGameFrame) {
-                        long minIntervalNs = Math.round(1_000_000_000.0 / effectiveOutputHz);
-                        long nowNs = System.nanoTime();
-                        if (lastPresentNs > 0L && (nowNs - lastPresentNs) < minIntervalNs) {
-                            nextParkNanos = Math.min(minIntervalNs - (nowNs - lastPresentNs), PACE_MAX_PARK_CHUNK_NS);
-                            nextParkIsPacing = false;
-                            return false;
-                        }
+                }
+                if (!hasNewGameFrame) {
+                    long minIntervalNs = Math.round(1_000_000_000.0 / effectiveOutputHz);
+                    long nowNs = System.nanoTime();
+                    if (lastPresentNs > 0L && (nowNs - lastPresentNs) < minIntervalNs) {
+                        nextParkNanos = Math.min(minIntervalNs - (nowNs - lastPresentNs), PACE_MAX_PARK_CHUNK_NS);
+                        nextParkIsPacing = false;
+                        return false;
                     }
                 }
             }
@@ -716,7 +762,9 @@ public final class AsyncWarpReceiver {
         try {
             FrameMailbox.FrameSlot cur = acquiredPair.current;
             FrameMailbox.FrameSlot hist = acquiredPair.history;
-            if (cur == null || cur.width != engine.getResWidth() || cur.height != engine.getResHeight()) {
+            if (cur == null
+                    || cur.width != engine.getSrcWidth() || cur.height != engine.getSrcHeight()
+                    || cur.dstWidth != engine.getDstWidth() || cur.dstHeight != engine.getDstHeight()) {
                 return false;
             }
 
@@ -788,20 +836,22 @@ public final class AsyncWarpReceiver {
                 Matrix4f activeViewRot = useFoldedSpace ? livePose.viewRot : livePose.rawViewRot;
                 newVP.set(activeProj).mul(activeViewRot);
                 viewProjChanged = !FrameMailbox.LiveCameraPose.matricesClose(cur.oldViewRot, activeViewRot)
-                        || !mat4Close(cur.oldVP, newVP);
+                        || !mat4Close(cur.nominalVP, newVP);
                 invNewVP.set(newVP).invert();
                 matOk = Float.isFinite(invNewVP.m00()) && Float.isFinite(invNewVP.m33());
             } else {
-                newVP.set(cur.oldVP);
-                invNewVP.set(cur.invOldVP);
+                newVP.set(cur.nominalVP);
+                invNewVP.set(cur.invNominalVP);
                 matOk = true;
             }
 
-            boolean isIdentity = !matOk
-                    || (!viewProjChanged && FrameWarpMath.isNegligibleDelta(dYawDeg, dPitchDeg, dPosBlocks));
-            if (isIdentity) {
-                newVP.set(cur.oldVP);
-                invNewVP.set(cur.invOldVP);
+            boolean isIdentity = (!matOk && cur.exactCenterCrop)
+                    || (matOk && cur.exactCenterCrop
+                        && !viewProjChanged
+                        && FrameWarpMath.isNegligibleDelta(dYawDeg, dPitchDeg, dPosBlocks));
+            if (!matOk || isIdentity) {
+                newVP.set(cur.nominalVP);
+                invNewVP.set(cur.invNominalVP);
                 deltaPosOldMinusNew.zero();
                 dYawDeg = 0.0f;
                 dPitchDeg = 0.0f;
@@ -821,34 +871,22 @@ public final class AsyncWarpReceiver {
                         histDeltaPosOldMinusNew);
             }
 
-            int flags = 0;
-            if (effectiveUse6DoF) flags |= 1;
-            if (cur.hasHud) flags |= 2;
-            if (isIdentity) flags |= 4;
-            if (cur.hasHandMask) flags |= 8;
-            if (useHistory) flags |= 16;
-            if (useHistory && hist != null && hist.hasHandMask) flags |= 32;
+            int flags = WarpComputeRecorder.packFlags(
+                    effectiveUse6DoF,
+                    cur.hasHud,
+                    isIdentity,
+                    cur.hasHandMask,
+                    useHistory,
+                    useHistory && hist != null && hist.hasHandMask);
 
-            // 写入接收器独占 UBO
-            ByteBuffer uboBuf = MemoryUtil.memByteBuffer(rxUboMappedAddr, UBO_USED_BYTES);
-            cur.invOldVP.get(0, uboBuf);
-            newVP.get(64, uboBuf);
-            invNewVP.get(128, uboBuf);
-            cur.oldVP.get(192, uboBuf);
-            (useHistory && hist != null ? hist.invOldVP : cur.invOldVP).get(256, uboBuf);
-            (useHistory && hist != null ? hist.oldVP : cur.oldVP).get(320, uboBuf);
-            uboBuf.putFloat(384, deltaPosOldMinusNew.x);
-            uboBuf.putFloat(388, deltaPosOldMinusNew.y);
-            uboBuf.putFloat(392, deltaPosOldMinusNew.z);
-            uboBuf.putFloat(396, 0.0f);
-            uboBuf.putFloat(400, histDeltaPosOldMinusNew.x);
-            uboBuf.putFloat(404, histDeltaPosOldMinusNew.y);
-            uboBuf.putFloat(408, histDeltaPosOldMinusNew.z);
-            uboBuf.putFloat(412, 0.0f);
-            uboBuf.putInt(416, cur.width);
-            uboBuf.putInt(420, cur.height);
-            uboBuf.putInt(424, flags);
-            uboBuf.putInt(428, 0);
+            // 写入接收器独占 UBO（与同步回退路径共用同一 std140 编码器）
+            WarpComputeRecorder.writeWarpParamsUbo(
+                    rxUboMappedAddr,
+                    cur.dstWidth, cur.dstHeight, cur.width, cur.height, cur.marginX, cur.marginY, flags,
+                    cur.invOldVP, newVP, invNewVP, cur.oldVP,
+                    useHistory && hist != null ? hist.invOldVP : cur.invOldVP,
+                    useHistory && hist != null ? hist.oldVP : cur.oldVP,
+                    deltaPosOldMinusNew, histDeltaPosOldMinusNew);
             Vma.vmaFlushAllocation(rxVma, rxUboAlloc, 0L, UBO_USED_BYTES);
 
             int curIdx = cur.index;
@@ -860,58 +898,9 @@ public final class AsyncWarpReceiver {
             checkVk(VK10.vkResetCommandBuffer(rxCommandBuffer, 0), "vkResetCommandBuffer(rx)");
 
             try (MemoryStack stack = MemoryStack.stackPush()) {
-                VkDescriptorBufferInfo.Buffer uboInfo = VkDescriptorBufferInfo.calloc(1, stack);
-                uboInfo.buffer(rxUboBuffer).offset(0L).range(UBO_USED_BYTES);
-
-                VkDescriptorBufferInfo.Buffer ssboInfo = VkDescriptorBufferInfo.calloc(1, stack);
-                ssboInfo.buffer(engine.getDepthAtomicBuffer()).offset(0L).range(engine.getDepthAtomicBytes());
-
-                VkDescriptorBufferInfo.Buffer histSsboInfo = VkDescriptorBufferInfo.calloc(1, stack);
-                histSsboInfo.buffer(engine.getHistDepthAtomicBuffer()).offset(0L).range(engine.getDepthAtomicBytes());
-
                 long hudView = cur.hasHud ? engine.getSnapHudView(curIdx) : engine.getSnapColorView(curIdx);
-                int pyrLevels = engine.getPyrLevels();
-                int l1 = (pyrLevels >= 2) ? 1 : 0;
-                VkDescriptorImageInfo.Buffer imgInfos = VkDescriptorImageInfo.calloc(12, stack);
-                imgInfos.get(0).sampler(engine.getLinearSampler()).imageView(engine.getSnapColorView(curIdx)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(1).sampler(engine.getNearestSampler()).imageView(engine.getSnapDepthView(curIdx)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(2).sampler(engine.getNearestSampler()).imageView(engine.getSnapHandMaskView(curIdx)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(3).sampler(engine.getNearestSampler()).imageView(hudView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(4).sampler(VK10.VK_NULL_HANDLE).imageView(engine.getWarpOutStorageView()).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(5).sampler(engine.getLinearSampler()).imageView(engine.getSnapColorView(histIdx)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(6).sampler(engine.getNearestSampler()).imageView(engine.getSnapDepthView(histIdx)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(7).sampler(engine.getNearestSampler()).imageView(engine.getSnapHandMaskView(histIdx)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(8).sampler(VK10.VK_NULL_HANDLE).imageView(engine.getPyrColorView(0)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(9).sampler(VK10.VK_NULL_HANDLE).imageView(engine.getPyrDepthView(0)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(10).sampler(VK10.VK_NULL_HANDLE).imageView(engine.getPyrColorView(l1)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(11).sampler(VK10.VK_NULL_HANDLE).imageView(engine.getPyrDepthView(l1)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-
-                VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(15, stack);
-                writes.get(0).sType$Default().dstSet(rxDescriptorSet).dstBinding(0).descriptorCount(1)
-                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).pBufferInfo(uboInfo);
-                for (int i = 0; i < 4; i++) {
-                    writes.get(1 + i).sType$Default().dstSet(rxDescriptorSet).dstBinding(1 + i).descriptorCount(1)
-                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-                            .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(i), 1));
-                }
-                writes.get(5).sType$Default().dstSet(rxDescriptorSet).dstBinding(5).descriptorCount(1)
-                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(ssboInfo);
-                writes.get(6).sType$Default().dstSet(rxDescriptorSet).dstBinding(6).descriptorCount(1)
-                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                        .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(4), 1));
-                for (int i = 0; i < 3; i++) {
-                    writes.get(7 + i).sType$Default().dstSet(rxDescriptorSet).dstBinding(7 + i).descriptorCount(1)
-                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-                            .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(5 + i), 1));
-                }
-                writes.get(10).sType$Default().dstSet(rxDescriptorSet).dstBinding(10).descriptorCount(1)
-                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(histSsboInfo);
-                for (int i = 0; i < 4; i++) {
-                    writes.get(11 + i).sType$Default().dstSet(rxDescriptorSet).dstBinding(11 + i).descriptorCount(1)
-                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                            .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(8 + i), 1));
-                }
-                VK10.vkUpdateDescriptorSets(dev.vkDevice(), writes, null);
+                WarpComputeRecorder.updateWarpDescriptorSet(
+                        dev.vkDevice(), stack, rxDescriptorSet, rxUboBuffer, 0L, engine, curIdx, histIdx, hudView);
 
                 VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack)
                         .sType$Default()
@@ -924,98 +913,22 @@ public final class AsyncWarpReceiver {
                     VK10.vkCmdWriteTimestamp(rxCommandBuffer, VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, rxTimestampPool, 0);
                 }
 
-                int gx = (cur.width + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-                int gy = (cur.height + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-                LongBuffer setBuf = stack.longs(rxDescriptorSet);
-                long pipeLayout = engine.getWarpPipelineLayout();
-
-                if (!isIdentity) {
-                    if (effectiveUse6DoF) {
-                        VK10.vkCmdFillBuffer(rxCommandBuffer, engine.getDepthAtomicBuffer(), 0L, engine.getDepthAtomicBytes(), 0);
-                        if (useHistory) {
-                            VK10.vkCmdFillBuffer(rxCommandBuffer, engine.getHistDepthAtomicBuffer(), 0L, engine.getDepthAtomicBytes(), 0);
-                        }
-                        recordComputeBarrier(rxCommandBuffer, stack,
-                                KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
-                                KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                WarpComputeRecorder.recordWarpComputePasses(
+                        rxCommandBuffer, stack, engine, rxDescriptorSet,
+                        cur.width, cur.height, cur.dstWidth, cur.dstHeight,
+                        isIdentity, effectiveUse6DoF, useHistory,
+                        (cb, memStack, fromTransfer, needWrite) -> recordComputeBarrier(
+                                cb, memStack,
+                                fromTransfer
+                                        ? KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
+                                        : KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                fromTransfer
+                                        ? KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR
+                                        : KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
                                 KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                KHRSynchronization2.VK_ACCESS_2_SHADER_READ_BIT_KHR | KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-
-                        VK10.vkCmdBindPipeline(rxCommandBuffer, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, engine.getSplatPipeline());
-                        VK10.vkCmdBindDescriptorSets(rxCommandBuffer, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, setBuf, null);
-                        VK10.vkCmdDispatch(rxCommandBuffer, gx, gy, 1);
-
-                        recordComputeBarrier(rxCommandBuffer, stack,
-                                KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                                KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                KHRSynchronization2.VK_ACCESS_2_SHADER_READ_BIT_KHR);
-                    }
-
-                    // Pass 1: 重投影与历史帧回退写入金字塔 L0
-                    VK10.vkCmdBindPipeline(rxCommandBuffer, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, engine.getWarpInitPipeline());
-                    VK10.vkCmdBindDescriptorSets(rxCommandBuffer, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, setBuf, null);
-                    VK10.vkCmdDispatch(rxCommandBuffer, gx, gy, 1);
-
-                    recordComputeBarrier(rxCommandBuffer, stack,
-                            KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                            KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                            KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                            KHRSynchronization2.VK_ACCESS_2_SHADER_READ_BIT_KHR);
-
-                    // Pass 2 & 3: 深度感知 Push-Pull 金字塔补洞（单像素 O(1) 常量开销，零射线步进条纹）
-                    if (pyrLevels >= 2) {
-                        long pyrLayout = engine.getPyrPipelineLayout();
-                        IntBuffer pc = stack.mallocInt(4);
-                        LongBuffer pyrSetBuf = stack.mallocLong(1);
-
-                        VK10.vkCmdBindPipeline(rxCommandBuffer, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, engine.getPyrPullPipeline());
-                        for (int lvl = 0; lvl < pyrLevels - 1; lvl++) {
-                            int sw = engine.getPyrWidth(lvl);
-                            int sh = engine.getPyrHeight(lvl);
-                            int dw = engine.getPyrWidth(lvl + 1);
-                            int dh = engine.getPyrHeight(lvl + 1);
-                            pyrSetBuf.put(0, engine.getPyrPullSet(lvl));
-                            VK10.vkCmdBindDescriptorSets(rxCommandBuffer, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pyrLayout, 0, pyrSetBuf, null);
-                            pc.put(0, sw).put(1, sh).put(2, dw).put(3, dh);
-                            VK10.vkCmdPushConstants(rxCommandBuffer, pyrLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
-                            VK10.vkCmdDispatch(rxCommandBuffer,
-                                    (dw + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE,
-                                    (dh + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE, 1);
-                            recordComputeBarrier(rxCommandBuffer, stack,
-                                    KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                    KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                                    KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                    KHRSynchronization2.VK_ACCESS_2_SHADER_READ_BIT_KHR | KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-                        }
-
-                        if (pyrLevels >= 3) {
-                            VK10.vkCmdBindPipeline(rxCommandBuffer, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, engine.getPyrPushPipeline());
-                            for (int fine = pyrLevels - 2; fine >= 1; fine--) {
-                                int cw = engine.getPyrWidth(fine + 1);
-                                int ch = engine.getPyrHeight(fine + 1);
-                                int fw = engine.getPyrWidth(fine);
-                                int fh = engine.getPyrHeight(fine);
-                                pyrSetBuf.put(0, engine.getPyrPushSet(fine - 1));
-                                VK10.vkCmdBindDescriptorSets(rxCommandBuffer, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pyrLayout, 0, pyrSetBuf, null);
-                                pc.put(0, cw).put(1, ch).put(2, fw).put(3, fh);
-                                VK10.vkCmdPushConstants(rxCommandBuffer, pyrLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
-                                VK10.vkCmdDispatch(rxCommandBuffer,
-                                        (fw + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE,
-                                        (fh + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE, 1);
-                                recordComputeBarrier(rxCommandBuffer, stack,
-                                        KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                        KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                                        KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                        KHRSynchronization2.VK_ACCESS_2_SHADER_READ_BIT_KHR | KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-                            }
-                        }
-                    }
-                }
-
-                VK10.vkCmdBindPipeline(rxCommandBuffer, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, engine.getCompositePipeline());
-                VK10.vkCmdBindDescriptorSets(rxCommandBuffer, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, setBuf, null);
-                VK10.vkCmdDispatch(rxCommandBuffer, gx, gy, 1);
+                                needWrite
+                                        ? (KHRSynchronization2.VK_ACCESS_2_SHADER_READ_BIT_KHR | KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                                        : KHRSynchronization2.VK_ACCESS_2_SHADER_READ_BIT_KHR));
 
                 if (recordTimestamps) {
                     // 槽 1 落点在 Compute 阶段结束且位于 TRANSFER_BIT 等待 rxAcquireSemaphore 之前，
@@ -1054,8 +967,8 @@ public final class AsyncWarpReceiver {
                 KHRSynchronization2.vkCmdPipelineBarrier2KHR(rxCommandBuffer, preDep);
 
                 // Y-Flip Blit（与 RenderPearl VulkanGpuSurface#blitFromTexture 严格一致）
-                int blitW = Math.min(swWidth, cur.width);
-                int blitH = Math.min(swHeight, cur.height);
+                int blitW = Math.min(swWidth, cur.dstWidth);
+                int blitH = Math.min(swHeight, cur.dstHeight);
                 VkOffset3D.Buffer srcOffsets = VkOffset3D.calloc(2, stack);
                 srcOffsets.get(0).set(0, 0, 0);
                 srcOffsets.get(1).set(blitW, blitH, 1);
@@ -1160,6 +1073,7 @@ public final class AsyncWarpReceiver {
                     }
                 }
                 checkVk(subRes, "vkQueueSubmit2KHR(rx)");
+                engine.markWarpOutputValid();
                 rxTimestampPending = recordTimestamps;
 
                 // Present：1:1 模式下按需补齐原生 Reflex / Anti-Lag 2 PRESENT 标记与 PresentID 归因
@@ -1207,39 +1121,20 @@ public final class AsyncWarpReceiver {
                     nextVBlankTargetNs = committedVBlankTargetNs;
                     lastSubmittedVBlankTargetNs = committedVBlankTargetNs;
                     lastSubmittedVBlankPeriodNs = committedVBlankPeriodNs;
-                    long stepNs = committedVBlankPeriodNs * Math.max(1, vblankStepDiv);
-                    this.publishedBeatNs = committedVBlankTargetNs;
-                    this.publishedPeriodNs = stepNs;
-                    this.publishedBeatIsVBlank = true;
+                    long stepNs = committedVBlankPeriodNs * Math.max(1, committedVBlankStepDiv);
                     long projectedGpuDoneNs = submitDoneNs + pacer.getSmoothedGpuWorkNs();
                     long lateByNs = projectedGpuDoneNs - committedVBlankTargetNs;
                     pacer.recordVBlankOutcome(missedVBlankBeatThisCycle, lateByNs, committedVBlankPeriodNs);
                     long nextLeadNs = pacer.computeVBlankLeadNs(committedVBlankPeriodNs);
                     this.publishedVBlankLeadNs = nextLeadNs;
-                    this.publishedNextWarpStartNs = committedVBlankTargetNs + stepNs - nextLeadNs;
-                } else if (committedPhaseIntervalNs <= 0L) {
-                    this.publishedBeatNs = 0L;
-                    this.publishedPeriodNs = 0L;
-                    this.publishedNextWarpStartNs = 0L;
+                    long nextStartNs = committedVBlankTargetNs + stepNs - nextLeadNs;
+                    this.publishedNextWarpStartNs = nextStartNs;
+                    this.publishedConsumerSignal = FrameDeadlinePolicy.ConsumerSignal.fixedRate(
+                            nextStartNs, stepNs, "pre-warp");
                 }
             }
 
             long doneNs = System.nanoTime();
-            if (committedVBlankTargetNs > 0L) {
-                // VBlank 状态与闭环反馈已在提交后立即更新
-            } else if (committedPhaseIntervalNs > 0L) {
-                long nextTarget = FrameWarpPacing.advancePhaseTarget(
-                        nextPhaseTargetNs, phaseWakeNs, committedPhaseIntervalNs);
-                if (doneNs > nextTarget + (committedPhaseIntervalNs >>> 1)) {
-                    nextTarget = doneNs + committedPhaseIntervalNs;
-                }
-                nextPhaseTargetNs = nextTarget;
-                this.publishedBeatNs = nextTarget;
-                this.publishedPeriodNs = committedPhaseIntervalNs;
-                this.publishedBeatIsVBlank = false;
-                this.publishedNextWarpStartNs = nextTarget;
-            }
-
             if (lastPresentNs > 0L) {
                 long dt = doneNs - lastPresentNs;
                 if (dt > 0L && dt < 2_000_000_000L) {
@@ -1248,6 +1143,34 @@ public final class AsyncWarpReceiver {
                 }
             }
             lastPresentNs = doneNs;
+
+            if (committedVBlankTargetNs > 0L) {
+                // VBlank 采样信号与闭环反馈已在提交后立即更新
+            } else if (committedPhaseIntervalNs > 0L) {
+                long nextTarget = FrameWarpPacing.advancePhaseTarget(
+                        nextPhaseTargetNs, phaseWakeNs, committedPhaseIntervalNs);
+                if (doneNs > nextTarget + (committedPhaseIntervalNs >>> 1)) {
+                    nextTarget = doneNs + committedPhaseIntervalNs;
+                }
+                nextPhaseTargetNs = nextTarget;
+                this.publishedNextWarpStartNs = nextTarget;
+                this.publishedConsumerSignal = FrameDeadlinePolicy.ConsumerSignal.fixedRate(
+                        nextTarget, committedPhaseIntervalNs, "pre-warp");
+            } else if (explicitTargetFps && fifoMode) {
+                // 无 DWM VBlank 时钟的固定 FIFO 满刷场景（副屏/Linux）：按实测 FIFO 呈现周期暴露带相位固定频率信号，
+                // 让上游世界渲染统一通过 ALIGN_CONSUMER 完成同频/整数分频对齐
+                long fifoPeriodNs = (smoothedPresentIntervalNs >= 1_000_000.0 && smoothedPresentIntervalNs <= 50_000_000.0)
+                        ? Math.round(smoothedPresentIntervalNs)
+                        : Math.max(1_000_000L, Math.round(1_000_000_000.0 / effectiveOutputHz));
+                long nextStartNs = warpStartNs + fifoPeriodNs;
+                this.publishedNextWarpStartNs = nextStartNs;
+                this.publishedConsumerSignal = FrameDeadlinePolicy.ConsumerSignal.fixedRate(
+                        nextStartNs, fifoPeriodNs, "pre-warp");
+            } else {
+                this.publishedConsumerSignal = null;
+                this.publishedNextWarpStartNs = 0L;
+            }
+
             lastPresentedFrameSeq = cur.frameSeq;
             lastPresentedPose = poseValidForCur ? livePose : null;
 
@@ -1267,6 +1190,7 @@ public final class AsyncWarpReceiver {
                     vsyncMode,
                     vblankAlignedThisCycle,
                     this.usingDedicatedQueue,
+                    cur.overscanPercent,
                     dYawDeg,
                     dPitchDeg,
                     dPosBlocks,

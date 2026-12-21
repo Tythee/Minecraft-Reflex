@@ -1,6 +1,6 @@
 package io.tythee.warp;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 
@@ -195,6 +195,12 @@ public final class FrameMailbox {
         public long continuityEpoch = 0L;
         public int width = 0;
         public int height = 0;
+        public int dstWidth = 0;
+        public int dstHeight = 0;
+        public int marginX = 0;
+        public int marginY = 0;
+        public int overscanPercent = 0;
+        public boolean exactCenterCrop = true;
         public boolean mode6DoF = false;
         public boolean hasHud = false;
         public boolean hasHandMask = false;
@@ -207,10 +213,15 @@ public final class FrameMailbox {
         public double camPosZ = 0.0;
         public float oldYRot = 0.0f;
         public float oldXRot = 0.0f;
+        /** 名义显示投影矩阵（用于静止帧比较与实时投影不可用时的默认目标投影）。 */
         public final Matrix4f projMatrix = new Matrix4f();
         public final Matrix4f oldViewRot = new Matrix4f();
+        /** 世界渲染实际使用的 VP（开启超视场时含外扩视场角）。 */
         public final Matrix4f oldVP = new Matrix4f();
         public final Matrix4f invOldVP = new Matrix4f();
+        /** 名义显示 VP（与 {@code livePose.projMatrix * livePose.viewRot} 同域，用于精确恒等判别与回退）。 */
+        public final Matrix4f nominalVP = new Matrix4f();
+        public final Matrix4f invNominalVP = new Matrix4f();
         public WeakReference<Object> levelRef = null;
 
         FrameSlot(int index) {
@@ -226,6 +237,12 @@ public final class FrameMailbox {
             continuityEpoch = 0L;
             width = 0;
             height = 0;
+            dstWidth = 0;
+            dstHeight = 0;
+            marginX = 0;
+            marginY = 0;
+            overscanPercent = 0;
+            exactCenterCrop = true;
             mode6DoF = false;
             hasHud = false;
             hasHandMask = false;
@@ -486,6 +503,45 @@ public final class FrameMailbox {
             Matrix4fc oldVP,
             Matrix4fc invOldVP,
             Object levelObj) {
+        return commitWriteSlot(
+                reflexFrameId, submitIndex, extractTimestampNs, continuityEpoch,
+                width, height, width, height, 0, 0, 0, true,
+                mode6DoF, hasHud, hasHandMask, handLayered, irisActive, canUseLiveProj,
+                camPosX, camPosY, camPosZ, oldYRot, oldXRot,
+                projMatrix, oldViewRot, oldVP, invOldVP, oldVP, invOldVP, levelObj);
+    }
+
+    public synchronized FrameSlot commitWriteSlot(
+            long reflexFrameId,
+            long submitIndex,
+            long extractTimestampNs,
+            long continuityEpoch,
+            int srcWidth,
+            int srcHeight,
+            int dstWidth,
+            int dstHeight,
+            int marginX,
+            int marginY,
+            int overscanPercent,
+            boolean exactCenterCrop,
+            boolean mode6DoF,
+            boolean hasHud,
+            boolean hasHandMask,
+            boolean handLayered,
+            boolean irisActive,
+            boolean canUseLiveProj,
+            double camPosX,
+            double camPosY,
+            double camPosZ,
+            float oldYRot,
+            float oldXRot,
+            Matrix4fc nominalProjMatrix,
+            Matrix4fc oldViewRot,
+            Matrix4fc oldVP,
+            Matrix4fc invOldVP,
+            Matrix4fc nominalVP,
+            Matrix4fc invNominalVP,
+            Object levelObj) {
         if (writingSlot < 0) {
             return null;
         }
@@ -496,8 +552,14 @@ public final class FrameMailbox {
         s.submitIndex = submitIndex;
         s.extractTimestampNs = extractTimestampNs;
         s.continuityEpoch = continuityEpoch;
-        s.width = width;
-        s.height = height;
+        s.width = srcWidth;
+        s.height = srcHeight;
+        s.dstWidth = dstWidth;
+        s.dstHeight = dstHeight;
+        s.marginX = marginX;
+        s.marginY = marginY;
+        s.overscanPercent = Math.max(0, overscanPercent);
+        s.exactCenterCrop = exactCenterCrop;
         s.mode6DoF = mode6DoF;
         s.hasHud = hasHud;
         s.hasHandMask = hasHandMask;
@@ -509,10 +571,12 @@ public final class FrameMailbox {
         s.camPosZ = camPosZ;
         s.oldYRot = oldYRot;
         s.oldXRot = oldXRot;
-        s.projMatrix.set(projMatrix);
+        s.projMatrix.set(nominalProjMatrix);
         s.oldViewRot.set(oldViewRot);
         s.oldVP.set(oldVP);
         s.invOldVP.set(invOldVP);
+        s.nominalVP.set(nominalVP != null ? nominalVP : oldVP);
+        s.invNominalVP.set(invNominalVP != null ? invNominalVP : invOldVP);
         s.levelRef = (levelObj != null) ? new WeakReference<>(levelObj) : null;
 
         writingSlot = -1;
@@ -582,6 +646,8 @@ public final class FrameMailbox {
             long ageNs = newest.extractTimestampNs - second.extractTimestampNs;
             if (second.width != newest.width
                     || second.height != newest.height
+                    || second.dstWidth != newest.dstWidth
+                    || second.dstHeight != newest.dstHeight
                     || second.irisActive != newest.irisActive
                     || curLvl == null || curLvl != histLvl
                     || ageNs < 0L || ageNs > 500_000_000L) {

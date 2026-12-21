@@ -668,7 +668,9 @@ public class ReflexMetrics {
         }
         String warpNotice = io.tythee.warp.FrameWarpState.INSTANCE.getStatusNoticeForF3();
         if (warpNotice != null) {
-            list.add("§c[Reflex] " + warpNotice);
+            String prefix = (io.tythee.warp.FrameWarpState.INSTANCE.getFaultReason() != null)
+                    ? "§c[Reflex] " : "§e[Reflex] ";
+            list.add(prefix + warpNotice);
         }
         if (includeSoftwareDiagnostics) {
             String vkSwNotice = VulkanSoftwareBridge.getStatusNoticeForF3();

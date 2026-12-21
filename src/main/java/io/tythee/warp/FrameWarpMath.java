@@ -1,6 +1,6 @@
 package io.tythee.warp;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
@@ -30,7 +30,164 @@ public final class FrameWarpMath {
     public static final float IDENTITY_ANGLE_EPS_DEG = 0.002f;
     public static final float IDENTITY_POS_EPS_BLOCKS = 0.0002f;
 
+    /** 超视场渲染百分比上限（单边外扩最多 20%，宽高最高 1.40×）与安全最大垂直视场角。 */
+    public static final int MAX_OVERSCAN_PERCENT = 40;
+    public static final float MAX_OVERSCAN_FOV_DEG = 170.0f;
+
     private FrameWarpMath() {
+    }
+
+    /**
+     * 计算超视场渲染（Overscan）的像素保真整数布局：
+     * 保证 {@code worldW = displayW + 2 * marginX}、{@code worldH = displayH + 2 * marginY}，
+     * 使静止/恒等中心裁切偏移 {@code (marginX, marginY)} 为严格整数像素，零亚像素重采样模糊。
+     *
+     * @param displayW        显示窗口宽（像素）
+     * @param displayH        显示窗口高（像素）
+     * @param overscanPercent 超视场百分比（0 = 关闭，1~40）
+     * @param maxTextureSize  GPU 最大 2D 纹理边长上限（<= 0 时按 8192 兜底）
+     * @param outLayout       长度 >= 4 的输出数组：{@code [worldW, worldH, marginX, marginY]}
+     */
+    public static void computeOverscanLayout(
+            int displayW,
+            int displayH,
+            int overscanPercent,
+            int maxTextureSize,
+            int[] outLayout) {
+        if (outLayout == null || outLayout.length < 4) {
+            return;
+        }
+        if (displayW <= 0 || displayH <= 0 || overscanPercent <= 0) {
+            outLayout[0] = Math.max(0, displayW);
+            outLayout[1] = Math.max(0, displayH);
+            outLayout[2] = 0;
+            outLayout[3] = 0;
+            return;
+        }
+        int pct = Math.max(0, Math.min(MAX_OVERSCAN_PERCENT, overscanPercent));
+        int limit = (maxTextureSize > 0) ? maxTextureSize : 8192;
+        if (displayW >= limit || displayH >= limit) {
+            outLayout[0] = displayW;
+            outLayout[1] = displayH;
+            outLayout[2] = 0;
+            outLayout[3] = 0;
+            return;
+        }
+        int maxMarginX = Math.max(0, (limit - displayW) / 2);
+        int maxMarginY = Math.max(0, (limit - displayH) / 2);
+        if (maxMarginX <= 0 || maxMarginY <= 0) {
+            outLayout[0] = displayW;
+            outLayout[1] = displayH;
+            outLayout[2] = 0;
+            outLayout[3] = 0;
+            return;
+        }
+        double reqScale = 1.0 + pct / 100.0;
+        double maxScaleX = (displayW + 2.0 * maxMarginX) / (double) displayW;
+        double maxScaleY = (displayH + 2.0 * maxMarginY) / (double) displayH;
+        double maxUniformScale = Math.min(maxScaleX, maxScaleY);
+        double effScale = Math.min(reqScale, maxUniformScale);
+        if (effScale <= 1.0001) {
+            outLayout[0] = displayW;
+            outLayout[1] = displayH;
+            outLayout[2] = 0;
+            outLayout[3] = 0;
+            return;
+        }
+        int marginY = (int) Math.round(displayH * (effScale - 1.0) * 0.5);
+        marginY = Math.min(marginY, maxMarginY);
+        // 防止贴近 maxTextureSize 上限时 marginY 向上取整导致横向 marginX 被单独钳制，破坏等比缩放
+        if ((displayH + 2.0 * marginY) / (double) displayH > maxScaleX + 1e-9) {
+            marginY = (int) Math.floor(displayH * (maxScaleX - 1.0) * 0.5);
+        }
+        if (marginY <= 0) {
+            outLayout[0] = displayW;
+            outLayout[1] = displayH;
+            outLayout[2] = 0;
+            outLayout[3] = 0;
+            return;
+        }
+
+        double actualScaleY = (displayH + 2.0 * marginY) / (double) displayH;
+        int marginX = (int) Math.round(displayW * (actualScaleY - 1.0) * 0.5);
+        marginX = Math.min(marginX, maxMarginX);
+
+        if (marginX <= 0 || marginY <= 0) {
+            outLayout[0] = displayW;
+            outLayout[1] = displayH;
+            outLayout[2] = 0;
+            outLayout[3] = 0;
+            return;
+        }
+        outLayout[0] = displayW + 2 * marginX;
+        outLayout[1] = displayH + 2 * marginY;
+        outLayout[2] = marginX;
+        outLayout[3] = marginY;
+    }
+
+    /**
+     * 按像素密度恒等原则由名义垂直 FOV 计算超视场垂直 FOV：
+     * {@code tan(fov_os / 2) = tan(fov_nom / 2) * (worldH / displayH)}。
+     */
+    public static float computeOverscanFovDeg(float nominalFovDeg, int displayH, int worldH) {
+        if (worldH <= displayH || displayH <= 0
+                || !Float.isFinite(nominalFovDeg)
+                || nominalFovDeg <= 1.0f
+                || nominalFovDeg >= MAX_OVERSCAN_FOV_DEG) {
+            return nominalFovDeg;
+        }
+        double scaleY = (double) worldH / (double) displayH;
+        double halfRad = Math.toRadians((double) nominalFovDeg * 0.5);
+        double tanHalf = Math.tan(halfRad) * scaleY;
+        if (!Double.isFinite(tanHalf) || tanHalf <= 0.0) {
+            return nominalFovDeg;
+        }
+        double osDeg = Math.toDegrees(2.0 * Math.atan(tanHalf));
+        if (!Double.isFinite(osDeg)) {
+            return nominalFovDeg;
+        }
+        return (float) Math.min((double) MAX_OVERSCAN_FOV_DEG, Math.max((double) nominalFovDeg, osDeg));
+    }
+
+    /**
+     * 判断给定名义 FOV 与超视场高度是否未触及 {@link #MAX_OVERSCAN_FOV_DEG} 钳制：
+     * 为 true 时静止恒等帧满足精确整数偏移中心裁切（零模糊），否则须走完整投影重投影。
+     */
+    public static boolean isOverscanFovExact(float nominalFovDeg, int displayH, int worldH) {
+        if (worldH <= displayH || displayH <= 0) {
+            return true;
+        }
+        if (!Float.isFinite(nominalFovDeg) || nominalFovDeg <= 1.0f || nominalFovDeg >= MAX_OVERSCAN_FOV_DEG) {
+            return false;
+        }
+        double scaleY = (double) worldH / (double) displayH;
+        double osDeg = Math.toDegrees(2.0 * Math.atan(Math.tan(Math.toRadians((double) nominalFovDeg * 0.5)) * scaleY));
+        return Double.isFinite(osDeg) && osDeg < (double) MAX_OVERSCAN_FOV_DEG - 1e-3;
+    }
+
+    /**
+     * 将超视场投影矩阵（含可能的右乘 bob/portal 变换）左乘 {@code diag(scaleX, scaleY, 1, 1)}
+     * 精确还原为名义显示投影矩阵（支持 {@code dest == overscanProj} 原地写入，零堆分配）。
+     */
+    public static Matrix4f unscaleOverscanProjection(
+            Matrix4fc overscanProj,
+            float scaleX,
+            float scaleY,
+            Matrix4f dest) {
+        dest.set(overscanProj);
+        if (Math.abs(scaleX - 1.0f) < 1e-6f && Math.abs(scaleY - 1.0f) < 1e-6f) {
+            return dest;
+        }
+        // JOML Matrix4f 按列优先命名 m{col}{row}：左乘 diag(sx, sy, 1, 1) 缩放第 0 行与第 1 行
+        dest.m00(dest.m00() * scaleX);
+        dest.m10(dest.m10() * scaleX);
+        dest.m20(dest.m20() * scaleX);
+        dest.m30(dest.m30() * scaleX);
+        dest.m01(dest.m01() * scaleY);
+        dest.m11(dest.m11() * scaleY);
+        dest.m21(dest.m21() * scaleY);
+        dest.m31(dest.m31() * scaleY);
+        return dest;
     }
 
     /**

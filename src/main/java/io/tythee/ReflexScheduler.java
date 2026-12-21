@@ -201,6 +201,10 @@ public class ReflexScheduler {
     private boolean dbgUsedSemWait = false;
     private final VBlankPacer vblankPacer = new VBlankPacer();
     private final long[] vblankClockScratch = new long[2];
+    private final FrameDeadlinePolicy.ConsumerSignal syncConsumerSignal = new FrameDeadlinePolicy.ConsumerSignal();
+    private final FrameDeadlinePolicy.ConsumerSignal nativeDisplaySignal = new FrameDeadlinePolicy.ConsumerSignal();
+    private final FrameDeadlinePolicy.ConsumerSignal decoupledDisplayScratch = new FrameDeadlinePolicy.ConsumerSignal();
+    private final FrameDeadlinePolicy.ConsumerSignal decoupledConsumerSignal = new FrameDeadlinePolicy.ConsumerSignal();
     private final FrameDeadlinePolicy.DeadlinePlan syncDeadlinePlan = new FrameDeadlinePolicy.DeadlinePlan();
     private final FrameDeadlinePolicy.DeadlinePlan decoupledDeadlinePlan = new FrameDeadlinePolicy.DeadlinePlan();
     private final WaitContext syncWaitCtx = new WaitContext();
@@ -402,14 +406,10 @@ public class ReflexScheduler {
     }
 
     /**
-     * NVIDIA Reflex 实测经验 VRR 低延迟上限公式: {@code 1 / (1 / R + 1 / 3600)}。
-     * 例: 60Hz -> 59.02, 144Hz -> 138.46, 165Hz -> 157.77, 240Hz -> 225.00, 360Hz -> 327.27。
+     * NVIDIA Reflex 实测经验 VRR 低延迟上限公式（统一收口至 {@link FrameDeadlinePolicy#computeVrrSafeFps(double)}）。
      */
     public static double computeVrrSafeFps(double refreshRateHz) {
-        if (refreshRateHz <= 20.0 || Double.isNaN(refreshRateHz) || Double.isInfinite(refreshRateHz)) {
-            return 0.0;
-        }
-        return 1.0 / (1.0 / refreshRateHz + 1.0 / 3600.0);
+        return FrameDeadlinePolicy.computeVrrSafeFps(refreshRateHz);
     }
 
     /**
@@ -429,7 +429,7 @@ public class ReflexScheduler {
         }
         double cap = (customFpsLimit > 0) ? (double) customFpsLimit : (double) vanillaCap;
         if (vrrAutoFpsCap) {
-            double vrrCap = computeVrrSafeFps(refreshRateHz);
+            double vrrCap = FrameDeadlinePolicy.computeVrrSafeFps(refreshRateHz);
             if (vrrCap > 0.0) {
                 cap = (cap > 0.0) ? Math.min(cap, vrrCap) : vrrCap;
             }
@@ -476,12 +476,22 @@ public class ReflexScheduler {
         if (!hasFrameEnvironment) {
             return -1;
         }
-        double cap = resolveEffectiveFpsLimit(
+        double ownCap = resolveEffectiveFpsLimit(
                 lastVanillaFpsLimit,
                 lastRefreshRateHz,
                 lastWindowIconified,
                 ModConfig.INSTANCE.getCustomFpsLimit(),
-                ModConfig.INSTANCE.isVrrAutoFpsCap());
+                false);
+        DisplayConsumer.resolveSignal(
+                lastRefreshRateHz,
+                false,
+                ModConfig.INSTANCE.isVrrAutoFpsCap(),
+                lastWindowIconified,
+                false,
+                0L,
+                0L,
+                nativeDisplaySignal);
+        double cap = FrameDeadlinePolicy.combineCapHz(ownCap, nativeDisplaySignal, false);
         if (cap <= 0.0) {
             return 0;
         }
@@ -705,7 +715,10 @@ public class ReflexScheduler {
         Iterator<GpuTimeCollector> iterator = gpuTimeCollectorDeque.iterator();
         long nowForSanity = System.nanoTime();
         Long estGpuForAge = getEstimateGpuTime();
-        long framePeriodRefNs = Math.max(lastFrameCapIntervalNs, estGpuForAge != null ? estGpuForAge : 0L);
+        long periodicStepNs = vblankPacer.isActiveLastFrame() ? vblankPacer.getLastPeriodNs() : 0L;
+        long framePeriodRefNs = Math.max(
+                Math.max(lastFrameCapIntervalNs, periodicStepNs),
+                estGpuForAge != null ? estGpuForAge : 0L);
         long effectiveMaxAgeNs = Math.max(MAX_SAMPLE_AGE_NS, framePeriodRefNs + 500_000_000L);
         while (iterator.hasNext()) {
             GpuTimeCollector col = iterator.next();
@@ -1289,55 +1302,58 @@ public class ReflexScheduler {
 
         long startSleep = System.nanoTime();
 
-        // 1) 通过 FrameDeadlinePolicy 统一解析本帧世界截止点策略（GPU_ONLY / FPS_CAP / VBLANK_SCANOUT）
-        double effectiveFps = ModConfig.INSTANCE.isFrameStartFpsCap()
+        // 1) 从显示器消费者模块获取下游物理消费信号（FREE / VRR / FIXED_RATE），
+        //    由 FrameDeadlinePolicy 与世界侧自身锁帧上限统一解析（ALIGN_CONSUMER / SELF_CAP / GPU_ONLY）
+        double ownCapHz = ModConfig.INSTANCE.isFrameStartFpsCap()
                 ? resolveEffectiveFpsLimit(
                         lastVanillaFpsLimit,
                         lastRefreshRateHz,
                         lastWindowIconified,
                         ModConfig.INSTANCE.getCustomFpsLimit(),
-                        ModConfig.INSTANCE.isVrrAutoFpsCap())
+                        false)
                 : 0.0;
 
         checkCompletedQueries();
 
         boolean fixedVsync = VulkanSoftwareBridge.isFixedVsyncActive();
-        boolean hasVBlank = ModConfig.INSTANCE.isVulkanPresentWait()
-                && !ModConfig.INSTANCE.isVrrAutoFpsCap()
-                && !lastWindowIconified
-                && fixedVsync
-                && DisplayVBlankClock.sample(lastRefreshRateHz, lastWindowOnPrimaryMonitor, vblankClockScratch);
-        Long estGpuInit = getEstimateGpuTime();
-        Long estLeadInit = (estimateSimTime != null && estimateSubmissionTime != null)
-                ? (estimateSimTime + estimateSubmissionTime) : null;
-        FrameDeadlinePolicy.resolveSync(
-                effectiveFps,
+        DisplayConsumer.sample(
+                lastRefreshRateHz,
                 fixedVsync,
                 ModConfig.INSTANCE.isVrrAutoFpsCap(),
                 lastWindowIconified,
+                lastWindowOnPrimaryMonitor,
                 ModConfig.INSTANCE.isVulkanPresentWait(),
-                hasVBlank,
-                hasVBlank ? vblankClockScratch[0] : 0L,
-                hasVBlank ? vblankClockScratch[1] : 0L,
+                vblankClockScratch,
+                syncConsumerSignal);
+        Long estGpuInit = getEstimateGpuTime();
+        Long estLeadInit = (estimateSimTime != null && estimateSubmissionTime != null)
+                ? (estimateSimTime + estimateSubmissionTime) : null;
+        // 同步路径直连交换链硬件 FIFO，无相位 FIXED_RATE 交给硬件背压（capUnphasedFixedRate=false）
+        FrameDeadlinePolicy.resolve(
+                startSleep,
+                syncConsumerSignal,
+                ownCapHz,
+                ModConfig.INSTANCE.isVulkanPresentWait() && !lastWindowIconified,
+                false,
                 estLeadInit,
                 estGpuInit,
                 syncDeadlinePlan);
 
-        boolean useVBlankPacing = syncDeadlinePlan.usesPeriodicDeadline();
+        boolean useConsumerAlign = syncDeadlinePlan.usesConsumerAlignment();
 
         // 2) Vulkan 固定刷新率 V-Sync 并行队列深度上限 (VK_KHR_present_wait):
-        //    绝不串行等待 N-1；VBlankPacer 接管时用深度 3 兜底（正常 0ms 零阻塞），否则用深度 2 控队列。
+        //    绝不串行等待 N-1；消费者对齐接管时用深度 3 兜底（正常 0ms 零阻塞），否则用深度 2 控队列。
         long pwNs = VulkanSoftwareBridge.waitForPresentIfNeeded(
                 nextFrameId,
                 lastRefreshRateHz,
                 lastWindowIconified,
-                useVBlankPacing ? 3 : 2);
+                useConsumerAlign ? 3 : 2);
         long pwEndNs = System.nanoTime();
         lastPresentWaitNs = Math.max(0L, pwNs);
 
         syncWaitCtx.reset();
         syncWaitCtx.waitOriginNs = startSleep;
-        if (useVBlankPacing) {
+        if (useConsumerAlign) {
             checkCompletedQueries();
             Long estGpuAfterPw = getEstimateGpuTime();
             Long estLeadAfterPw = (estimateSimTime != null && estimateSubmissionTime != null)
@@ -1362,10 +1378,12 @@ public class ReflexScheduler {
             vblankPacer.resetTarget();
         }
 
+        boolean usingConsumerAlign = (syncWaitCtx.targetPeriodicNs > 0L && syncWaitCtx.periodicPeriodNs > 0L);
         long capIntervalNs = syncDeadlinePlan.capIntervalNs;
-        long capTargetNs = configureFrameStartCap(capIntervalNs, syncDeadlinePlan.effectiveFpsCap, false);
+        long capTargetNs = configureFrameStartCap(capIntervalNs, syncDeadlinePlan.effectiveFpsCap, usingConsumerAlign);
 
-        long maxSleepThisFrameNs = computeMaxSleepThisFrameNs(capIntervalNs, getEstimateGpuTime());
+        long effectiveStepCapNs = usingConsumerAlign ? syncWaitCtx.periodicPeriodNs : capIntervalNs;
+        long maxSleepThisFrameNs = computeMaxSleepThisFrameNs(effectiveStepCapNs, getEstimateGpuTime());
         runUnifiedWaitLoop(
                 syncWaitCtx,
                 startSleep,
@@ -1377,10 +1395,10 @@ public class ReflexScheduler {
                 0L);
 
         long wakeTime = System.nanoTime();
-        if (capIntervalNs > 0L) {
+        if (!usingConsumerAlign && capIntervalNs > 0L) {
             nextFrameCapTargetNs = advanceFrameCapTarget(nextFrameCapTargetNs, wakeTime, capIntervalNs);
         }
-        if (syncWaitCtx.targetPeriodicNs > 0L && syncWaitCtx.periodicPeriodNs > 0L) {
+        if (usingConsumerAlign) {
             vblankPacer.commitFrameWake(syncWaitCtx.targetPeriodicNs, syncWaitCtx.periodicPeriodNs);
             pendingTargetVBlankNs = syncWaitCtx.targetPeriodicNs;
         } else {
@@ -1460,70 +1478,72 @@ public class ReflexScheduler {
             boolean vsyncActive) {
         return pollDecoupledFrameWake(
                 maxWaitSliceNs, inFlightWorldFrames, earliestInFlightSubmitIdx,
-                vsyncActive, 0L, 0L, true, 0L);
-    }
-
-    public boolean pollDecoupledFrameWake(
-            long maxWaitSliceNs,
-            int inFlightWorldFrames,
-            long earliestInFlightSubmitIdx,
-            boolean vsyncActive,
-            long warpPreVBlankLeadNs) {
-        return pollDecoupledFrameWake(
-                maxWaitSliceNs, inFlightWorldFrames, earliestInFlightSubmitIdx,
-                vsyncActive, 0L, 0L, true, warpPreVBlankLeadNs);
+                vsyncActive, 0L);
     }
 
     /**
-     * 解耦模式（26.4 Async Frame Warp）的切片式帧首调度入口：
-     * 复用 {@link FrameDeadlinePolicy#resolveDecoupled} 与统一等待执行器 {@link #runUnifiedWaitLoop}，
-     * 兼容固定刷新率 VBlank 前扭曲（{@code PRE_WARP}）、VRR 相位锁步前扭曲（{@code PRE_WARP}）、
-     * 重光影 GPU 瓶颈自动退让（{@code GPU_ONLY}）与精确帧率上限（{@code FPS_CAP}）。
-     *
-     * @param maxWaitSliceNs            本轮允许等待的最大切片
-     * @param inFlightWorldFrames       帧信箱中尚未在 GPU 完工的真实世界帧数（>= 2 时硬拦截防 submit 阻塞）
-     * @param earliestInFlightSubmitIdx 最早未完工世界帧的 Timeline Semaphore 序号（0 表示无）
-     * @param vsyncActive               原版垂直同步是否开启（统一由原版开关控制）
-     * @param rxBeatNs                  异步接收器发布的最新拍点时刻（固定刷为 VBlank 拍点，VRR/相位为下一次扭曲起跑时刻）
-     * @param rxPeriodNs                异步接收器当前输出周期（ns，0 表示未知）
-     * @param rxBeatIsVBlank            {@code true} 表示 {@code rxBeatNs} 是 VBlank 时刻需扣除 {@code rxWarpLeadNs}；
-     *                                  {@code false} 表示 {@code rxBeatNs} 本身即扭曲起跑时刻
-     * @param rxWarpLeadNs              异步接收器在 VBlank 前启动重投影的提前量（ns，0 表示未知）
-     * @return {@code true} 表示已命中对齐点并调用 {@link #startFrame(long, long)}；{@code false} 表示本轮仅跑输入/Tick
+     * 兼容冷启动/测试便捷入口：基于显示器模块与接收器透传规则生成默认上游消费信号后转入统一解耦入口。
      */
     public boolean pollDecoupledFrameWake(
             long maxWaitSliceNs,
             int inFlightWorldFrames,
             long earliestInFlightSubmitIdx,
             boolean vsyncActive,
-            long rxBeatNs,
-            long rxPeriodNs,
-            boolean rxBeatIsVBlank,
-            long rxWarpLeadNs) {
+            long coldStartPreWarpLeadNs) {
+        DisplayConsumer.sample(
+                lastRefreshRateHz,
+                vsyncActive,
+                ModConfig.INSTANCE.isVrrAutoFpsCap(),
+                lastWindowIconified,
+                lastWindowOnPrimaryMonitor,
+                true,
+                vblankClockScratch,
+                decoupledDisplayScratch);
+        io.tythee.warp.FrameWarpPacing.resolveReceiverUpstreamSignal(
+                System.nanoTime(),
+                ModConfig.INSTANCE.getFrameWarpTargetFps() > 0,
+                decoupledDisplayScratch,
+                null,
+                coldStartPreWarpLeadNs,
+                decoupledConsumerSignal);
+        return pollDecoupledFrameWake(
+                maxWaitSliceNs, inFlightWorldFrames, earliestInFlightSubmitIdx, decoupledConsumerSignal);
+    }
+
+    /**
+     * 解耦模式（26.3+ Async Frame Warp）的切片式帧首调度入口：
+     * 世界渲染完全不知道下游是否开启 VRR、V-Sync 或多倍异步，只接收紧邻下游消费者暴露的三态物理
+     * {@link FrameDeadlinePolicy.ConsumerSignal}，复用与同步路径完全一致的
+     * {@link FrameDeadlinePolicy#resolve} 与 {@link #runUnifiedWaitLoop}。
+     *
+     * @param maxWaitSliceNs            本轮允许等待的最大切片
+     * @param inFlightWorldFrames       帧信箱中尚未在 GPU 完工的真实世界帧数（>= 2 时硬拦截防 submit 阻塞）
+     * @param earliestInFlightSubmitIdx 最早未完工世界帧的 Timeline Semaphore 序号（0 表示无）
+     * @param consumerSignal            紧邻下游消费者暴露的物理消费信号（FREE / VRR / FIXED_RATE）
+     * @return {@code true} 表示已命中对齐点并调用 {@link #startFrame(long, long)}；{@code false} 表示本轮仅跑输入/Tick
+     */
+    public boolean pollDecoupledFrameWake(
+            long maxWaitSliceNs,
+            int inFlightWorldFrames,
+            long earliestInFlightSubmitIdx,
+            FrameDeadlinePolicy.ConsumerSignal consumerSignal) {
         checkCompletedQueries();
 
-        double effectiveFps = ModConfig.INSTANCE.isFrameStartFpsCap()
+        // 世界侧只保留自身显式锁帧上限；下游若为 VRR 或无相位 FIXED_RATE，由策略层按物理信号自行限速
+        double ownCapHz = ModConfig.INSTANCE.isFrameStartFpsCap()
                 ? resolveEffectiveFpsLimit(
                         lastVanillaFpsLimit,
                         lastRefreshRateHz,
                         lastWindowIconified,
                         ModConfig.INSTANCE.getCustomFpsLimit(),
-                        ModConfig.INSTANCE.isVrrAutoFpsCap())
+                        false)
                 : 0.0;
-        // 原版垂直同步开启时，世界渲染帧率不高于显示器刷新率（VRR 下由上一步 VRR 安全上限进一步收口）
-        if (vsyncActive && lastRefreshRateHz > 1.0 && !lastWindowIconified) {
-            effectiveFps = (effectiveFps > 0.0) ? Math.min(effectiveFps, lastRefreshRateHz) : lastRefreshRateHz;
-        }
-        // 指定 Frame Warp 输出帧率时，世界渲染上限同步不超过目标输出帧率（仍允许把世界上限设得更低以省算力）
-        int warpTargetFps = ModConfig.INSTANCE.getFrameWarpTargetFps();
-        if (warpTargetFps > 0 && !lastWindowIconified) {
-            effectiveFps = (effectiveFps > 0.0) ? Math.min(effectiveFps, (double) warpTargetFps) : (double) warpTargetFps;
-        }
 
         long sliceStartNs = System.nanoTime();
-        boolean vrrAutoCap = ModConfig.INSTANCE.isVrrAutoFpsCap();
-        boolean preWarpEligible = vsyncActive && !lastWindowIconified;
-        if (!preWarpEligible && decoupledWaitCtx.targetPeriodicNs > 0L) {
+        boolean hasFreshPhase = !lastWindowIconified
+                && consumerSignal != null
+                && consumerSignal.isFixedPhaseFreshAt(sliceStartNs);
+        if (!hasFreshPhase && decoupledWaitCtx.targetPeriodicNs > 0L) {
             decoupledWaitCtx.targetPeriodicNs = 0L;
             decoupledWaitCtx.periodicPeriodNs = 0L;
             vblankPacer.resetTarget();
@@ -1534,28 +1554,20 @@ public class ReflexScheduler {
             decoupledWaitCtx.waitOriginNs = sliceStartNs;
             decoupledWaitCtx.targetPeriodicNs = 0L;
             decoupledWaitCtx.periodicPeriodNs = 0L;
-            boolean hasVBlank = preWarpEligible && !vrrAutoCap
-                    && DisplayVBlankClock.sample(lastRefreshRateHz, lastWindowOnPrimaryMonitor, vblankClockScratch);
             Long estGpuInit = getEstimateGpuTime();
             Long estLeadInit = (estimateSimTime != null && estimateSubmissionTime != null)
                     ? (estimateSimTime + estimateSubmissionTime) : null;
-            FrameDeadlinePolicy.resolveDecoupled(
+            // 解耦世界侧不直连交换链硬件 FIFO，收到无相位 FIXED_RATE 时自行按消费者频率限速防写爆信箱
+            FrameDeadlinePolicy.resolve(
                     sliceStartNs,
-                    effectiveFps,
-                    vsyncActive,
-                    vrrAutoCap,
-                    lastWindowIconified,
-                    hasVBlank,
-                    hasVBlank ? vblankClockScratch[0] : 0L,
-                    hasVBlank ? vblankClockScratch[1] : 0L,
-                    rxBeatNs,
-                    rxPeriodNs,
-                    rxBeatIsVBlank,
-                    rxWarpLeadNs,
+                    consumerSignal,
+                    ownCapHz,
+                    !lastWindowIconified,
+                    true,
                     estLeadInit,
                     estGpuInit,
                     decoupledDeadlinePlan);
-            if (decoupledDeadlinePlan.usesPeriodicDeadline() && estGpuInit != null && estLeadInit != null) {
+            if (decoupledDeadlinePlan.usesConsumerAlignment() && estGpuInit != null && estLeadInit != null) {
                 long deadlineTarget = vblankPacer.selectTargetVBlank(
                         sliceStartNs,
                         estLeadInit,
@@ -1575,11 +1587,12 @@ public class ReflexScheduler {
             }
         }
 
-        boolean usingPreWarp = (decoupledWaitCtx.targetPeriodicNs > 0L && decoupledWaitCtx.periodicPeriodNs > 0L);
+        boolean usingConsumerAlign = (decoupledWaitCtx.targetPeriodicNs > 0L && decoupledWaitCtx.periodicPeriodNs > 0L);
+        double effectiveFps = FrameDeadlinePolicy.combineCapHz(ownCapHz, consumerSignal, true);
         long capIntervalNs = (effectiveFps > 0.0) ? Math.round(1_000_000_000.0 / effectiveFps) : 0L;
-        long capTargetNs = configureFrameStartCap(capIntervalNs, effectiveFps, usingPreWarp);
+        long capTargetNs = configureFrameStartCap(capIntervalNs, effectiveFps, usingConsumerAlign);
 
-        long effectiveStepCapNs = usingPreWarp ? decoupledWaitCtx.periodicPeriodNs : capIntervalNs;
+        long effectiveStepCapNs = usingConsumerAlign ? decoupledWaitCtx.periodicPeriodNs : capIntervalNs;
         long maxSleepThisFrameNs = computeMaxSleepThisFrameNs(effectiveStepCapNs, getEstimateGpuTime());
         long sliceDeadlineNs = sliceStartNs + Math.max(0L, maxWaitSliceNs);
         long frameDeadlineNs = decoupledWaitCtx.waitOriginNs + maxSleepThisFrameNs;
@@ -1596,15 +1609,16 @@ public class ReflexScheduler {
         if (outcome == WAIT_SLICE_YIELD) {
             return false;
         }
-        return commitDecoupledFrameWake(System.nanoTime(), usingPreWarp ? 0L : capIntervalNs);
+        return commitDecoupledFrameWake(System.nanoTime(), usingConsumerAlign ? 0L : capIntervalNs);
     }
 
     private long configureFrameStartCap(long capIntervalNs, double effectiveFps, boolean suppressSoftwarePhaseCap) {
         if (suppressSoftwarePhaseCap) {
             lastFrameCapIntervalNs = 0L;
             nextFrameCapTargetNs = 0L;
-            frameFpsCapHandledAtStart = true;
-            lastEffectiveFpsCap = effectiveFps;
+            boolean hadExplicitCap = capIntervalNs > 0L && effectiveFps > 0.0;
+            frameFpsCapHandledAtStart = hadExplicitCap;
+            lastEffectiveFpsCap = hadExplicitCap ? effectiveFps : 0.0;
             return 0L;
         }
         if (capIntervalNs > 0L) {

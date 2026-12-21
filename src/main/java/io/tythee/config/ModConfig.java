@@ -101,6 +101,7 @@ public class ModConfig {
     private LatencyBackendMode latencyBackendMode = LatencyBackendMode.AUTO;
     private FrameWarpMode frameWarpMode = FrameWarpMode.OFF;
     private int frameWarpTargetFps = 0;
+    private int frameWarpOverscanPercent = 0;
     private boolean lowLatencyBoost = false;
     private boolean syncNativeFpsLimit = true;
     private boolean frameStartFpsCap = true;
@@ -151,6 +152,14 @@ public class ModConfig {
         } else {
             this.frameWarpTargetFps = Math.max(1, Math.min(1000, targetFps));
         }
+    }
+
+    public int getFrameWarpOverscanPercent() {
+        return frameWarpOverscanPercent;
+    }
+
+    public void setFrameWarpOverscanPercent(int percent) {
+        this.frameWarpOverscanPercent = Math.max(0, Math.min(40, percent));
     }
 
     public boolean isLowLatencyBoost() {
@@ -296,6 +305,7 @@ public class ModConfig {
                 config.frameWarpMode = FrameWarpMode.OFF;
             }
             config.setFrameWarpTargetFps(config.frameWarpTargetFps);
+            config.setFrameWarpOverscanPercent(config.frameWarpOverscanPercent);
             config.setCustomFpsLimit(config.customFpsLimit);
             return config;
         } catch (Exception e) {
@@ -333,8 +343,8 @@ public class ModConfig {
     /** 全部配置项的一行摘要: 启动时与每次改动后写入日志, 便于事后确认"当时是什么设置"。 */
     public String toLogString() {
         return String.format(Locale.ROOT,
-                "[Reflex Config] reflexEnabled=%s | backendMode=%s | frameWarpMode=%s | frameWarpTargetFps=%d | boost=%s | syncFpsLimit=%s | frameStartFpsCap=%s | vrrAutoFpsCap=%s | customFpsLimit=%d | vulkanPresentWait=%s | vulkanSemaphoreWait=%s | manualSleepOffsetMs=%.3f | timelineDiagram=%s | showLatencyMetrics=%s | enableDiagnosticLogging=%s",
-                reflexEnabled, getLatencyBackendMode(), getFrameWarpMode(), frameWarpTargetFps,
+                "[Reflex Config] reflexEnabled=%s | backendMode=%s | frameWarpMode=%s | frameWarpTargetFps=%d | frameWarpOverscan=%d%% | boost=%s | syncFpsLimit=%s | frameStartFpsCap=%s | vrrAutoFpsCap=%s | customFpsLimit=%d | vulkanPresentWait=%s | vulkanSemaphoreWait=%s | manualSleepOffsetMs=%.3f | timelineDiagram=%s | showLatencyMetrics=%s | enableDiagnosticLogging=%s",
+                reflexEnabled, getLatencyBackendMode(), getFrameWarpMode(), frameWarpTargetFps, frameWarpOverscanPercent,
                 lowLatencyBoost, syncNativeFpsLimit,
                 frameStartFpsCap, vrrAutoFpsCap, customFpsLimit, vulkanPresentWait, vulkanSemaphoreWait,
                 manualSleepOffsetMs, timelineDiagram, showLatencyMetrics, enableDiagnosticLogging);
@@ -343,11 +353,12 @@ public class ModConfig {
     /** 精简开关摘要: 只含影响调度行为的项, 随逐秒诊断日志输出。 */
     public String toShortLogString() {
         return String.format(Locale.ROOT,
-                "reflex:%s mode:%s warp:%s(fps:%d) boost:%s cap:%s(vrr:%s,custom:%d) pw:%s sem:%s manualOffset:%+.3fms",
+                "reflex:%s mode:%s warp:%s(fps:%d,os:%d%%) boost:%s cap:%s(vrr:%s,custom:%d) pw:%s sem:%s manualOffset:%+.3fms",
                 reflexEnabled ? "on" : "off",
                 getLatencyBackendMode().name().toLowerCase(Locale.ROOT),
                 getFrameWarpMode().name().toLowerCase(Locale.ROOT),
                 frameWarpTargetFps,
+                frameWarpOverscanPercent,
                 lowLatencyBoost ? "on" : "off",
                 frameStartFpsCap ? "on" : "off",
                 vrrAutoFpsCap ? "on" : "off",

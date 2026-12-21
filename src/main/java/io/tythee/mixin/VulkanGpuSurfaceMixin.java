@@ -6,7 +6,7 @@ import com.mojang.renderpearl.backend.vulkan.VulkanGpuSurface;
 //?} else {
 /*import com.mojang.blaze3d.vulkan.VulkanGpuSurface;
 *///?}
-//? if gte_26_4 {
+//? if gte_26_3 {
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import io.tythee.warp.AsyncWarpReceiver;
 import io.tythee.warp.VulkanQueueLock;
@@ -25,10 +25,11 @@ import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkSwapchainCreateInfoKHR;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.nio.LongBuffer;
@@ -38,7 +39,7 @@ import java.nio.LongBuffer;
  * 挂载 NVIDIA {@code VkSwapchainLatencyCreateInfoNV} / {@code VkPresentIdKHR} 或触发 AMD PRESENT 阶段；
  * 在 26.4 上同时暴露 {@link VulkanSwapchainAccess} 并在 Swapchain 销毁/重建前安全暂停异步接收器。
  */
-//? if gte_26_4 {
+//? if gte_26_3 {
 @Mixin(VulkanGpuSurface.class)
 public abstract class VulkanGpuSurfaceMixin implements VulkanSwapchainAccess {
     @Shadow
@@ -141,7 +142,7 @@ public abstract class VulkanGpuSurfaceMixin {
 
     @Inject(method = "destroySwapchain", at = @At("HEAD"))
     private void reflex$beforeDestroySwapchain(CallbackInfo ci) {
-        //? if gte_26_4 {
+        //? if gte_26_3 {
         AsyncWarpReceiver.INSTANCE.pauseAndDrain();
         //?}
         if (this.swapchain != 0L) {
@@ -149,7 +150,7 @@ public abstract class VulkanGpuSurfaceMixin {
         }
     }
 
-    //? if gte_26_4 {
+    //? if gte_26_3 {
     @Inject(method = "close", at = @At("HEAD"))
     private void reflex$beforeSurfaceClose(CallbackInfo ci) {
         AsyncWarpReceiver.INSTANCE.pauseAndDrain();
@@ -170,7 +171,7 @@ public abstract class VulkanGpuSurfaceMixin {
     }
     //?}
 
-    @Redirect(
+    @WrapOperation(
             method = "configure",
             at = @At(
                     value = "INVOKE",
@@ -181,14 +182,15 @@ public abstract class VulkanGpuSurfaceMixin {
             VkDevice vkDevice,
             VkSwapchainCreateInfoKHR createInfo,
             VkAllocationCallbacks allocator,
-            LongBuffer pSwapchain) {
+            LongBuffer pSwapchain,
+            Operation<Integer> original) {
         long savedPNext = createInfo.pNext();
         int savedFlags = createInfo.flags();
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VulkanLatencyManager.INSTANCE.prepareSwapchainCreateInfo(createInfo, stack);
-            int res = KHRSwapchain.vkCreateSwapchainKHR(vkDevice, createInfo, allocator, pSwapchain);
+            int res = original.call(vkDevice, createInfo, allocator, pSwapchain);
             if (res == VK10.VK_SUCCESS && pSwapchain != null && pSwapchain.remaining() > 0) {
-                //? if gte_26_4 {
+                //? if gte_26_3 {
                 this.reflex$presentMode = createInfo.presentMode();
                 //?}
                 VulkanLatencyManager.INSTANCE.onSwapchainCreated(
@@ -201,27 +203,28 @@ public abstract class VulkanGpuSurfaceMixin {
         }
     }
 
-    @Redirect(
+    @WrapOperation(
             method = "present",
             at = @At(
                     value = "INVOKE",
                     target = "Lorg/lwjgl/vulkan/KHRSwapchain;vkQueuePresentKHR(Lorg/lwjgl/vulkan/VkQueue;Lorg/lwjgl/vulkan/VkPresentInfoKHR;)I"
             )
     )
-    private int reflex$queuePresentWithLatency(VkQueue queue, VkPresentInfoKHR presentInfo) {
+    private int reflex$queuePresentWithLatency(
+            VkQueue queue, VkPresentInfoKHR presentInfo, Operation<Integer> original) {
         long savedPNext = presentInfo.pNext();
         int res = VK10.VK_ERROR_UNKNOWN;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             savedPNext = VulkanLatencyManager.INSTANCE.beforeQueuePresent(presentInfo, stack);
-            //? if gte_26_4 {
+            //? if gte_26_3 {
             VulkanQueueLock.lock();
             try {
-                res = KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+                res = original.call(queue, presentInfo);
             } finally {
                 VulkanQueueLock.unlock();
             }
             //?} else {
-            /*res = KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+            /*res = original.call(queue, presentInfo);
             *///?}
             return res;
         } finally {

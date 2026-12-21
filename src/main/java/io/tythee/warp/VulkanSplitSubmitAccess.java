@@ -1,6 +1,6 @@
 package io.tythee.warp;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
 /**
  * 由 {@link io.tythee.mixin.VulkanCommandEncoderMixin} 实现的 MC 26.4 Vulkan 提交与信号量访问接口：
  * <ul>

@@ -14,7 +14,7 @@
   "reflex.config.lowLatencyBoost": "NVIDIA Reflex + Boost",
   "reflex.config.lowLatencyBoost.tooltip": "Applies when native NVIDIA Reflex is active: keeps GPU clocks elevated to reduce CPU-bound latency at slightly higher power usage.",
 
-  "reflex.config.frameWarpMode": "Software Frame Warp (26.4 Vulkan)",
+  "reflex.config.frameWarpMode": "Software Frame Warp (26.3+ Vulkan)",
   "reflex.config.frameWarpMode.off": "Off",
   "reflex.config.frameWarpMode.late_3dof": "3DoF Late Rotation Warp",
   "reflex.config.frameWarpMode.late_6dof": "6DoF Rotation + Depth Translation Warp",
@@ -22,6 +22,10 @@
 
   "reflex.config.frameWarpTargetFps": "Frame Warp Output FPS (0 = 1:1 Latency Only)",
   "reflex.config.frameWarpTargetFps.tooltip": "Set to 0 for 1:1 latency-only reprojection (output FPS strictly equals world FPS, no extra generated frames). Set 1-1000 (e.g. 120/144/240) to enable async frame reprojection at that rate (capped by refresh rate / VRR safe cap when V-Sync is on). Minecraft's / Exact FPS Limit controls world render FPS.",
+
+  "reflex.config.frameWarpOverscanPercent": "Frame Warp Overscan Rendering",
+  "reflex.config.frameWarpOverscanPercent.off": "Off (0%)",
+  "reflex.config.frameWarpOverscanPercent.tooltip": "Renders an extra peripheral FOV margin at proportional resolution (preserving 1:1 central pixel sharpness and nominal FOV) and crops cleanly during reprojection to eliminate border-stretch / disocclusion artifacts during fast turns or movement. 10%-20% recommended; higher values add quadratic world fill-rate cost.",
 
   "reflex.config.syncNativeFpsLimit": "Sync FPS Limit to Native Driver",
   "reflex.config.syncNativeFpsLimit.tooltip": "Forward the framerate limit to the native driver (minimumIntervalUs / maxFPS) and skip vanilla's end-of-frame limiter to prevent double-capping jitter.",

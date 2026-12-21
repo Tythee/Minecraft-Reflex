@@ -1,6 +1,6 @@
 package io.tythee.warp;
 
-//? if gte_26_4 {
+//? if gte_26_3 {
 import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.textures.GpuTexture;
@@ -24,7 +24,6 @@ import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkBufferCreateInfo;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkComputePipelineCreateInfo;
-import org.lwjgl.vulkan.VkDescriptorBufferInfo;
 import org.lwjgl.vulkan.VkDescriptorImageInfo;
 import org.lwjgl.vulkan.VkDescriptorPoolCreateInfo;
 import org.lwjgl.vulkan.VkDescriptorPoolSize;
@@ -43,35 +42,36 @@ import org.lwjgl.vulkan.VkSamplerCreateInfo;
 import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
 import org.lwjgl.vulkan.VkWriteDescriptorSet;
 
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
 
 /**
  * MC 26.4 RenderPearl Vulkan 软件 Frame Warp 计算管线引擎。
  *
  * <p>职责：
  * <ul>
- *   <li>使用 LWJGL Shaderc 在首次启用时将 3 个 GLSL 450 Compute Shader 编译为 SPIR-V 并创建 Vulkan Compute Pipeline；</li>
- *   <li>管理帧内快照纹理（{@code snapColor / snapDepth / snapHandMask}）、6DoF Reversed-Z 原子深度缓冲（{@code depthAtomicBuf}）、
- *       输出存储纹理（{@code warpOutStorage}）及可供 {@code GpuSurface#blitFromTexture} 直接上屏的 {@code warpOutPresent}；</li>
- *   <li>维护独立的 {@link TextureTarget}（{@code hudTarget}）用于 HUD 与世界画面分离渲染；</li>
- *   <li>使用 4 槽 UBO 环形缓冲 + 多槽 DescriptorSet 环形池，与 MC 26.4 的 {@code MAX_SUBMITS_IN_FLIGHT = 2} 并发提交完全无竞争。</li>
+ *   <li>使用 LWJGL Shaderc 在首次启用时将 6 个 GLSL 450 Compute Shader 编译为 SPIR-V 并创建 Vulkan Compute Pipeline；</li>
+ *   <li>管理帧内快照纹理（{@code snapColor / snapDepth / snapHandMask / snapHud}）、6DoF Reversed-Z 原子深度缓冲、
+ *       深度感知 Push-Pull 金字塔、输出存储纹理（{@code warpOutStorage}）及上屏/截图辅助目标；</li>
+ *   <li>维护独立的 {@link TextureTarget}（{@code hudTarget}）用于原版手部与 2D HUD 分离渲染；</li>
+ *   <li>通过 {@link WarpComputeRecorder} 与 {@link AsyncWarpReceiver} 共享 UBO 编码、描述符绑定与计算 Pass 录制。</li>
  * </ul>
  * </p>
  */
 public final class VulkanFrameWarpEngine {
     public static final VulkanFrameWarpEngine INSTANCE = new VulkanFrameWarpEngine();
 
-    private static final int WORKGROUP_SIZE = 16;
+    private static final int WORKGROUP_SIZE = WarpComputeRecorder.WORKGROUP_SIZE;
     private static final int CAPTURE_RING_SIZE = 8;
     private static final int WARP_RING_SIZE = 4;
     private static final int MAX_PYR_LEVELS = 14;
-    /** std140 WarpParams 为 432 字节（6×mat4 + 3×vec4），按 512 字节步进满足所有 GPU 的 minUniformBufferOffsetAlignment (<=256)。 */
-    private static final int UBO_STRIDE_BYTES = 512;
-    private static final int UBO_USED_BYTES = 432;
+    private static final int UBO_STRIDE_BYTES = WarpComputeRecorder.UBO_STRIDE_BYTES;
+    private static final int UBO_USED_BYTES = WarpComputeRecorder.UBO_USED_BYTES;
     private static final int SNAP_SLOT_COUNT = FrameMailbox.SLOT_COUNT;
 
     private VulkanDevice device = null;
@@ -80,6 +80,8 @@ public final class VulkanFrameWarpEngine {
 
     private boolean pipelinesReady = false;
     private boolean faulted = false;
+    private volatile long overscanOomMinFailedPixels = Long.MAX_VALUE;
+    private volatile boolean warpOutputValid = false;
 
     // 静态 Vulkan 对象（设备生命周期）
     private long linearSampler = VK10.VK_NULL_HANDLE;
@@ -110,8 +112,11 @@ public final class VulkanFrameWarpEngine {
     private long paramsUboMappedAddr = 0L;
 
     // 分辨率相关资源（4 槽环形快照 + 深度感知 Push-Pull 金字塔）
-    private int resWidth = 0;
-    private int resHeight = 0;
+    // srcWidth/srcHeight = 世界快照分辨率（开启超视场时大于显示分辨率）；dstWidth/dstHeight = 最终输出/HUD/金字塔分辨率
+    private int srcWidth = 0;
+    private int srcHeight = 0;
+    private int dstWidth = 0;
+    private int dstHeight = 0;
     private int curSnapSlot = 0;
     private final long[] snapColorImages = new long[SNAP_SLOT_COUNT];
     private final long[] snapColorAllocs = new long[SNAP_SLOT_COUNT];
@@ -152,9 +157,27 @@ public final class VulkanFrameWarpEngine {
     private GpuTexture warpOutPresentTexture = null;
     private GpuTextureView warpOutPresentView = null;
     private TextureTarget hudTarget = null;
+    private TextureTarget screenshotTarget = null;
 
-    // Iris 外部深度纹理的临时 ImageView 缓存（vkImage -> vkImageView）
-    private final Map<Long, Long> externalDepthViewCache = new HashMap<>();
+    private static final class ExternalDepthViewEntry {
+        final WeakReference<VulkanGpuTexture> textureRef;
+        final long vkImage;
+        final int vkFormat;
+        final long vkImageView;
+
+        ExternalDepthViewEntry(VulkanGpuTexture tex, long vkImage, int vkFormat, long vkImageView) {
+            this.textureRef = new WeakReference<>(tex);
+            this.vkImage = vkImage;
+            this.vkFormat = vkFormat;
+            this.vkImageView = vkImageView;
+        }
+    }
+
+    // 外部深度纹理（含 Iris depthtex1/2）的临时 ImageView 缓存：
+    // 按 (纹理对象引用, vkImage, vkFormat) 绑定，避免驱动复用同一 VkImage 句柄导致悬空视图误命中；
+    // 已关闭或被 GC 的纹理视图先迁入待销毁队列，待分辨率重建或积压上限时统一安全销毁，热路径零 waitIdle 停顿。
+    private final List<ExternalDepthViewEntry> externalDepthViewCache = new ArrayList<>();
+    private final List<Long> retiredExternalDepthViews = new ArrayList<>();
 
     private VulkanFrameWarpEngine() {
     }
@@ -170,6 +193,8 @@ public final class VulkanFrameWarpEngine {
         this.vkDevice = vulkanDevice.vkDevice();
         this.vma = vulkanDevice.vma();
         this.faulted = false;
+        this.overscanOomMinFailedPixels = Long.MAX_VALUE;
+        this.warpOutputValid = false;
         FrameWarpState.INSTANCE.clearFault();
         FrameWarpState.INSTANCE.setEngineReady(false);
     }
@@ -192,8 +217,66 @@ public final class VulkanFrameWarpEngine {
         return device != null && vkDevice != null && vma != 0L && !faulted;
     }
 
+    /** 判断指定超视场像素总量是否已触发过显存分配失败（用户调低超视场百分比或分辨率后自动放行重试）。 */
+    public boolean isOverscanSizeBlockedByOom(int worldW, int worldH) {
+        long pixels = (long) worldW * (long) worldH;
+        return pixels >= overscanOomMinFailedPixels;
+    }
+
+    public void resetOverscanOomFlag() {
+        overscanOomMinFailedPixels = Long.MAX_VALUE;
+        FrameWarpState.INSTANCE.clearOverscanOomDegraded();
+    }
+
+    public boolean hasResolutionResources() {
+        return srcWidth > 0 || dstWidth > 0
+                || hudTarget != null || screenshotTarget != null
+                || warpOutStorageImage != VK10.VK_NULL_HANDLE
+                || warpOutPresentTexture != null;
+    }
+
+    /**
+     * 当用户热切换关闭 Frame Warp（OFF）时释放分辨率级显存缓冲（4 槽快照、金字塔、HUD/截图目标），
+     * 同时保留轻量级已编译 Compute Pipeline，重新开启时无需再次调用 Shaderc 编译着色器。
+     */
+    public synchronized void releaseResolutionResources() {
+        if (!hasResolutionResources()) {
+            return;
+        }
+        AsyncWarpReceiver.INSTANCE.pauseAndDrain();
+        if (device != null) {
+            try {
+                device.graphicsQueue().waitIdle();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (hudTarget != null) {
+            try { hudTarget.destroyBuffers(); } catch (Throwable ignored) {}
+            hudTarget = null;
+        }
+        if (screenshotTarget != null) {
+            try { screenshotTarget.destroyBuffers(); } catch (Throwable ignored) {}
+            screenshotTarget = null;
+        }
+        destroyResolutionResources();
+        this.overscanOomMinFailedPixels = Long.MAX_VALUE;
+        FrameWarpState.INSTANCE.clearOverscanOomDegraded();
+        FrameWarpState.INSTANCE.setEngineReady(false);
+        ReflexClient.LOGGER.info("[Reflex FrameWarp] 已释放分辨率级显存缓冲（保留已编译计算管线）");
+    }
+
+    public boolean hasValidWarpOutput() {
+        return isAvailable() && pipelinesReady && warpOutputValid
+                && dstWidth > 0 && dstHeight > 0
+                && warpOutStorageImage != VK10.VK_NULL_HANDLE;
+    }
+
+    void markWarpOutputValid() {
+        this.warpOutputValid = true;
+    }
+
     public boolean isReadyForAsync() {
-        return isAvailable() && pipelinesReady && resWidth > 0 && resHeight > 0
+        return isAvailable() && pipelinesReady && srcWidth > 0 && srcHeight > 0 && dstWidth > 0 && dstHeight > 0
                 && warpOutStorageImage != VK10.VK_NULL_HANDLE
                 && depthAtomicBuffer != VK10.VK_NULL_HANDLE
                 && pyrLevels >= 2
@@ -202,8 +285,12 @@ public final class VulkanFrameWarpEngine {
     }
 
     VulkanDevice getVulkanDevice() { return device; }
-    int getResWidth() { return resWidth; }
-    int getResHeight() { return resHeight; }
+    int getSrcWidth() { return srcWidth; }
+    int getSrcHeight() { return srcHeight; }
+    int getDstWidth() { return dstWidth; }
+    int getDstHeight() { return dstHeight; }
+    int getResWidth() { return dstWidth; }
+    int getResHeight() { return dstHeight; }
     long getLinearSampler() { return linearSampler; }
     long getNearestSampler() { return nearestSampler; }
     long getWarpSetLayout() { return warpSetLayout; }
@@ -232,20 +319,54 @@ public final class VulkanFrameWarpEngine {
     long getDepthAtomicBytes() { return depthAtomicBytes; }
 
     /**
-     * 懒初始化计算管线及匹配指定分辨率的 GPU 资源。
+     * 懒初始化计算管线及匹配指定分辨率的 GPU 资源（非超视场快捷重载）。
      */
     public synchronized boolean ensureReady(VulkanCommandEncoder encoder, int width, int height) {
-        if (!isAvailable() || encoder == null || width <= 0 || height <= 0) {
+        return ensureReady(encoder, width, height, width, height);
+    }
+
+    /**
+     * 懒初始化计算管线及匹配指定世界源分辨率（{@code worldSrcW × worldSrcH}）与显示输出分辨率（{@code outputDstW × outputDstH}）的 GPU 资源。
+     */
+    public synchronized boolean ensureReady(
+            VulkanCommandEncoder encoder, int worldSrcW, int worldSrcH, int outputDstW, int outputDstH) {
+        if (!isAvailable() || encoder == null || worldSrcW <= 0 || worldSrcH <= 0 || outputDstW <= 0 || outputDstH <= 0) {
             return false;
         }
         try {
             if (!pipelinesReady) {
                 createStaticResources();
                 pipelinesReady = true;
-                ReflexClient.LOGGER.info("[Reflex FrameWarp] Vulkan Compute 管线编译与初始化完成 (3DoF/6DoF + Iris 深度适配)");
+                ReflexClient.LOGGER.info("[Reflex FrameWarp] Vulkan Compute 管线编译与初始化完成 (3DoF/6DoF + 超视场 + Iris 深度适配)");
             }
-            if (resWidth != width || resHeight != height || warpOutPresentView == null) {
-                recreateResolutionResources(encoder, width, height);
+            if (srcWidth != worldSrcW || srcHeight != worldSrcH
+                    || dstWidth != outputDstW || dstHeight != outputDstH
+                    || warpOutPresentView == null) {
+                boolean isOverscanRequest = (worldSrcW > outputDstW || worldSrcH > outputDstH);
+                try {
+                    recreateResolutionResources(encoder, worldSrcW, worldSrcH, outputDstW, outputDstH);
+                    if (isOverscanRequest) {
+                        FrameWarpState.INSTANCE.clearOverscanOomDegraded();
+                    }
+                } catch (Throwable allocErr) {
+                    if (isOverscanRequest) {
+                        // 超视场显存不足时仅降级关闭超视场并回落名义分辨率，不整套熔断 Frame Warp
+                        try {
+                            destroyResolutionResources();
+                        } catch (Throwable ignored) {
+                        }
+                        long failedPx = (long) worldSrcW * (long) worldSrcH;
+                        if (failedPx < overscanOomMinFailedPixels) {
+                            overscanOomMinFailedPixels = failedPx;
+                        }
+                        FrameWarpState.INSTANCE.setOverscanOomDegraded(worldSrcW, worldSrcH);
+                        ReflexClient.LOGGER.warn(
+                                "[Reflex FrameWarp] 超视场资源分配失败 ({}x{} -> {}x{}): {}，已自动降级回名义分辨率（调低超视场比例后可自动重试）",
+                                worldSrcW, worldSrcH, outputDstW, outputDstH, allocErr.toString());
+                        return false;
+                    }
+                    throw allocErr;
+                }
             }
             FrameWarpState.INSTANCE.setEngineReady(true);
             return true;
@@ -287,7 +408,7 @@ public final class VulkanFrameWarpEngine {
         if (!pipelinesReady || faulted || encoder == null || !(mainDepth instanceof VulkanGpuTexture)) {
             return false;
         }
-        if (mainDepth.getWidth(0) != resWidth || mainDepth.getHeight(0) != resHeight) {
+        if (mainDepth.getWidth(0) != srcWidth || mainDepth.getHeight(0) != srcHeight) {
             return false;
         }
         try {
@@ -299,8 +420,8 @@ public final class VulkanFrameWarpEngine {
             int effectiveMode = mode;
             if (mode == 1) {
                 if (irisNoTransDepth instanceof VulkanGpuTexture && irisNoHandDepth instanceof VulkanGpuTexture
-                        && irisNoTransDepth.getWidth(0) == resWidth && irisNoTransDepth.getHeight(0) == resHeight
-                        && irisNoHandDepth.getWidth(0) == resWidth && irisNoHandDepth.getHeight(0) == resHeight) {
+                        && irisNoTransDepth.getWidth(0) == srcWidth && irisNoTransDepth.getHeight(0) == srcHeight
+                        && irisNoHandDepth.getWidth(0) == srcWidth && irisNoHandDepth.getHeight(0) == srcHeight) {
                     irisNoTransView = getOrCreateDepthImageView((VulkanGpuTexture) irisNoTransDepth);
                     irisNoHandView = getOrCreateDepthImageView((VulkanGpuTexture) irisNoHandDepth);
                 } else {
@@ -347,9 +468,9 @@ public final class VulkanFrameWarpEngine {
                 VK10.vkCmdBindDescriptorSets(
                         cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, capturePipelineLayout,
                         0, stack.longs(set), null);
-                IntBuffer pc = stack.ints(resWidth, resHeight, effectiveMode, 0);
+                IntBuffer pc = stack.ints(srcWidth, srcHeight, effectiveMode, 0);
                 VK10.vkCmdPushConstants(cb, capturePipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
-                VK10.vkCmdDispatch(cb, divUp(resWidth, WORKGROUP_SIZE), divUp(resHeight, WORKGROUP_SIZE), 1);
+                VK10.vkCmdDispatch(cb, divUp(srcWidth, WORKGROUP_SIZE), divUp(srcHeight, WORKGROUP_SIZE), 1);
 
                 VulkanCommandEncoder.memoryBarrier(cb, stack);
                 checkVk(VK12.vkEndCommandBuffer(cb), "vkEndCommandBuffer(capture)");
@@ -363,29 +484,30 @@ public final class VulkanFrameWarpEngine {
     }
 
     /**
-     * 拷贝世界颜色（后处理完成、2D HUD 渲染之前）到 {@code snapColor}。
+     * 拷贝世界颜色（后处理完成、2D HUD 渲染之前）到 {@code snapColor}（尺寸为 {@code srcWidth × srcHeight}）。
      */
     public synchronized boolean recordCaptureWorldColor(VulkanCommandEncoder encoder, GpuTexture mainColor, int targetSlot) {
         int slot = (targetSlot >= 0 && targetSlot < SNAP_SLOT_COUNT) ? targetSlot : curSnapSlot;
-        return recordCopyColorToSlot(encoder, mainColor, snapColorImages[slot], "captureColor");
+        return recordCopyColorToSlot(encoder, mainColor, snapColorImages[slot], srcWidth, srcHeight, "captureColor");
     }
 
-    /** 拷贝本帧独立透明 HUD 颜色到指定信箱槽位，确保异步接收器读取时与主线程下一帧 HUD 清空/绘制零竞争。 */
+    /** 拷贝本帧独立透明 HUD 颜色到指定信箱槽位（尺寸为 {@code dstWidth × dstHeight}），确保异步接收器读取时零竞争。 */
     public synchronized boolean recordCaptureHudColor(VulkanCommandEncoder encoder, GpuTexture hudColor, int targetSlot) {
         if (targetSlot < 0 || targetSlot >= SNAP_SLOT_COUNT) {
             return false;
         }
-        return recordCopyColorToSlot(encoder, hudColor, snapHudImages[targetSlot], "captureHud");
+        return recordCopyColorToSlot(encoder, hudColor, snapHudImages[targetSlot], dstWidth, dstHeight, "captureHud");
     }
 
-    private boolean recordCopyColorToSlot(VulkanCommandEncoder encoder, GpuTexture srcColor, long dstVkImage, String opName) {
+    private boolean recordCopyColorToSlot(
+            VulkanCommandEncoder encoder, GpuTexture srcColor, long dstVkImage, int expectedW, int expectedH, String opName) {
         if (!pipelinesReady || faulted || encoder == null || !(srcColor instanceof VulkanGpuTexture)
                 || dstVkImage == VK10.VK_NULL_HANDLE) {
             return false;
         }
         if (srcColor.getFormat() != GpuFormat.RGBA8_UNORM
-                || srcColor.getWidth(0) != resWidth
-                || srcColor.getHeight(0) != resHeight) {
+                || srcColor.getWidth(0) != expectedW
+                || srcColor.getHeight(0) != expectedH) {
             return false;
         }
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -398,7 +520,7 @@ public final class VulkanFrameWarpEngine {
             region.srcOffset().set(0, 0, 0);
             region.dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
             region.dstOffset().set(0, 0, 0);
-            region.extent().set(resWidth, resHeight, 1);
+            region.extent().set(expectedW, expectedH, 1);
 
             VK10.vkCmdCopyImage(
                     cb,
@@ -417,7 +539,167 @@ public final class VulkanFrameWarpEngine {
     }
 
     /**
-     * 录制 3DoF/6DoF 重投影 + 历史帧空洞回退 + 大半径深度感知背景拉取 + 第一人称手部零畸变保留 + HUD 预乘合成，
+     * 将信箱槽位中的超视场世界快照按中心偏移 {@code (marginX, marginY)} 裁切拷贝到目标颜色纹理（{@code cropW × cropH}），
+     * 供帧中遇到菜单背景模糊（gui-blur）退回原版路径时恢复完整名义画面，避免被 {@code blitFromTexture} 从左上角错位截断。
+     */
+    public synchronized boolean recordCropSlotColorToTexture(
+            VulkanCommandEncoder encoder,
+            int targetSlot,
+            int marginX,
+            int marginY,
+            int cropW,
+            int cropH,
+            GpuTexture dstColor) {
+        int slot = (targetSlot >= 0 && targetSlot < SNAP_SLOT_COUNT) ? targetSlot : curSnapSlot;
+        if (!pipelinesReady || faulted || encoder == null || !(dstColor instanceof VulkanGpuTexture)
+                || snapColorImages[slot] == VK10.VK_NULL_HANDLE) {
+            return false;
+        }
+        if (marginX < 0 || marginY < 0 || cropW <= 0 || cropH <= 0
+                || marginX + cropW > srcWidth || marginY + cropH > srcHeight
+                || dstColor.getWidth(0) != cropW || dstColor.getHeight(0) != cropH) {
+            return false;
+        }
+        return recordSubImageCopy(
+                encoder,
+                snapColorImages[slot],
+                ((VulkanGpuTexture) dstColor).vkImage(),
+                marginX, marginY, 0, 0, cropW, cropH,
+                "cropSlotToMain");
+    }
+
+    /**
+     * 从任意 Vulkan 颜色纹理裁切中心区域 {@code (marginX, marginY, cropW, cropH)} 到独立截图目标（仅颜色，无深度），
+     * 供世界自动缩略图在开启超视场时输出名义视场画面。
+     */
+    public synchronized TextureTarget prepareScreenshotTargetFromOverscanCrop(
+            VulkanCommandEncoder encoder,
+            GpuTexture srcColor,
+            int marginX,
+            int marginY,
+            int cropW,
+            int cropH) {
+        if (!isAvailable() || encoder == null || !(srcColor instanceof VulkanGpuTexture) || srcColor.isClosed()) {
+            return null;
+        }
+        if (marginX < 0 || marginY < 0 || cropW <= 0 || cropH <= 0
+                || marginX + cropW > srcColor.getWidth(0) || marginY + cropH > srcColor.getHeight(0)) {
+            return null;
+        }
+        TextureTarget target = getOrCreateScreenshotTarget(cropW, cropH);
+        if (target == null || !(target.getColorTexture() instanceof VulkanGpuTexture dstTex) || dstTex.isClosed()) {
+            return null;
+        }
+        if (!recordSubImageCopy(
+                encoder,
+                ((VulkanGpuTexture) srcColor).vkImage(),
+                dstTex.vkImage(),
+                marginX, marginY, 0, 0, cropW, cropH,
+                "cropScreenshot")) {
+            return null;
+        }
+        return target;
+    }
+
+    /**
+     * 将最近一次完整合成（已裁切、保手部、叠 2D HUD）的 {@code warpOutStorageImage} 拷贝到独立截图目标，
+     * 供 F2 截图在 Frame Warp 生效时做到所见即所得（包含独立 HUD 与原版分层手部且无超视场外圈）。
+     */
+    public synchronized TextureTarget prepareScreenshotTargetFromWarpOut(
+            VulkanCommandEncoder encoder, int expectedW, int expectedH) {
+        if (!hasValidWarpOutput() || encoder == null || dstWidth != expectedW || dstHeight != expectedH) {
+            return null;
+        }
+        TextureTarget target = getOrCreateScreenshotTarget(dstWidth, dstHeight);
+        if (target == null || !(target.getColorTexture() instanceof VulkanGpuTexture dstTex) || dstTex.isClosed()) {
+            return null;
+        }
+        if (!recordSubImageCopy(
+                encoder,
+                warpOutStorageImage,
+                dstTex.vkImage(),
+                0, 0, 0, 0, dstWidth, dstHeight,
+                "warpOutScreenshot")) {
+            return null;
+        }
+        return target;
+    }
+
+    /**
+     * 当同步回退路径中途退回原版且当前处于超视场时，直接将当前世界快照中心裁切到 {@code warpOutPresentTexture}
+     * （{@code dstWidth × dstHeight}）返回，避免 {@code VulkanGpuSurface#blitFromTexture} 从左上角错位截断。
+     */
+    public synchronized GpuTextureView recordFallbackCenterCropView(
+            VulkanCommandEncoder encoder, int marginX, int marginY, int cropW, int cropH) {
+        if (!isAvailable() || encoder == null || warpOutPresentView == null
+                || !(warpOutPresentTexture instanceof VulkanGpuTexture dstTex) || dstTex.isClosed()
+                || snapColorImages[curSnapSlot] == VK10.VK_NULL_HANDLE) {
+            return null;
+        }
+        if (marginX < 0 || marginY < 0 || cropW != dstWidth || cropH != dstHeight
+                || marginX + cropW > srcWidth || marginY + cropH > srcHeight) {
+            return null;
+        }
+        if (!recordSubImageCopy(
+                encoder,
+                snapColorImages[curSnapSlot],
+                dstTex.vkImage(),
+                marginX, marginY, 0, 0, cropW, cropH,
+                "fallbackCenterCrop")) {
+            return null;
+        }
+        return warpOutPresentView;
+    }
+
+    private TextureTarget getOrCreateScreenshotTarget(int width, int height) {
+        if (!isAvailable() || width <= 0 || height <= 0) {
+            return null;
+        }
+        if (screenshotTarget == null) {
+            screenshotTarget = new TextureTarget("reflex_warp_screenshot", width, height, GpuFormat.RGBA8_UNORM, null);
+        } else if (screenshotTarget.width != width || screenshotTarget.height != height) {
+            screenshotTarget.resize(width, height);
+        }
+        return screenshotTarget;
+    }
+
+    private boolean recordSubImageCopy(
+            VulkanCommandEncoder encoder,
+            long srcVkImage,
+            long dstVkImage,
+            int srcX, int srcY,
+            int dstX, int dstY,
+            int copyW, int copyH,
+            String opName) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkCommandBuffer cb = encoder.allocateAndBeginTransientCommandBuffer();
+            VulkanCommandEncoder.memoryBarrier(cb, stack);
+
+            VkImageCopy.Buffer region = VkImageCopy.calloc(1, stack);
+            region.srcSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+            region.srcOffset().set(srcX, srcY, 0);
+            region.dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+            region.dstOffset().set(dstX, dstY, 0);
+            region.extent().set(copyW, copyH, 1);
+
+            VK10.vkCmdCopyImage(
+                    cb,
+                    srcVkImage, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    dstVkImage, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    region);
+
+            VulkanCommandEncoder.memoryBarrier(cb, stack);
+            checkVk(VK12.vkEndCommandBuffer(cb), "vkEndCommandBuffer(" + opName + ")");
+            encoder.execute(cb);
+            return true;
+        } catch (Throwable t) {
+            ReflexClient.LOGGER.warn("[Reflex FrameWarp] {} 拷贝失败: {}", opName, t.toString());
+            return false;
+        }
+    }
+
+    /**
+     * 录制 3DoF/6DoF 重投影 + 历史帧空洞回退 + 深度感知 Push-Pull 补洞 + 第一人称手部零畸变保留 + HUD 预乘合成，
      * 并返回可直接传给 {@code GpuSurface#blitFromTexture} 的 {@link GpuTextureView}。
      */
     public synchronized GpuTextureView recordWarpAndComposite(
@@ -429,6 +711,8 @@ public final class VulkanFrameWarpEngine {
             boolean hasHandMask,
             boolean hasHistory,
             boolean hasHistHandMask,
+            int marginX,
+            int marginY,
             Matrix4fc invOldVP,
             Matrix4fc newVP,
             Matrix4fc invNewVP,
@@ -450,163 +734,32 @@ public final class VulkanFrameWarpEngine {
             int curIdx = curSnapSlot;
             int histIdx = hasHistory ? (1 - curIdx) : curIdx;
 
-            int flags = 0;
-            if (use6DoF) flags |= 1;
-            if (hasHud) flags |= 2;
-            if (isIdentity) flags |= 4;
-            if (hasHandMask) flags |= 8;
-            if (hasHistory) flags |= 16;
-            if (hasHistory && hasHistHandMask) flags |= 32;
+            boolean effectiveHasHud = hasHud && hudColorView instanceof VulkanGpuTextureView && !hudColorView.isClosed();
+            long hudVkView = effectiveHasHud
+                    ? ((VulkanGpuTextureView) hudColorView).vkImageView()
+                    : snapColorViews[curIdx];
+            int flags = WarpComputeRecorder.packFlags(
+                    use6DoF, effectiveHasHud, isIdentity, hasHandMask, hasHistory, hasHistHandMask);
 
-            // 写入 std140 UBO（总长 432 字节）
-            ByteBuffer uboBuf = MemoryUtil.memByteBuffer(paramsUboMappedAddr + uboOffset, UBO_USED_BYTES);
-            invOldVP.get(0, uboBuf);
-            newVP.get(64, uboBuf);
-            invNewVP.get(128, uboBuf);
-            oldVP.get(192, uboBuf);
-            (invHistVP != null ? invHistVP : invOldVP).get(256, uboBuf);
-            (histVP != null ? histVP : oldVP).get(320, uboBuf);
-            uboBuf.putFloat(384, deltaPosOldMinusNew.x());
-            uboBuf.putFloat(388, deltaPosOldMinusNew.y());
-            uboBuf.putFloat(392, deltaPosOldMinusNew.z());
-            uboBuf.putFloat(396, 0.0f);
-            uboBuf.putFloat(400, histDeltaPosOldMinusNew != null ? histDeltaPosOldMinusNew.x() : 0.0f);
-            uboBuf.putFloat(404, histDeltaPosOldMinusNew != null ? histDeltaPosOldMinusNew.y() : 0.0f);
-            uboBuf.putFloat(408, histDeltaPosOldMinusNew != null ? histDeltaPosOldMinusNew.z() : 0.0f);
-            uboBuf.putFloat(412, 0.0f);
-            uboBuf.putInt(416, resWidth);
-            uboBuf.putInt(420, resHeight);
-            uboBuf.putInt(424, flags);
-            uboBuf.putInt(428, 0);
-
-            long hudVkView = snapColorViews[curIdx];
-            if (hasHud && hudColorView instanceof VulkanGpuTextureView && !hudColorView.isClosed()) {
-                hudVkView = ((VulkanGpuTextureView) hudColorView).vkImageView();
-            } else if (hasHud) {
-                flags &= ~2;
-                uboBuf.putInt(424, flags);
-            }
+            WarpComputeRecorder.writeWarpParamsUbo(
+                    paramsUboMappedAddr + uboOffset,
+                    dstWidth, dstHeight, srcWidth, srcHeight, marginX, marginY, flags,
+                    invOldVP, newVP, invNewVP, oldVP, invHistVP, histVP,
+                    deltaPosOldMinusNew, histDeltaPosOldMinusNew);
             Vma.vmaFlushAllocation(vma, paramsUboAlloc, uboOffset, UBO_USED_BYTES);
 
             try (MemoryStack stack = MemoryStack.stackPush()) {
-                VkDescriptorBufferInfo.Buffer uboInfo = VkDescriptorBufferInfo.calloc(1, stack);
-                uboInfo.buffer(paramsUboBuffer).offset(uboOffset).range(UBO_USED_BYTES);
-
-                VkDescriptorBufferInfo.Buffer ssboInfo = VkDescriptorBufferInfo.calloc(1, stack);
-                ssboInfo.buffer(depthAtomicBuffer).offset(0L).range(depthAtomicBytes);
-
-                VkDescriptorBufferInfo.Buffer histSsboInfo = VkDescriptorBufferInfo.calloc(1, stack);
-                histSsboInfo.buffer(histDepthAtomicBuffer).offset(0L).range(depthAtomicBytes);
-
-                int l1 = (pyrLevels >= 2) ? 1 : 0;
-                VkDescriptorImageInfo.Buffer imgInfos = VkDescriptorImageInfo.calloc(12, stack);
-                imgInfos.get(0).sampler(linearSampler).imageView(snapColorViews[curIdx]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(1).sampler(nearestSampler).imageView(snapDepthViews[curIdx]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(2).sampler(nearestSampler).imageView(snapHandMaskViews[curIdx]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(3).sampler(nearestSampler).imageView(hudVkView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(4).sampler(VK10.VK_NULL_HANDLE).imageView(warpOutStorageView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(5).sampler(linearSampler).imageView(snapColorViews[histIdx]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(6).sampler(nearestSampler).imageView(snapDepthViews[histIdx]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(7).sampler(nearestSampler).imageView(snapHandMaskViews[histIdx]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(8).sampler(VK10.VK_NULL_HANDLE).imageView(pyrColorViews[0]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(9).sampler(VK10.VK_NULL_HANDLE).imageView(pyrDepthViews[0]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(10).sampler(VK10.VK_NULL_HANDLE).imageView(pyrColorViews[l1]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-                imgInfos.get(11).sampler(VK10.VK_NULL_HANDLE).imageView(pyrDepthViews[l1]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-
-                VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(15, stack);
-                writes.get(0).sType$Default().dstSet(set).dstBinding(0).descriptorCount(1)
-                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).pBufferInfo(uboInfo);
-                for (int i = 0; i < 4; i++) {
-                    writes.get(1 + i).sType$Default().dstSet(set).dstBinding(1 + i).descriptorCount(1)
-                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-                            .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(i), 1));
-                }
-                writes.get(5).sType$Default().dstSet(set).dstBinding(5).descriptorCount(1)
-                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(ssboInfo);
-                writes.get(6).sType$Default().dstSet(set).dstBinding(6).descriptorCount(1)
-                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                        .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(4), 1));
-                for (int i = 0; i < 3; i++) {
-                    writes.get(7 + i).sType$Default().dstSet(set).dstBinding(7 + i).descriptorCount(1)
-                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-                            .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(5 + i), 1));
-                }
-                writes.get(10).sType$Default().dstSet(set).dstBinding(10).descriptorCount(1)
-                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(histSsboInfo);
-                for (int i = 0; i < 4; i++) {
-                    writes.get(11 + i).sType$Default().dstSet(set).dstBinding(11 + i).descriptorCount(1)
-                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                            .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(8 + i), 1));
-                }
-                VK10.vkUpdateDescriptorSets(vkDevice, writes, null);
+                WarpComputeRecorder.updateWarpDescriptorSet(
+                        vkDevice, stack, set, paramsUboBuffer, uboOffset, this, curIdx, histIdx, hudVkView);
 
                 VkCommandBuffer cb = encoder.allocateAndBeginTransientCommandBuffer();
                 VulkanCommandEncoder.memoryBarrier(cb, stack);
 
-                int gx = divUp(resWidth, WORKGROUP_SIZE);
-                int gy = divUp(resHeight, WORKGROUP_SIZE);
-                LongBuffer setBuf = stack.longs(set);
-
-                if (!isIdentity) {
-                    if (use6DoF) {
-                        VK10.vkCmdFillBuffer(cb, depthAtomicBuffer, 0L, depthAtomicBytes, 0);
-                        if (hasHistory) {
-                            VK10.vkCmdFillBuffer(cb, histDepthAtomicBuffer, 0L, depthAtomicBytes, 0);
-                        }
-                        VulkanCommandEncoder.memoryBarrier(cb, stack);
-
-                        VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, splatPipeline);
-                        VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, warpPipelineLayout, 0, setBuf, null);
-                        VK10.vkCmdDispatch(cb, gx, gy, 1);
-                        VulkanCommandEncoder.memoryBarrier(cb, stack);
-                    }
-
-                    // Pass 1: 重投影与历史帧回退写入金字塔 L0
-                    VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, warpInitPipeline);
-                    VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, warpPipelineLayout, 0, setBuf, null);
-                    VK10.vkCmdDispatch(cb, gx, gy, 1);
-                    VulkanCommandEncoder.memoryBarrier(cb, stack);
-
-                    // Pass 2: 深度感知 Pull（L0 -> L1 -> ... -> L[pyrLevels-1]）
-                    if (pyrLevels >= 2) {
-                        IntBuffer pc = stack.mallocInt(4);
-                        LongBuffer pyrSetBuf = stack.mallocLong(1);
-                        VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pyrPullPipeline);
-                        for (int lvl = 0; lvl < pyrLevels - 1; lvl++) {
-                            int sw = pyrWidths[lvl];
-                            int sh = pyrHeights[lvl];
-                            int dw = pyrWidths[lvl + 1];
-                            int dh = pyrHeights[lvl + 1];
-                            pyrSetBuf.put(0, pyrPullSets[lvl]);
-                            VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pyrPipelineLayout, 0, pyrSetBuf, null);
-                            pc.put(0, sw).put(1, sh).put(2, dw).put(3, dh);
-                            VK10.vkCmdPushConstants(cb, pyrPipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
-                            VK10.vkCmdDispatch(cb, divUp(dw, WORKGROUP_SIZE), divUp(dh, WORKGROUP_SIZE), 1);
-                            VulkanCommandEncoder.memoryBarrier(cb, stack);
-                        }
-
-                        // Pass 3: 深度感知 Push（L[pyrLevels-1] -> ... -> L1；最后一级 L1->L0 融合进 Composite）
-                        if (pyrLevels >= 3) {
-                            VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pyrPushPipeline);
-                            for (int fine = pyrLevels - 2; fine >= 1; fine--) {
-                                int cw = pyrWidths[fine + 1];
-                                int ch = pyrHeights[fine + 1];
-                                int fw = pyrWidths[fine];
-                                int fh = pyrHeights[fine];
-                                pyrSetBuf.put(0, pyrPushSets[fine - 1]);
-                                VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pyrPipelineLayout, 0, pyrSetBuf, null);
-                                pc.put(0, cw).put(1, ch).put(2, fw).put(3, fh);
-                                VK10.vkCmdPushConstants(cb, pyrPipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
-                                VK10.vkCmdDispatch(cb, divUp(fw, WORKGROUP_SIZE), divUp(fh, WORKGROUP_SIZE), 1);
-                                VulkanCommandEncoder.memoryBarrier(cb, stack);
-                            }
-                        }
-                    }
-                }
-
-                VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, compositePipeline);
-                VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, warpPipelineLayout, 0, setBuf, null);
-                VK10.vkCmdDispatch(cb, gx, gy, 1);
+                WarpComputeRecorder.recordWarpComputePasses(
+                        cb, stack, this, set,
+                        srcWidth, srcHeight, dstWidth, dstHeight,
+                        isIdentity, use6DoF, hasHistory,
+                        (cmdBuf, memStack, fromTransfer, needWrite) -> VulkanCommandEncoder.memoryBarrier(cmdBuf, memStack));
                 VulkanCommandEncoder.memoryBarrier(cb, stack);
 
                 long presentVkImage = ((VulkanGpuTexture) warpOutPresentTexture).vkImage();
@@ -615,7 +768,7 @@ public final class VulkanFrameWarpEngine {
                 region.srcOffset().set(0, 0, 0);
                 region.dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
                 region.dstOffset().set(0, 0, 0);
-                region.extent().set(resWidth, resHeight, 1);
+                region.extent().set(dstWidth, dstHeight, 1);
 
                 VK10.vkCmdCopyImage(
                         cb,
@@ -627,6 +780,7 @@ public final class VulkanFrameWarpEngine {
                 checkVk(VK12.vkEndCommandBuffer(cb), "vkEndCommandBuffer(warpComposite)");
                 encoder.execute(cb);
             }
+            warpOutputValid = true;
             return warpOutPresentView;
         } catch (Throwable t) {
             tripFault("warp:" + t.getClass().getSimpleName(), t);
@@ -750,9 +904,10 @@ public final class VulkanFrameWarpEngine {
         }
     }
 
-    private void recreateResolutionResources(VulkanCommandEncoder encoder, int width, int height) {
+    private void recreateResolutionResources(
+            VulkanCommandEncoder encoder, int worldSrcW, int worldSrcH, int outputDstW, int outputDstH) {
         AsyncWarpReceiver.INSTANCE.pauseAndDrain();
-        if (resWidth > 0) {
+        if (srcWidth > 0 || dstWidth > 0) {
             // 等待在途命令完成后再替换分辨率相关图像，避免 resize 瞬间释放正在使用的图像
             device.graphicsQueue().waitIdle();
             destroyResolutionResources();
@@ -763,40 +918,42 @@ public final class VulkanFrameWarpEngine {
             curSnapSlot = 0;
 
             for (int s = 0; s < SNAP_SLOT_COUNT; s++) {
-                createVmaImage2D(stack, width, height, VK10.VK_FORMAT_R8G8B8A8_UNORM,
+                // 世界快照（颜色/深度/手部掩码）按超视场世界尺寸分配
+                createVmaImage2D(stack, worldSrcW, worldSrcH, VK10.VK_FORMAT_R8G8B8A8_UNORM,
                         VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT, out);
                 snapColorImages[s] = out[0];
                 snapColorAllocs[s] = out[1];
                 snapColorViews[s] = createImageView2D(stack, snapColorImages[s], VK10.VK_FORMAT_R8G8B8A8_UNORM, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
 
-                createVmaImage2D(stack, width, height, VK10.VK_FORMAT_R32_SFLOAT,
+                createVmaImage2D(stack, worldSrcW, worldSrcH, VK10.VK_FORMAT_R32_SFLOAT,
                         VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT, out);
                 snapDepthImages[s] = out[0];
                 snapDepthAllocs[s] = out[1];
                 snapDepthViews[s] = createImageView2D(stack, snapDepthImages[s], VK10.VK_FORMAT_R32_SFLOAT, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
 
-                createVmaImage2D(stack, width, height, VK10.VK_FORMAT_R8_UINT,
+                createVmaImage2D(stack, worldSrcW, worldSrcH, VK10.VK_FORMAT_R8_UINT,
                         VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT, out);
                 snapHandMaskImages[s] = out[0];
                 snapHandMaskAllocs[s] = out[1];
                 snapHandMaskViews[s] = createImageView2D(stack, snapHandMaskImages[s], VK10.VK_FORMAT_R8_UINT, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
 
-                createVmaImage2D(stack, width, height, VK10.VK_FORMAT_R8G8B8A8_UNORM,
+                // HUD 快照保持显示分辨率
+                createVmaImage2D(stack, outputDstW, outputDstH, VK10.VK_FORMAT_R8G8B8A8_UNORM,
                         VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT, out);
                 snapHudImages[s] = out[0];
                 snapHudAllocs[s] = out[1];
                 snapHudViews[s] = createImageView2D(stack, snapHudImages[s], VK10.VK_FORMAT_R8G8B8A8_UNORM, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
             }
 
-            createVmaImage2D(stack, width, height, VK10.VK_FORMAT_R8G8B8A8_UNORM,
+            createVmaImage2D(stack, outputDstW, outputDstH, VK10.VK_FORMAT_R8G8B8A8_UNORM,
                     VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT, out);
             warpOutStorageImage = out[0];
             warpOutStorageAlloc = out[1];
             warpOutStorageView = createImageView2D(stack, warpOutStorageImage, VK10.VK_FORMAT_R8G8B8A8_UNORM, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
 
-            // 深度感知 Push-Pull 金字塔（RGBA16F 颜色+有效性 + R32F Reversed-Z 深度，完整 mip 链直达 1x1）
-            int pw = width;
-            int ph = height;
+            // 深度感知 Push-Pull 金字塔（保持显示输出分辨率，超视场零额外补洞开销）
+            int pw = outputDstW;
+            int ph = outputDstH;
             int lvlCount = 0;
             while (lvlCount < MAX_PYR_LEVELS) {
                 pyrWidths[lvlCount] = pw;
@@ -810,11 +967,11 @@ public final class VulkanFrameWarpEngine {
             }
             pyrLevels = lvlCount;
 
-            createVmaImage2DMip(stack, width, height, pyrLevels, VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
+            createVmaImage2DMip(stack, outputDstW, outputDstH, pyrLevels, VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
                     VK10.VK_IMAGE_USAGE_STORAGE_BIT, out);
             pyrColorImage = out[0];
             pyrColorAlloc = out[1];
-            createVmaImage2DMip(stack, width, height, pyrLevels, VK10.VK_FORMAT_R32_SFLOAT,
+            createVmaImage2DMip(stack, outputDstW, outputDstH, pyrLevels, VK10.VK_FORMAT_R32_SFLOAT,
                     VK10.VK_IMAGE_USAGE_STORAGE_BIT, out);
             pyrDepthImage = out[0];
             pyrDepthAlloc = out[1];
@@ -834,8 +991,8 @@ public final class VulkanFrameWarpEngine {
                         pyrColorViews[fine], pyrDepthViews[fine]);
             }
 
-            // 6DoF Reversed-Z 32-bit 原子深度缓冲（当前帧 + 历史帧各一份）
-            depthAtomicBytes = 4L * (long) width * (long) height;
+            // 6DoF Reversed-Z 32-bit 原子深度缓冲（按显示输出分辨率分配，当前帧 + 历史帧各一份）
+            depthAtomicBytes = 4L * (long) outputDstW * (long) outputDstH;
             VkBufferCreateInfo ssboCi = VkBufferCreateInfo.calloc(stack)
                     .sType$Default()
                     .size(depthAtomicBytes)
@@ -894,42 +1051,66 @@ public final class VulkanFrameWarpEngine {
 
             // 标准 RenderPearl 纹理用于安全交给 GpuSurface#blitFromTexture（兼容 Vulkan 与 DXGI 表面）
             int presentUsage = GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_COPY_SRC | GpuTexture.USAGE_TEXTURE_BINDING;
-            warpOutPresentTexture = device.createTexture("reflex_warp_present", presentUsage, GpuFormat.RGBA8_UNORM, width, height, 1, 1);
+            warpOutPresentTexture = device.createTexture("reflex_warp_present", presentUsage, GpuFormat.RGBA8_UNORM, outputDstW, outputDstH, 1, 1);
             warpOutPresentView = device.createTextureView(warpOutPresentTexture, 0, 1);
 
-            resWidth = width;
-            resHeight = height;
+            srcWidth = worldSrcW;
+            srcHeight = worldSrcH;
+            dstWidth = outputDstW;
+            dstHeight = outputDstH;
         }
     }
 
     private long getOrCreateDepthImageView(VulkanGpuTexture depthTex) {
         long vkImage = depthTex.vkImage();
-        Long cached = externalDepthViewCache.get(vkImage);
-        if (cached != null) {
-            return cached;
+        int vkFormat = VulkanConst.toVk(depthTex.getFormat());
+        long matchedView = VK10.VK_NULL_HANDLE;
+
+        Iterator<ExternalDepthViewEntry> it = externalDepthViewCache.iterator();
+        while (it.hasNext()) {
+            ExternalDepthViewEntry entry = it.next();
+            VulkanGpuTexture ref = entry.textureRef.get();
+            if (ref == null || ref.isClosed() || ref.vkImage() != entry.vkImage) {
+                it.remove();
+                if (entry.vkImageView != VK10.VK_NULL_HANDLE) {
+                    retiredExternalDepthViews.add(entry.vkImageView);
+                }
+                continue;
+            }
+            if (ref == depthTex && entry.vkImage == vkImage && entry.vkFormat == vkFormat) {
+                matchedView = entry.vkImageView;
+            }
         }
-        // 避免长时间切换光影/resize 累积过多旧视图：上限 16 个，超出则先同步后清缓存
-        if (externalDepthViewCache.size() >= 16) {
+        if (matchedView != VK10.VK_NULL_HANDLE) {
+            return matchedView;
+        }
+        // 避免长时间切换光影累积过多废弃视图或活跃条目：仅当达到阈值时同步并统一回收
+        if (externalDepthViewCache.size() >= 16 || retiredExternalDepthViews.size() >= 32) {
             device.graphicsQueue().waitIdle();
             clearExternalDepthViewCache();
         }
-        int vkFormat = VulkanConst.toVk(depthTex.getFormat());
         try (MemoryStack stack = MemoryStack.stackPush()) {
             long view = createImageView2D(stack, vkImage, vkFormat, VK10.VK_IMAGE_ASPECT_DEPTH_BIT);
-            externalDepthViewCache.put(vkImage, view);
+            externalDepthViewCache.add(new ExternalDepthViewEntry(depthTex, vkImage, vkFormat, view));
             return view;
         }
     }
 
     private void clearExternalDepthViewCache() {
         if (vkDevice != null) {
-            for (Long v : externalDepthViewCache.values()) {
+            for (ExternalDepthViewEntry entry : externalDepthViewCache) {
+                if (entry != null && entry.vkImageView != VK10.VK_NULL_HANDLE) {
+                    VK10.vkDestroyImageView(vkDevice, entry.vkImageView, null);
+                }
+            }
+            for (Long v : retiredExternalDepthViews) {
                 if (v != null && v != VK10.VK_NULL_HANDLE) {
                     VK10.vkDestroyImageView(vkDevice, v, null);
                 }
             }
         }
         externalDepthViewCache.clear();
+        retiredExternalDepthViews.clear();
     }
 
     private long createSampler(MemoryStack stack, int filter) {
@@ -1123,11 +1304,14 @@ public final class VulkanFrameWarpEngine {
             destroyBuffer(histDepthAtomicBuffer, histDepthAtomicAlloc); histDepthAtomicBuffer = 0L; histDepthAtomicAlloc = 0L;
         }
         clearExternalDepthViewCache();
+        warpOutputValid = false;
         pyrLevels = 0;
         depthAtomicBytes = 0L;
         curSnapSlot = 0;
-        resWidth = 0;
-        resHeight = 0;
+        srcWidth = 0;
+        srcHeight = 0;
+        dstWidth = 0;
+        dstHeight = 0;
     }
 
     private void destroyAllResources(boolean waitIdle) {
@@ -1137,6 +1321,10 @@ public final class VulkanFrameWarpEngine {
         if (hudTarget != null) {
             try { hudTarget.destroyBuffers(); } catch (Throwable ignored) {}
             hudTarget = null;
+        }
+        if (screenshotTarget != null) {
+            try { screenshotTarget.destroyBuffers(); } catch (Throwable ignored) {}
+            screenshotTarget = null;
         }
         destroyResolutionResources();
         if (vma != 0L) {
