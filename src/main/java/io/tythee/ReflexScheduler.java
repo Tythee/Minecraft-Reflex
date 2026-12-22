@@ -31,10 +31,14 @@ public class ReflexScheduler {
     private GpuTimeCollector currentCollector = null;
     private long currentFrameId = 0L;
 
-    /** 按帧号缓存每帧的真实休眠耗时（供原厂异步延迟报告回填对应帧的 Sleep 时长）。 */
+    /** 按帧号缓存每帧的真实休眠耗时与世界时钟滞后（供原厂异步延迟报告回填对应帧的 Sleep 与 worldOrigin）。 */
     private static final int SLEEP_HISTORY_MASK = 63;
     private final long[] sleepHistoryFrameIds = new long[SLEEP_HISTORY_MASK + 1];
     private final long[] sleepHistoryDurationNs = new long[SLEEP_HISTORY_MASK + 1];
+    private final long[] worldLagHistoryFrameIds = new long[SLEEP_HISTORY_MASK + 1];
+    private final long[] worldLagHistoryNs = new long[SLEEP_HISTORY_MASK + 1];
+    /** 最近一次主线程 pollEvents() 完成的时刻（System.nanoTime 域），供异步位姿采样锚定视角出厂时刻。 */
+    private volatile long lastInputPollNs = 0L;
     private boolean pendingNativeSleep = false;
     /** 26.2+ 标记: 已进入帧末 CommandEncoder#submit()，等待队列实际提交后立即落 RENDERSUBMIT_END（避开 awaitSubmitCompletion 阻塞）。 */
     private boolean awaitingCommandSubmit = false;
@@ -46,9 +50,7 @@ public class ReflexScheduler {
     public static final int MC_UNLIMITED_FPS = 260;
 
     private static final double FRAC_OVERSLEEP_DEADBAND = 0.02;  // Oversleep 死区 = 2% estGpu(帧间空转计数用)
-    private static final long PARK_QUANTUM_NS = 1_000_000L;      // 休眠轮询粒度; 自旋阈值亦由它推导
-    private static final long SEM_WAIT_BASE_MARGIN_NS = 500_000L; // Vulkan 信号量超时唤醒末段自旋基础余量 (0.5ms)
-    private static final long MAX_PARK_OVERSHOOT_NS = 16_000_000L; // 单次 park 过冲上限(覆盖 Windows 15.6ms 定时器粒度，防 OS 抢占毛刺锁高自旋阈值)
+    private static final long PARK_QUANTUM_NS = 1_000_000L;      // 无硬件中断唤醒时的最大分片轮询粒度 (1ms)
 
     /**
      * 单帧等待的总时长上限(硬保护)。
@@ -179,19 +181,22 @@ public class ReflexScheduler {
 
     /** 在途帧(已提交请求、结果未回)的队列上限。超过即丢最旧的, 防止驱动卡住查询时无限堆积。 */
     private static final int MAX_IN_FLIGHT_FRAMES = 10;
-    // 停车过冲的运行时自适应: parkNanos 的实际时长取决于 OS 定时器分辨率
-    // (Windows 默认 15.6ms, 若 JVM 未提升分辨率, "睡 1ms"可能实睡 15ms, Oversleep 直接爆炸)。
-    // 用【实测过冲】自旋阈值自适应: 过冲大就多自旋, 精度不依赖系统配置。无拍脑盐藏数。
-    private double parkOvershootNs = 0.0;
-    private boolean parkSeen = false;
-    private double semOvershootNs = 0.0;
-    private boolean semOvershootSeen = false;
+    // 统一闭环睡眠过冲估计器：快升慢降非对称 EMA 追踪当前 OS 定时器与信号量超时的真实唤醒过冲，
+    // 按实测过冲自动收敛末段自旋门槛，取代固定 1ms 基础自旋与写死上限。
+    private final SleepOvershootTracker parkOvershootTracker = new SleepOvershootTracker();
+    private final SleepOvershootTracker semOvershootTracker = new SleepOvershootTracker(
+            SleepOvershootTracker.DEFAULT_BASE_SAFETY_NS,
+            SleepOvershootTracker.DEFAULT_MIN_SPIN_THRESHOLD_NS,
+            SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS,
+            SleepOvershootTracker.DEFAULT_MAX_OVERSHOOT_SAMPLE_NS,
+            300_000.0);
 
     // 帧首锁帧与显示环境状态（由帧起点 Mixin 每帧同步）
     private int lastVanillaFpsLimit = 0;
-    private double lastRefreshRateHz = 0.0;
+    private volatile double lastRefreshRateHz = 0.0;
     private boolean lastWindowIconified = false;
     private boolean lastWindowOnPrimaryMonitor = true;
+    private boolean lastVanillaVsync = false;
     private boolean hasFrameEnvironment = false;
     private boolean frameFpsCapHandledAtStart = false;
     private long nextFrameCapTargetNs = 0L;
@@ -210,6 +215,7 @@ public class ReflexScheduler {
     private final WaitContext syncWaitCtx = new WaitContext();
     private final WaitContext decoupledWaitCtx = new WaitContext();
     private long pendingTargetVBlankNs = 0L;
+    private long pendingTargetVBlankPeriodNs = 0L;
 
     private static final int WAIT_READY = 0;
     private static final int WAIT_SLICE_YIELD = 1;
@@ -383,26 +389,20 @@ public class ReflexScheduler {
 
     /** 记录一次任意预算 {@code LockSupport.parkNanos(budgetNs)} 的实测过冲，供自旋阈值自适应。 */
     void recordParkOvershootNs(long elapsedNs, long budgetNs) {
-        long rawOverNs = Math.max(0L, elapsedNs - Math.max(0L, budgetNs));
-        double overNs = Math.min(rawOverNs, MAX_PARK_OVERSHOOT_NS);
-        parkOvershootNs = parkSeen ? (parkOvershootNs * 0.75 + overNs * 0.25) : overNs;
-        parkSeen = true;
+        parkOvershootTracker.recordElapsedNs(elapsedNs, budgetNs);
     }
 
     long getSpinThresholdNs() {
-        return PARK_QUANTUM_NS + (long) parkOvershootNs;
+        return parkOvershootTracker.getSpinThresholdNs();
     }
 
     /** 记录一次 Vulkan Timeline Semaphore 超时等待的过冲，用于自适应末段自旋余量。 */
     void recordSemWaitOvershootNs(long elapsedNs, long budgetNs) {
-        long rawOverNs = Math.max(0L, elapsedNs - Math.max(0L, budgetNs));
-        double overNs = Math.min(rawOverNs, MAX_PARK_OVERSHOOT_NS);
-        semOvershootNs = semOvershootSeen ? (semOvershootNs * 0.75 + overNs * 0.25) : overNs;
-        semOvershootSeen = true;
+        semOvershootTracker.recordElapsedNs(elapsedNs, budgetNs);
     }
 
     long getSemSpinThresholdNs() {
-        return SEM_WAIT_BASE_MARGIN_NS + (long) semOvershootNs;
+        return semOvershootTracker.getSpinThresholdNs();
     }
 
     /**
@@ -455,20 +455,41 @@ public class ReflexScheduler {
         return prevTargetNs + intervalNs;
     }
 
-    /** 在帧首 sleep() 之前同步本帧原版限帧、显示器刷新率与窗口最小化状态（默认位于主显示器）。 */
+    /** 在帧首 sleep() 之前同步本帧原版限帧、显示器刷新率与窗口最小化状态（默认位于主显示器、非 V-Sync）。 */
     public void updateFrameEnvironment(int vanillaFpsLimit, double refreshRateHz, boolean windowIconified) {
-        updateFrameEnvironment(vanillaFpsLimit, refreshRateHz, windowIconified, true);
+        updateFrameEnvironment(vanillaFpsLimit, refreshRateHz, windowIconified, true, false);
     }
 
     /** 在帧首 sleep() 之前同步本帧原版限帧、显示器刷新率、窗口最小化与是否位于主显示器状态。 */
     public void updateFrameEnvironment(
             int vanillaFpsLimit, double refreshRateHz, boolean windowIconified, boolean windowOnPrimaryMonitor) {
+        updateFrameEnvironment(vanillaFpsLimit, refreshRateHz, windowIconified, windowOnPrimaryMonitor, false);
+    }
+
+    /** 在帧首 sleep() 之前同步本帧原版限帧、显示器刷新率、窗口最小化、主显示器与原版垂直同步开关状态。 */
+    public void updateFrameEnvironment(
+            int vanillaFpsLimit,
+            double refreshRateHz,
+            boolean windowIconified,
+            boolean windowOnPrimaryMonitor,
+            boolean vanillaVsync) {
         this.lastVanillaFpsLimit = Math.max(0, vanillaFpsLimit);
-        this.lastRefreshRateHz = (refreshRateHz > 1.0 && !Double.isNaN(refreshRateHz) && !Double.isInfinite(refreshRateHz))
+        this.lastRefreshRateHz = (refreshRateHz > 0.0 && Double.isFinite(refreshRateHz))
                 ? refreshRateHz : 0.0;
         this.lastWindowIconified = windowIconified;
         this.lastWindowOnPrimaryMonitor = windowOnPrimaryMonitor;
+        this.lastVanillaVsync = vanillaVsync;
         this.hasFrameEnvironment = true;
+    }
+
+    /** 返回最近同步的原版垂直同步开关状态（跨 OpenGL / Vulkan / 全版本通用）。 */
+    public boolean isVanillaVsyncEnabled() {
+        return lastVanillaVsync;
+    }
+
+    /** 返回最近一次并行 VBlank 对齐使用的周期（纳秒；未启用时为 0）。 */
+    public long getLastVBlankPeriodNs() {
+        return vblankPacer.getLastPeriodNs();
     }
 
     /** 供原生后端同步驱动侧 FPS 上限时读取已解析的整数上限；环境尚未初始化时返回 -1 由调用方兜底。 */
@@ -558,6 +579,7 @@ public class ReflexScheduler {
         String vkSuffix = VulkanSoftwareBridge.getInternalsSuffix();
         String vbSuffix = vblankPacer.formatInternals();
         String warpSuffix = io.tythee.warp.FrameWarpState.INSTANCE.getInternalsSuffix();
+        String latSuffix = ReflexMetrics.getInstance().getLatencyBreakdown().formatInternals();
         StringBuilder extSuffix = new StringBuilder();
         if (vkSuffix != null && !vkSuffix.isEmpty()) {
             extSuffix.append(" | ").append(vkSuffix);
@@ -567,6 +589,9 @@ public class ReflexScheduler {
         }
         if (warpSuffix != null && !warpSuffix.isEmpty()) {
             extSuffix.append(" | ").append(warpSuffix);
+        }
+        if (latSuffix != null && !latSuffix.isEmpty()) {
+            extSuffix.append(" | ").append(latSuffix);
         }
         String pacingTag = String.format(Locale.ROOT, "pace{cap:%s skipVanilla:%s pw:%sms sem:%s hz:%.1f}",
                 lastEffectiveFpsCap > 0.0 ? String.format(Locale.ROOT, "%.1f", lastEffectiveFpsCap) : "off",
@@ -819,17 +844,101 @@ public class ReflexScheduler {
         return (sleepHistoryFrameIds[idx] == frameId) ? sleepHistoryDurationNs[idx] : 0L;
     }
 
+    private void rememberWorldLagForFrame(long frameId, long worldLagNs) {
+        int idx = (int) (frameId & SLEEP_HISTORY_MASK);
+        worldLagHistoryFrameIds[idx] = frameId;
+        worldLagHistoryNs[idx] = Math.max(0L, worldLagNs);
+    }
+
+    private long lookupWorldLagForFrame(long frameId) {
+        int idx = (int) (frameId & SLEEP_HISTORY_MASK);
+        return (worldLagHistoryFrameIds[idx] == frameId) ? worldLagHistoryNs[idx] : 0L;
+    }
+
     private void pollNativeTelemetry() {
         NativeFrameTimingReport report = NativeLatencyBridge.pollLatestTimingReport();
         if (report != null) {
             long frameSleepNs = lookupSleepForFrame(report.frameId);
-            ReflexMetrics.getInstance().recordNativeTimingReport(report, frameSleepNs);
+            long worldLagNs = lookupWorldLagForFrame(report.frameId);
+            ReflexMetrics.getInstance().recordNativeTimingReport(report, frameSleepNs, worldLagNs);
+        }
+    }
+
+    public long getLastInputPollNs() {
+        return lastInputPollNs;
+    }
+
+    public long getCurrentFrameInputSampleTime() {
+        GpuTimeCollector col = currentCollector;
+        if (col != null && col.inputSampleTime > 0L) {
+            return col.inputSampleTime;
+        }
+        return lastInputPollNs;
+    }
+
+    public long getCurrentFrameWorldOriginTime() {
+        GpuTimeCollector col = currentCollector;
+        if (col != null) {
+            if (col.worldOriginTime > 0L) {
+                return col.worldOriginTime;
+            }
+            if (col.inputSampleTime > 0L) {
+                return col.inputSampleTime;
+            }
+            if (col.sleepReturnTime > 0L) {
+                return col.sleepReturnTime;
+            }
+        }
+        return lastInputPollNs;
+    }
+
+    /** 记录本帧世界物理与实体插值的冻结游戏时钟时刻（DeltaTracker.Timer#lastMs 换算至 System.nanoTime 域）。 */
+    public void recordWorldOriginTime(long worldOriginNs) {
+        if (currentCollector != null && worldOriginNs > 0L) {
+            currentCollector.worldOriginTime = worldOriginNs;
+            long inp = (currentCollector.inputSampleTime > 0L)
+                    ? currentCollector.inputSampleTime
+                    : currentCollector.sleepReturnTime;
+            if (inp > 0L) {
+                rememberWorldLagForFrame(currentCollector.frameId, Math.max(0L, inp - worldOriginNs));
+            }
+        }
+    }
+
+    /**
+     * 同步帧尾重投影（如 DXGI 回退）覆写本帧实际消费的视角与移动成分出厂时刻：
+     * <ul>
+     *   <li>{@code viewOriginNs}：在 {@code onBeforeBlitToSurface} 现读 SDL 鼠标事件的时刻；</li>
+     *   <li>{@code moveAdvanceNs}：6DoF 下严格按 {@code [partialTickAtExtract, 1.0]} 钳制后实际推进的纳秒数
+     *       （仅 {@code moveAdvanced == true} 时覆写 {@code moveOriginTime}，3DoF/断连续性/冻结时原样继承 {@code worldOriginTime}）。</li>
+     * </ul>
+     */
+    public void recordSyncWarpProvenance(long viewOriginNs, long moveAdvanceNs, boolean moveAdvanced) {
+        if (currentCollector == null) {
+            return;
+        }
+        if (viewOriginNs > 0L) {
+            currentCollector.viewOriginTime = viewOriginNs;
+        }
+        if (moveAdvanced) {
+            long baseWorld = (currentCollector.worldOriginTime > 0L)
+                    ? currentCollector.worldOriginTime
+                    : ((currentCollector.inputSampleTime > 0L)
+                            ? currentCollector.inputSampleTime
+                            : currentCollector.sleepReturnTime);
+            if (baseWorld > 0L) {
+                long advanced = baseWorld + Math.max(0L, moveAdvanceNs);
+                currentCollector.moveOriginTime = (viewOriginNs > 0L) ? Math.min(viewOriginNs, advanced) : advanced;
+            }
         }
     }
 
     public void startFrame(long sleepReturnTime, long sleepNs) {
-        currentFrameId++;
+        long minPrevId = Math.max(currentFrameId, VulkanSoftwareBridge.getLastSwapchainPresentId());
+        currentFrameId = minPrevId + 1L;
+        VulkanSoftwareBridge.onSoftwareFrameStart(currentFrameId);
         rememberSleepForFrame(currentFrameId, sleepNs);
+        rememberWorldLagForFrame(currentFrameId, 0L);
         dbgRecordedThisFrame = false; // 每帧允许记录一次"首次等待决策"
         GpuTimeCollector collector = collectorPool.borrow();
         collector.frameId = currentFrameId;
@@ -837,6 +946,14 @@ public class ReflexScheduler {
         // pre-26 的 mixin 在记录 sleepReturnTime 之前已自行 glfwPollEvents(), 故此刻即输入采样点;
         // 26+ 的 pollEvents 在此之后才执行, 由 afterInputPoll() 覆盖成真实值。
         collector.inputSampleTime = sleepReturnTime;
+        collector.viewOriginTime = sleepReturnTime;
+        collector.worldOriginTime = sleepReturnTime;
+        // moveOriginTime 默认留 0，表示未独立改写位置成分，归约时自动继承 worldOriginTime；
+        // 仅当同步 6DoF 真正推进相机位置时由 recordSyncWarpProvenance 覆写。
+        collector.moveOriginTime = 0L;
+        if (this.lastInputPollNs <= 0L) {
+            this.lastInputPollNs = sleepReturnTime;
+        }
         collector.sleepDurationNs = sleepNs;
         collector.projectedGpuFinishNs = pendingProjectionNs;
         pendingProjectionNs = null;
@@ -844,7 +961,9 @@ public class ReflexScheduler {
         pendingAligned = false;
         pendingNativeSleep = false;
         collector.targetVBlankNs = pendingTargetVBlankNs;
+        collector.targetVBlankPeriodNs = pendingTargetVBlankPeriodNs;
         pendingTargetVBlankNs = 0L;
+        pendingTargetVBlankPeriodNs = 0L;
         awaitingCommandSubmit = false;
         gpuTimeCollectorDeque.addLast(collector);
         currentCollector = collector;
@@ -853,10 +972,17 @@ public class ReflexScheduler {
         NativeLatencyBridge.markInputSample(currentFrameId);
     }
 
-    /** INPUT_SAMPLE: 输入事件轮询完成。仅 26+ 有独立注入点。 */
+    /** INPUT_SAMPLE: 输入事件轮询完成。仅 26+ 有独立注入点（解耦 tick-only 迭代也会更新 lastInputPollNs）。 */
     public void afterInputPoll(long inputSampleTime) {
+        if (inputSampleTime > 0L) {
+            this.lastInputPollNs = inputSampleTime;
+        }
         if (currentCollector != null) {
             currentCollector.inputSampleTime = inputSampleTime;
+            currentCollector.viewOriginTime = inputSampleTime;
+            if (currentCollector.worldOriginTime == currentCollector.sleepReturnTime) {
+                currentCollector.worldOriginTime = inputSampleTime;
+            }
         }
     }
 
@@ -1079,6 +1205,9 @@ public class ReflexScheduler {
         boolean isStarved = didSleep && (oversleepNs > oversleepDeadbandNs);
 
         lastFrameGpuEndTimeSystem = col.endTimeSystem;
+        if (col.frameId > 0L && col.endTimeSystem != null && col.endTimeSystem > 0L) {
+            VulkanSoftwareBridge.onFrameGpuDone(col.frameId, col.endTimeSystem);
+        }
 
         ReflexMetrics.getInstance().recordFrame(
                 col,
@@ -1261,11 +1390,12 @@ public class ReflexScheduler {
             lastPresentWaitNs = 0L;
             dbgUsedSemWait = false;
             pendingTargetVBlankNs = 0L;
+            pendingTargetVBlankPeriodNs = 0L;
             vblankPacer.resetTarget();
             return 0L;
         }
 
-        long nextFrameId = currentFrameId + 1L;
+        long nextFrameId = peekNextFrameId();
 
         // 原生厂家抗延迟优先（仅 26.2+ Vulkan 后端且未强制软件模式时生效）:
         // 由驱动执行精确帧首休眠，跳过软件侧 park/自旋对齐循环，避免双重休眠。
@@ -1278,6 +1408,7 @@ public class ReflexScheduler {
                 pendingAligned = false;
                 pendingNativeSleep = true;
                 pendingTargetVBlankNs = 0L;
+                pendingTargetVBlankPeriodNs = 0L;
                 vblankPacer.resetTarget();
                 frameFpsCapHandledAtStart = NativeLatencyBridge.isNativeFpsCapActive();
                 nextFrameCapTargetNs = 0L;
@@ -1401,8 +1532,10 @@ public class ReflexScheduler {
         if (usingConsumerAlign) {
             vblankPacer.commitFrameWake(syncWaitCtx.targetPeriodicNs, syncWaitCtx.periodicPeriodNs);
             pendingTargetVBlankNs = syncWaitCtx.targetPeriodicNs;
+            pendingTargetVBlankPeriodNs = syncWaitCtx.periodicPeriodNs;
         } else {
             pendingTargetVBlankNs = 0L;
+            pendingTargetVBlankPeriodNs = 0L;
         }
         dbgUsedSemWait = syncWaitCtx.usedSemWait;
         pendingAligned = syncWaitCtx.pendingAligned;
@@ -1412,6 +1545,11 @@ public class ReflexScheduler {
     /** 返回当前最新帧 ID（供解耦 1:1 模式向异步接收器透传原生 Reflex/Anti-Lag PresentID）。 */
     public long getCurrentFrameId() {
         return currentFrameId;
+    }
+
+    /** 预告下一帧将分配的严格单调帧 ID（与 Swapchain 已提交最大 PresentID 对齐，保证跨模式切换不倒退）。 */
+    public long peekNextFrameId() {
+        return Math.max(currentFrameId, VulkanSoftwareBridge.getLastSwapchainPresentId()) + 1L;
     }
 
     /**
@@ -1424,6 +1562,7 @@ public class ReflexScheduler {
         pendingAligned = false;
         pendingNativeSleep = true;
         pendingTargetVBlankNs = 0L;
+        pendingTargetVBlankPeriodNs = 0L;
         vblankPacer.resetTarget();
         frameFpsCapHandledAtStart = NativeLatencyBridge.isNativeFpsCapActive();
         nextFrameCapTargetNs = 0L;
@@ -1817,10 +1956,11 @@ public class ReflexScheduler {
             }
 
             long spinThresholdNs = getSpinThresholdNs();
-            if (sleepTime <= spinThresholdNs + (sliced ? 100_000L : 0L)) {
+            long maxSafePark = sleepTime - spinThresholdNs;
+            if (maxSafePark < SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS) {
                 if (!sliced || sleepTime <= remainSlice) {
                     long spStart = System.nanoTime();
-                    spinUntil(System.nanoTime() + sleepTime);
+                    spinUntil(now + sleepTime);
                     ctx.waitAccumNs += Math.max(0L, System.nanoTime() - spStart);
                     return WAIT_READY;
                 }
@@ -1832,11 +1972,10 @@ public class ReflexScheduler {
                 return WAIT_SLICE_YIELD;
             }
 
-            long maxSafePark = sleepTime - spinThresholdNs;
-            long parkBudget = sliced
-                    ? Math.min(remainSlice, Math.min(PARK_QUANTUM_NS, maxSafePark))
-                    : PARK_QUANTUM_NS;
-            if (sliced && parkBudget <= 100_000L) {
+            long parkBudget = parkOvershootTracker.computeSleepBudgetNs(
+                    sleepTime,
+                    sliced ? Math.min(remainSlice, PARK_QUANTUM_NS) : PARK_QUANTUM_NS);
+            if (parkBudget <= 0L || (sliced && parkBudget < SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS)) {
                 return WAIT_SLICE_YIELD;
             }
             boolean stoppedBeforeSpin = (!sliced || maxSafePark < remainSlice);
@@ -1862,9 +2001,11 @@ public class ReflexScheduler {
         if (decoupledWaitCtx.targetPeriodicNs > 0L && decoupledWaitCtx.periodicPeriodNs > 0L) {
             vblankPacer.commitFrameWake(decoupledWaitCtx.targetPeriodicNs, decoupledWaitCtx.periodicPeriodNs);
             pendingTargetVBlankNs = decoupledWaitCtx.targetPeriodicNs;
+            pendingTargetVBlankPeriodNs = decoupledWaitCtx.periodicPeriodNs;
         } else {
             vblankPacer.resetTarget();
             pendingTargetVBlankNs = 0L;
+            pendingTargetVBlankPeriodNs = 0L;
         }
         lastPresentWaitNs = 0L;
         pendingNativeSleep = false;

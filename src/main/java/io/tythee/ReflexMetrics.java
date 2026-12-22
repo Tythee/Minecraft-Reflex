@@ -24,6 +24,12 @@ public class ReflexMetrics {
     private double smoothSleepMs = 0;
     private double smoothPcMs = 0;
     private double smoothAlignErrMs = 0;
+    /** 「视角 / 移动 / 世界 / 等VSync」四个延迟量的统一归约器与唯一真相源。 */
+    private final LatencyBreakdownTracker latencyBreakdown = new LatencyBreakdownTracker();
+
+    public LatencyBreakdownTracker getLatencyBreakdown() {
+        return latencyBreakdown;
+    }
 
     // ---- 原厂驱动遥测（NVIDIA VK_NV_low_latency2 等统一时钟域报告） ----
     private static final long NATIVE_TELEMETRY_STALE_NS = 2_000_000_000L;
@@ -79,6 +85,14 @@ public class ReflexMetrics {
      * 全部时间戳均来自同一驱动微秒时钟域，并包含软件层无法取得的 Driver / OSQueue 阶段。
      */
     public synchronized void recordNativeTimingReport(NativeFrameTimingReport report, long sleepNs) {
+        recordNativeTimingReport(report, sleepNs, 0L);
+    }
+
+    /**
+     * 写入一帧原厂驱动遥测报告并附带本帧世界游戏时钟相对输入轮询的滞后量 {@code worldLagNs}
+     * （用于在同一驱动时钟域内精确还原 {@code worldOriginNs = viewOriginNs - worldLagNs}）。
+     */
+    public synchronized void recordNativeTimingReport(NativeFrameTimingReport report, long sleepNs, long worldLagNs) {
         if (report == null || !report.hasValidGpuStage()) {
             return;
         }
@@ -145,6 +159,17 @@ public class ReflexMetrics {
             nativeGpuSplitKnown = true;
         }
         nativeReportCount++;
+
+        // 非重投影且未强制软件模式时，原厂报告在同一驱动时钟域内给出精确 GPU 完工终点，直接汇入统一延迟归约器
+        io.tythee.warp.FrameWarpState warpState = io.tythee.warp.FrameWarpState.INSTANCE;
+        if (!ModConfig.INSTANCE.isSoftwareBackendForced()
+                && !warpState.isAsyncReceiverActive()
+                && !warpState.isActiveLastFrame()) {
+            long viewOrigin = report.frameOriginNs();
+            long safeWorldLag = Math.max(0L, worldLagNs);
+            long worldOrigin = (viewOrigin > safeWorldLag) ? (viewOrigin - safeWorldLag) : viewOrigin;
+            latencyBreakdown.recordRenderProvenance(viewOrigin, worldOrigin, worldOrigin, report.gpuRenderEndNs);
+        }
 
         // 即使软件 GPU 查询暂未就绪/降级，原厂遥测活跃时也维持 4Hz 配置热重载与 1Hz 原厂诊断日志
         long now = System.nanoTime();
@@ -319,6 +344,45 @@ public class ReflexMetrics {
             smoothPcMs = ALPHA * pcMs + (1 - ALPHA) * smoothPcMs;
             if (alignErrOk) {
                 smoothAlignErrMs = ALPHA * alignErrMsVal + (1 - ALPHA) * smoothAlignErrMs;
+            }
+        }
+
+        boolean asyncActive = io.tythee.warp.FrameWarpState.INSTANCE.isAsyncReceiverActive();
+        if (!asyncActive) {
+            boolean useSoftwareProvenance = !hasFreshNativeTelemetry()
+                    || io.tythee.warp.FrameWarpState.INSTANCE.isActiveLastFrame();
+            if (useSoftwareProvenance && col != null && col.endTimeSystem != null && col.endTimeSystem > 0L) {
+                long fallbackOrigin = (col.inputSampleTime > 0L) ? col.inputSampleTime : col.sleepReturnTime;
+                long viewOrigin = (col.viewOriginTime > 0L) ? col.viewOriginTime : fallbackOrigin;
+                long worldOrigin = (col.worldOriginTime > 0L) ? col.worldOriginTime : fallbackOrigin;
+                long moveOrigin = (col.moveOriginTime > 0L) ? col.moveOriginTime : worldOrigin;
+                latencyBreakdown.recordRenderProvenance(viewOrigin, moveOrigin, worldOrigin, col.endTimeSystem);
+            }
+            boolean vrrEnabled = ModConfig.INSTANCE.isVrrAutoFpsCap();
+            boolean syncVsyncOn = VulkanSoftwareBridge.isFixedVsyncActive()
+                    || ReflexClient.getScheduler().isVanillaVsyncEnabled();
+            if (vrrEnabled || !syncVsyncOn) {
+                latencyBreakdown.resetScanoutWait();
+            } else if (col != null && col.targetVBlankNs > 0L
+                    && col.endTimeSystem != null && col.endTimeSystem > 0L) {
+                long periodNs = col.targetVBlankPeriodNs;
+                if (periodNs <= 0L) {
+                    periodNs = ReflexClient.getScheduler().getLastVBlankPeriodNs();
+                }
+                if (periodNs <= 0L) {
+                    double hz = ReflexClient.getScheduler().getLastRefreshRateHz();
+                    if (hz > 0.0 && Double.isFinite(hz)) {
+                        periodNs = Math.max(1L, Math.round(1_000_000_000.0 / hz));
+                    }
+                }
+                if (periodNs > 0L || col.endTimeSystem <= col.targetVBlankNs) {
+                    latencyBreakdown.recordVBlankTargetProjection(
+                            col.endTimeSystem, col.targetVBlankNs, periodNs);
+                } else {
+                    latencyBreakdown.clearVBlankPacerWait();
+                }
+            } else {
+                latencyBreakdown.clearVBlankPacerWait();
             }
         }
 
@@ -538,11 +602,15 @@ public class ReflexMetrics {
         String vkSwNotice = (!timeline || !nativeFresh) ? VulkanSoftwareBridge.getStatusNoticeForF3() : null;
         String abn = (!timeline || !nativeFresh) ? ReflexClient.getScheduler().getAbnormalStatusForF3() : null;
         String fb = (!timeline || !nativeFresh) ? GpuTimeCollector.fallbackStatusForF3() : null;
+        boolean syncVsync = VulkanSoftwareBridge.isFixedVsyncActive()
+                || ReflexClient.getScheduler().isVanillaVsyncEnabled();
         return badge + "|" + (notice != null ? notice : "")
                 + "|" + (warpNotice != null ? warpNotice : "")
                 + "|" + (vkSwNotice != null ? vkSwNotice : "")
                 + "|" + (abn != null ? abn : "")
-                + "|" + (fb != null ? fb : "");
+                + "|" + (fb != null ? fb : "")
+                + "|" + (syncVsync ? "1" : "0")
+                + "|" + (ModConfig.INSTANCE.isVrrAutoFpsCap() ? "1" : "0");
     }
 
     private List<String> computeMetricsLines(
@@ -551,9 +619,9 @@ public class ReflexMetrics {
         if (!timeline) {
             // 即使关闭时间轴, 异常与回退状态也必须显示 —— 它们是"出问题时才出现"的提示,
             // 不应该因为用户关了甘特图就看不到。
-            List<String> single = new ArrayList<>(5);
+            List<String> single = new ArrayList<>(6);
             single.add(getMetricsString());
-            appendAsyncWarpLine(single, maxWidthPx, widthMeasurer);
+            appendWarpAndLatencyLines(single, maxWidthPx, widthMeasurer, nativeFresh);
             appendStatusNotices(single, true);
             return single;
         }
@@ -562,7 +630,7 @@ public class ReflexMetrics {
             return buildNativeTimelineLines(maxWidthPx, widthMeasurer);
         }
 
-        List<String> list = new ArrayList<>(11);
+        List<String> list = new ArrayList<>(12);
         String status = formatStatusBadge();
         String pcColor = smoothPcMs < 20.0 ? "§a" : (smoothPcMs < 30.0 ? "§e" : "§c");
         // 对齐误差: |err| 越小 = Present 起始越贴近 GPU 变闲时刻; 符号有意义故不取绝对值显示
@@ -580,7 +648,7 @@ public class ReflexMetrics {
                         "§6[Reflex] %sPC:%.1fms §7(%s§7)",
                         pcColor, smoothPcMs, status)));
 
-        appendAsyncWarpLine(list, maxWidthPx, widthMeasurer);
+        appendWarpAndLatencyLines(list, maxWidthPx, widthMeasurer, false);
         appendStatusNotices(list, true);
 
         boolean ok = lastSleepReturnTime > 0 && lastRenderSubmitStartTime > 0
@@ -623,41 +691,100 @@ public class ReflexMetrics {
         return list;
     }
 
-    /** 异步重投影激活时，在 F3 卡片中展示独立的重投影实时输出帧率与同步状态（按可用像素宽度自动紧凑排版）。 */
-    private static void appendAsyncWarpLine(
-            List<String> list, int maxWidthPx, ToIntFunction<String> widthMeasurer) {
+    /**
+     * 在 F3 卡片中追加异步重投影实时帧率行（仅异步激活时）与统一的「视角 / 移动 / 世界 / 等VSync」延迟拆解行
+     * （异步重投影、同步帧尾重投影与纯 Reflex / 关闭重投影均展示，便于直观对照）。
+     */
+    private void appendWarpAndLatencyLines(
+            List<String> list, int maxWidthPx, ToIntFunction<String> widthMeasurer, boolean nativeFresh) {
         io.tythee.warp.FrameWarpState warp = io.tythee.warp.FrameWarpState.INSTANCE;
-        if (!warp.isAsyncReceiverActive()) {
+        boolean asyncActive = warp.isAsyncReceiverActive();
+
+        if (asyncActive) {
+            double hz = warp.getAsyncPresentHz();
+            String fpsText = (hz >= 0.5) ? String.format(Locale.ROOT, "%.1f", hz) : "--";
+            int targetFps = warp.getTargetOutputFps();
+            String targetFull = (targetFps > 0) ? ("目标: " + targetFps) : "1:1 仅降延迟";
+            String targetCompact = (targetFps > 0) ? ("@" + targetFps) : "1:1";
+            String vsBadge = io.tythee.warp.FrameWarpPacing.presentModeBadge(
+                    warp.getPresentModeCode(), warp.isVsyncActive());
+            String vsText = (vsBadge != null) ? vsBadge : "NoVSync";
+            if (warp.isVblankAligned() && vsBadge != null) {
+                vsText = vsText + "+VBlank";
+            }
+            String vsShort = (vsBadge != null) ? vsBadge : "Off";
+            String queueText = warp.isDedicatedQueueActive() ? "独立队列" : "共享队列";
+
+            list.add(pickHeader(maxWidthPx, widthMeasurer,
+                    String.format(Locale.ROOT,
+                            "§d[Async Warp] §b%s FPS §7(%s | %s | %s)",
+                            fpsText, targetFull, vsText, queueText),
+                    String.format(Locale.ROOT,
+                            "§d[Warp] §b%s FPS §7(%s | %s | %s)",
+                            fpsText, targetCompact, vsText, queueText),
+                    String.format(Locale.ROOT,
+                            "§d[Warp] §b%s FPS §7(%s | %s)",
+                            fpsText, targetCompact, vsShort),
+                    String.format(Locale.ROOT,
+                            "§d[Warp] §b%s FPS",
+                            fpsText)));
+        }
+
+        if (!latencyBreakdown.hasRenderSamples()) {
             return;
         }
-        double hz = warp.getAsyncPresentHz();
-        String fpsText = (hz >= 0.5) ? String.format(Locale.ROOT, "%.1f", hz) : "--";
-        int targetFps = warp.getTargetOutputFps();
-        String targetFull = (targetFps > 0) ? ("目标: " + targetFps) : "1:1 仅降延迟";
-        String targetCompact = (targetFps > 0) ? ("@" + targetFps) : "1:1";
-        String vsBadge = io.tythee.warp.FrameWarpPacing.presentModeBadge(
-                warp.getPresentModeCode(), warp.isVsyncActive());
-        String vsText = (vsBadge != null) ? vsBadge : "NoVSync";
-        if (warp.isVblankAligned() && vsBadge != null) {
-            vsText = vsText + "+VBlank";
+        double viewMs = latencyBreakdown.getSmoothViewMs();
+        double moveMs = latencyBreakdown.getSmoothMoveMs();
+        double worldMs = latencyBreakdown.getSmoothWorldMs();
+        boolean vrrEnabled = ModConfig.INSTANCE.isVrrAutoFpsCap();
+        boolean vsyncExpected;
+        if (asyncActive) {
+            vsyncExpected = warp.isVsyncActive()
+                    && !vrrEnabled
+                    && (warp.isVblankAligned()
+                        || warp.getPresentModeCode() == io.tythee.warp.FrameWarpPacing.MODE_FIFO);
+        } else {
+            boolean syncVsyncOn = VulkanSoftwareBridge.isFixedVsyncActive()
+                    || ReflexClient.getScheduler().isVanillaVsyncEnabled();
+            vsyncExpected = syncVsyncOn && !vrrEnabled;
         }
-        String vsShort = (vsBadge != null) ? vsBadge : "Off";
-        String queueText = warp.isDedicatedQueueActive() ? "独立队列" : "共享队列";
-        double ageMs = warp.getLastFrameAgeMs();
+        double vsWaitMs = vsyncExpected ? latencyBreakdown.getEffectiveVsyncWaitMs() : Double.NaN;
+        boolean hasVsWait = Double.isFinite(vsWaitMs) && vsWaitMs >= 0.0;
+        boolean showFifoWait = !hasVsWait && vsyncExpected;
+        String viewColor = warpLatencyColor(viewMs);
+        String moveColor = warpLatencyColor(moveMs);
+        String worldColor = warpLatencyColor(worldMs);
+
+        String vsFullSuffix = hasVsWait
+                ? String.format(Locale.ROOT, " §7| 等VSync: §b+%.1fms", vsWaitMs)
+                : (showFifoWait ? " §7| 等VSync: §7FIFO" : "");
+        String vsMedSuffix = hasVsWait
+                ? String.format(Locale.ROOT, " §b+VS%.1fms", vsWaitMs)
+                : (showFifoWait ? " §7+FIFO" : "");
+        String vsCompactSuffix = hasVsWait
+                ? String.format(Locale.ROOT, " §b+VS%.1f", vsWaitMs)
+                : (showFifoWait ? " §7+FIFO" : "");
 
         list.add(pickHeader(maxWidthPx, widthMeasurer,
                 String.format(Locale.ROOT,
-                        "§d[Async Warp] §b%s FPS §7(%s | %s | %s | 帧龄: %.1fms)",
-                        fpsText, targetFull, vsText, queueText, ageMs),
+                        "§7└ 延迟  视角: %s%.1fms§7 | 移动: %s%.1fms§7+1t | 世界: %s%.1fms§7+1t%s",
+                        viewColor, viewMs, moveColor, moveMs, worldColor, worldMs, vsFullSuffix),
                 String.format(Locale.ROOT,
-                        "§d[Warp] §b%s FPS §7(%s | %s | 帧龄%.1fms)",
-                        fpsText, targetCompact, vsShort, ageMs),
+                        "§7└ 视角:%s%.1fms §7移:%s%.1f§7+1t 世:%s%.1f§7+1t%s",
+                        viewColor, viewMs, moveColor, moveMs, worldColor, worldMs, vsMedSuffix),
                 String.format(Locale.ROOT,
-                        "§d[Warp] §b%s FPS §7(%s %s)",
-                        fpsText, targetCompact, vsShort),
+                        "§7└ 视%s%.1f §7移%s%.1f§7+1t 世%s%.1f§7+1t%s",
+                        viewColor, viewMs, moveColor, moveMs, worldColor, worldMs, vsCompactSuffix),
                 String.format(Locale.ROOT,
-                        "§d[Warp] §b%s FPS",
-                        fpsText)));
+                        "§7└ 视%s%.1f §7移%s%.1f §7世%s%.1f",
+                        viewColor, viewMs, moveColor, moveMs, worldColor, worldMs)));
+    }
+
+    private static String warpLatencyColor(double ms) {
+        if (ms < 10.0) {
+            return "§a";
+        }
+        return (ms <= 35.0) ? "§e" : "§c";
     }
 
     /** 追加 F3 顶部状态提示行（原厂回退说明；软件路径额外展示异常告警与时钟回退提示）。 */
@@ -942,7 +1069,7 @@ public class ReflexMetrics {
                         "§6[Reflex] %sPC:%.1fms §7(%s§7)",
                         pcColor, smoothNativePcMs, status)));
 
-        appendAsyncWarpLine(list, maxWidthPx, widthMeasurer);
+        appendWarpAndLatencyLines(list, maxWidthPx, widthMeasurer, true);
         appendStatusNotices(list, false);
 
         NativeFrameTimingReport r = lastNativeReport;

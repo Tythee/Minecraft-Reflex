@@ -53,6 +53,21 @@ public final class VulkanSoftwareBridge {
 
         /** 诊断日志 Internals 附加信息；无内容时返回 null。 */
         String getInternalsSuffix();
+
+        /**
+         * 通知同步帧的硬件 GPU 完成时刻（System.nanoTime 域），供 {@code PresentWaitObserver}
+         * 与该帧的 {@code vkWaitForPresentKHR} 上屏时刻配对计算真实等 VSync 延迟。
+         */
+        default void onFrameGpuDone(long frameId, long gpuDoneSystemNs) {
+        }
+
+        /**
+         * 返回当前 Swapchain 上已提交的最大 {@code presentId}，用于保证跨模式切换后
+         * {@code ReflexScheduler.currentFrameId} 严格单调递增，避免违反 {@code VK_KHR_present_id} 规范。
+         */
+        default long getLastSwapchainPresentId() {
+            return 0L;
+        }
     }
 
     private static volatile Hooks activeHooks = null;
@@ -123,5 +138,17 @@ public final class VulkanSoftwareBridge {
     public static String getInternalsSuffix() {
         Hooks h = activeHooks;
         return (h != null) ? h.getInternalsSuffix() : null;
+    }
+
+    public static void onFrameGpuDone(long frameId, long gpuDoneSystemNs) {
+        Hooks h = activeHooks;
+        if (h != null && frameId > 0L && gpuDoneSystemNs > 0L) {
+            h.onFrameGpuDone(frameId, gpuDoneSystemNs);
+        }
+    }
+
+    public static long getLastSwapchainPresentId() {
+        Hooks h = activeHooks;
+        return (h != null) ? h.getLastSwapchainPresentId() : 0L;
     }
 }

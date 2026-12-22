@@ -44,8 +44,16 @@ public class GpuTimeCollector {
     public long vulkanSubmitIndex = 0L;
     /** 本帧并行 VBlank 对齐瞄准的上屏信号时刻（System.nanoTime 域；0 表示未启用 VBlank 对齐）。 */
     public long targetVBlankNs = 0L;
+    /** 本帧 VBlank 对齐时绑定的精确刷新周期（纳秒；0 表示未启用 VBlank 对齐）。 */
+    public long targetVBlankPeriodNs = 0L;
     /** 26.4 两阶段 Late Warp 等待世界批 GPU 完成的阻塞纳秒数（不计入 CPU 提交耗时，避免污染 estSub）。 */
     public long warpGpuWaitNs = 0L;
+    /** 本帧世界物理与实体插值的冻结游戏时钟时刻（DeltaTracker.Timer#lastMs 换算至 System.nanoTime 域）。 */
+    public long worldOriginTime = 0L;
+    /** 本帧相机朝向（视角）成分出厂时刻（默认等于 inputSampleTime；同步帧尾 Warp 现读 SDL 时覆写为 warpStartNs）。 */
+    public long viewOriginTime = 0L;
+    /** 本帧相机位置（移动）成分出厂时刻（默认等于 worldOriginTime；同步帧尾 6DoF 推进位置时按未钳制增量覆写）。 */
+    public long moveOriginTime = 0L;
 
     public Long startTimeSystem = null;
     public Long endTimeSystem = null;
@@ -62,12 +70,12 @@ public class GpuTimeCollector {
     private static MethodHandle getTimestampNowHandle = null;
     private static MethodHandle getCalibrationOffsetHandle = null;
     private static long cachedOffset26 = 0;
+    private static long lastBracketNs26 = 0;
     private static boolean hasValidOffset26 = false;
     private static String offsetSource26 = "uncalibrated";
     private static long lastCalibrateNs26 = 0;
+    private static final long[] calibScratch26 = new long[2];
     private static int nextCollectorId = 0;
-    /** 校准偏移合理性窗口: 换算后的 GPU 样本时刻与当前 System.nanoTime() 偏差不得超过 2s。 */
-    private static final long CALIBRATION_SANITY_WINDOW_NS = 2_000_000_000L;
 
     private final int slotId;
     private final int startSlot;
@@ -111,48 +119,56 @@ public class GpuTimeCollector {
         }
     }
 
-    private static boolean isOffsetPlausible(long offset, long sampleGpuNs, long now) {
-        if (sampleGpuNs == 0L) {
-            return true;
-        }
-        long diff = Math.abs(now - (sampleGpuNs + offset));
-        return diff <= CALIBRATION_SANITY_WINDOW_NS;
+    private static boolean isOffsetPlausible(long offset, long sampleGpuNs, long lowerBoundSysNs, long now) {
+        return GpuClockCalibrator.isConvertedTimestampPlausible(offset, sampleGpuNs, lowerBoundSysNs, now);
     }
 
     public static long getGpuToSystemOffset26(GpuDevice device) {
-        return getGpuToSystemOffset26(device, 0L);
+        return getGpuToSystemOffset26(device, 0L, 0L);
     }
 
     public static long getGpuToSystemOffset26(GpuDevice device, long sampleGpuNs) {
+        return getGpuToSystemOffset26(device, sampleGpuNs, 0L);
+    }
+
+    public static long getGpuToSystemOffset26(GpuDevice device, long sampleGpuNs, long lowerBoundSysNs) {
         long now = System.nanoTime();
-        boolean cacheValid = hasValidOffset26
-                && lastCalibrateNs26 != 0
-                && (now - lastCalibrateNs26 < 1_000_000_000L)
-                && isOffsetPlausible(cachedOffset26, sampleGpuNs, now);
-        if (cacheValid) {
+        boolean cachePlausible = hasValidOffset26
+                && isOffsetPlausible(cachedOffset26, sampleGpuNs, lowerBoundSysNs, now);
+        if (cachePlausible
+                && lastCalibrateNs26 != 0L
+                && (now - lastCalibrateNs26 < GpuClockCalibrator.DEFAULT_REFRESH_INTERVAL_NS)) {
             return cachedOffset26;
         }
 
         float period = device.getDeviceInfo().timestampPeriod();
-        lastCalibrateNs26 = now;
 
-        // 1. 首选: 跨平台零阻塞 Vulkan DEVICE 单域校准（避开 MC 26.3/26.4 在 Windows 上误用
-        //    VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT 且丢弃 VkResult 导致 offset = -gpuNow 的原版 Bug）
-        long vkOffset = io.tythee.vulkan.VulkanLatencyManager.INSTANCE.calibrateGpuToSystemOffset(period);
-        if (vkOffset != Long.MIN_VALUE && isOffsetPlausible(vkOffset, sampleGpuNs, System.nanoTime())) {
-            cachedOffset26 = vkOffset;
-            hasValidOffset26 = true;
-            offsetSource26 = "vkCalibratedDevice";
-            return cachedOffset26;
+        // 1. 首选: 跨平台零阻塞 Vulkan DEVICE 单域最小括号采样（4 次择最窄括号，避开原版 Windows Bug 与 OS 抢占噪声）
+        long vkOffset = io.tythee.vulkan.VulkanLatencyManager.INSTANCE.calibrateGpuToSystemOffset(period, calibScratch26);
+        if (vkOffset != Long.MIN_VALUE) {
+            long vkBracket = calibScratch26[1];
+            if (isOffsetPlausible(vkOffset, sampleGpuNs, lowerBoundSysNs, System.nanoTime())) {
+                if (GpuClockCalibrator.shouldAcceptRefresh(cachePlausible, lastBracketNs26, vkBracket)) {
+                    cachedOffset26 = vkOffset;
+                    lastBracketNs26 = vkBracket;
+                    hasValidOffset26 = true;
+                    lastCalibrateNs26 = now;
+                    offsetSource26 = "vkCalibratedDevice";
+                }
+                // 若本轮采样均被 OS 抢占导致括号过宽，保留已有紧括号缓存，不推进 lastCalibrateNs26 以便下帧重试
+                return cachedOffset26;
+            }
         }
 
         // 2. 次选: 26.3+ RenderPearl 原生校准（OpenGL 或未开启 calibrated_timestamps 的 Vulkan）
         try {
             if (getCalibrationOffsetHandle != null) {
                 long candidate = (long) getCalibrationOffsetHandle.invoke(device);
-                if (isOffsetPlausible(candidate, sampleGpuNs, System.nanoTime())) {
+                if (isOffsetPlausible(candidate, sampleGpuNs, lowerBoundSysNs, System.nanoTime())) {
                     cachedOffset26 = candidate;
+                    lastBracketNs26 = 0L;
                     hasValidOffset26 = true;
+                    lastCalibrateNs26 = now;
                     offsetSource26 = "frontendCalibration";
                     return cachedOffset26;
                 }
@@ -160,43 +176,65 @@ public class GpuTimeCollector {
         } catch (Throwable ignored) {
         }
 
-        // 3. 26.2 Blaze3D GpuDevice#getTimestampNow()
+        // 3. 26.2 Blaze3D GpuDevice#getTimestampNow()（同样走最小括号择优）
         try {
             if (getTimestampNowHandle != null) {
-                long rawGpu = (long) getTimestampNowHandle.invoke(device);
-                if (rawGpu != 0L) {
-                    long gpuNs = (period == 1.0f) ? rawGpu : Math.round(rawGpu * (double) period);
-                    long candidate = System.nanoTime() - gpuNs;
-                    if (isOffsetPlausible(candidate, sampleGpuNs, System.nanoTime())) {
-                        cachedOffset26 = candidate;
-                        hasValidOffset26 = true;
-                        offsetSource26 = "getTimestampNow";
-                        return cachedOffset26;
+                boolean ok = GpuClockCalibrator.sampleMinBracket(() -> {
+                    try {
+                        long rawGpu = (long) getTimestampNowHandle.invoke(device);
+                        if (rawGpu == 0L) {
+                            return Long.MIN_VALUE;
+                        }
+                        return (period == 1.0f) ? rawGpu : Math.round(rawGpu * (double) period);
+                    } catch (Throwable t) {
+                        return Long.MIN_VALUE;
                     }
+                }, GpuClockCalibrator.DEFAULT_PROBE_COUNT, calibScratch26);
+                if (ok && isOffsetPlausible(calibScratch26[0], sampleGpuNs, lowerBoundSysNs, System.nanoTime())) {
+                    if (GpuClockCalibrator.shouldAcceptRefresh(cachePlausible, lastBracketNs26, calibScratch26[1])) {
+                        cachedOffset26 = calibScratch26[0];
+                        lastBracketNs26 = calibScratch26[1];
+                        hasValidOffset26 = true;
+                        lastCalibrateNs26 = now;
+                        offsetSource26 = "getTimestampNow";
+                    }
+                    return cachedOffset26;
                 }
             }
         } catch (Throwable ignored) {
         }
 
-        // 4. OpenGL GL_TIMESTAMP 兜底
+        // 4. OpenGL GL_TIMESTAMP 兜底（最小括号择优）
         if (device.getDeviceInfo().backendName().contains("OpenGL")) {
             long[] t = new long[1];
-            org.lwjgl.opengl.GL33C.glGetInteger64v(org.lwjgl.opengl.GL33C.GL_TIMESTAMP, t);
-            if (t[0] != 0L) {
-                long gpuNs = (period == 1.0f) ? t[0] : Math.round(t[0] * (double) period);
-                long candidate = System.nanoTime() - gpuNs;
-                if (isOffsetPlausible(candidate, sampleGpuNs, System.nanoTime())) {
-                    cachedOffset26 = candidate;
-                    hasValidOffset26 = true;
-                    offsetSource26 = "glTimestamp";
-                    return cachedOffset26;
+            boolean ok = GpuClockCalibrator.sampleMinBracket(() -> {
+                t[0] = 0L;
+                org.lwjgl.opengl.GL33C.glGetInteger64v(org.lwjgl.opengl.GL33C.GL_TIMESTAMP, t);
+                if (t[0] == 0L) {
+                    return Long.MIN_VALUE;
                 }
+                return (period == 1.0f) ? t[0] : Math.round(t[0] * (double) period);
+            }, GpuClockCalibrator.DEFAULT_PROBE_COUNT, calibScratch26);
+            if (ok && isOffsetPlausible(calibScratch26[0], sampleGpuNs, lowerBoundSysNs, System.nanoTime())) {
+                if (GpuClockCalibrator.shouldAcceptRefresh(cachePlausible, lastBracketNs26, calibScratch26[1])) {
+                    cachedOffset26 = calibScratch26[0];
+                    lastBracketNs26 = calibScratch26[1];
+                    hasValidOffset26 = true;
+                    lastCalibrateNs26 = now;
+                    offsetSource26 = "glTimestamp";
+                }
+                return cachedOffset26;
             }
         }
 
-        // 全部校准路径不可用或未通过健全性校验: 返回 Long.MIN_VALUE，由 checkQuery() 走查询就绪锚点兜底
+        // 全部校准路径不可用或未通过物理因果校验: 若旧缓存仍满足因果律则沿用，否则交由 checkQuery() 走查询就绪锚点兜底
+        if (cachePlausible) {
+            return cachedOffset26;
+        }
         hasValidOffset26 = false;
         cachedOffset26 = 0L;
+        lastBracketNs26 = 0L;
+        lastCalibrateNs26 = now;
         offsetSource26 = "queryAnchor";
         return Long.MIN_VALUE;
     }
@@ -274,13 +312,15 @@ public class GpuTimeCollector {
         }
         float period = device.getDeviceInfo().timestampPeriod();
 
+        long frameLowerBoundNs = (this.sleepReturnTime != 0L) ? this.sleepReturnTime : this.renderSubmitStartTime;
+
         // 1. Independently fetch start timestamp
         if (startTimeGpu == null) {
             OptionalLong startVal = queryPool.getValue(startSlot);
             if (startVal.isPresent()) {
                 long rawStart = startVal.getAsLong();
                 startTimeGpu = (period == 1.0f) ? rawStart : Math.round(rawStart * (double) period);
-                long offset = getGpuToSystemOffset26(device, startTimeGpu);
+                long offset = getGpuToSystemOffset26(device, startTimeGpu, frameLowerBoundNs);
                 if (offset != Long.MIN_VALUE) {
                     this.clockOffset = offset;
                     startTimeSystem = startTimeGpu + offset;
@@ -294,7 +334,9 @@ public class GpuTimeCollector {
             if (endVal.isPresent()) {
                 long rawEnd = endVal.getAsLong();
                 endTimeGpu = (period == 1.0f) ? rawEnd : Math.round(rawEnd * (double) period);
-                long offset = (this.clockOffset != 0) ? this.clockOffset : getGpuToSystemOffset26(device, endTimeGpu);
+                long offset = (this.clockOffset != 0)
+                        ? this.clockOffset
+                        : getGpuToSystemOffset26(device, endTimeGpu, frameLowerBoundNs);
                 if (offset != Long.MIN_VALUE) {
                     this.clockOffset = offset;
                     endTimeSystem = endTimeGpu + offset;
@@ -343,7 +385,11 @@ public class GpuTimeCollector {
         alignmentPerformed = false;
         vulkanSubmitIndex = 0L;
         targetVBlankNs = 0L;
+        targetVBlankPeriodNs = 0L;
         warpGpuWaitNs = 0L;
+        worldOriginTime = 0L;
+        viewOriginTime = 0L;
+        moveOriginTime = 0L;
     }
 }
 //?} elif gte_1_13 {
@@ -379,7 +425,11 @@ public class GpuTimeCollector {
     // 26.2+ Vulkan 帧末提交对应的 Timeline Semaphore 计数器值（OpenGL 下恒为 0）。
     public long vulkanSubmitIndex = 0L;
     public long targetVBlankNs = 0L;
+    public long targetVBlankPeriodNs = 0L;
     public long warpGpuWaitNs = 0L;
+    public long worldOriginTime = 0L;
+    public long viewOriginTime = 0L;
+    public long moveOriginTime = 0L;
 
     public Long startTimeSystem = null;
     public Long endTimeSystem = null;
@@ -395,7 +445,10 @@ public class GpuTimeCollector {
     public boolean isReady = false;
 
     private static long cachedOffset = 0;
-    private static long lastCalibrateNs = 0;
+    private static long lastFastCalibNs = 0;
+    private static long lastFastBracketNs = 0;
+    private static final long[] glCalibScratch = new long[2];
+    private static final long[] glFastReadBuf = new long[1];
 
     // ===== GPU tick → 纳秒: 固定 1:1, 不做标定 =====
     //
@@ -418,41 +471,19 @@ public class GpuTimeCollector {
         return "1.000000(fixed)";
     }
 
-    // ===== 保留但停用: 基于 glGetInteger64v 的偏移换算 =====
-    //
-    // 该路径在 AMD 5600G APU 上实测失效: glGetInteger64v(GL_TIMESTAMP) 恒返回 0,
-    // 于是 cachedOffset 退化成整段 nanoTime, 换算出的 GPU 时刻永远远小于当前时刻
-    // (age 跑到 -500 万毫秒)。对齐锚点已改走"查询结果就绪时刻"(见 checkQuery),
-    // 故此方法不再参与对齐, 仅保留给需要读原始 tick 的诊断场景。
-    public static long getGpuToSystemOffset() {
-        // 每次调用都交给 computeGpuToSystemOffset 自己判断要不要真正重标 ——
-        // 它内部已按"快路径零阻塞 / 回退路径 120s"分别设好了节奏。
-        // 外层不再加额外门限: 否则 120s 的回退节奏会被外层的 60s 门限挡住。
-        //
-        // 代价说明: 快路径(glGetInteger64v 可用的驱动)每次调用都会做一次读取,
-        // 那是零阻塞的, 与原来每秒一次的频率同量级, 不构成负担。
-        int scratch = GL32C.glGenQueries();
-        try {
-            computeGpuToSystemOffset(scratch);
-        } finally {
-            GL32C.glDeleteQueries(scratch);
-        }
-        return cachedOffset;
-    }
-
     // ===== GPU 时钟 → 系统时钟 的偏移(offset) =====
     //
     // 目标: 拿到精确的 offset, 之后每一帧都能把 glQueryCounter 打下的 GPU 时间戳
-    // 换算成 System.nanoTime 域的绝对时刻, 全程零阻塞。
+    // 换算成 System.nanoTime 域的绝对时刻, 快路径全程零阻塞且不分配 GL 查询对象。
     //
     // 取"当前 GPU 时钟"有两条路, 按优先级:
-    //   1) glGetInteger64v(GL_TIMESTAMP) —— 零阻塞, 首选。
+    //   1) glGetInteger64v(GL_TIMESTAMP) —— 零阻塞最小括号采样(每 1s 刷新一次, 4 次取最窄括号), 首选。
     //   2) 若上面返回 0(实测 AMD 5600G APU 的驱动就是这样, 50+ 次采样恒为 0),
-    //      则退回"打桩 + glFinish + 读回"——这一次会阻塞到 GPU 执行完, 但只做一次(可在加载屏做),
-    //      之后靠缓存值跑, 不影响游戏中任何一帧。
-    //
-    // 关键点: glFinish 读回的是"桩被执行的那一刻"的 GPU 时钟, 而 glFinish 返回时 GPU 已经空转,
-    // 两者几乎同时, 所以 System.nanoTime() - gpuTick 就是可信的 offset。
+    //      则仅在需要重标时按需创建/销毁临时查询对象并执行 "glQueryCounter + glFinish + 读回",
+    //      配合 8 点滑窗最小二乘漂移补偿将重标间隔放宽至 120s。
+    public static long getGpuToSystemOffset() {
+        return computeGpuToSystemOffset();
+    }
     private static long offsetSource = 0;   // 0=未取得 1=glGetInteger64v 2=glFinish 回退
     // 上次走 glFinish 回退的时刻; 0 表示尚未走过。用于限制阻塞路径的频率。
     private static long lastFinishCalibNs = 0;
@@ -478,9 +509,9 @@ public class GpuTimeCollector {
 
     // 尝试用 glGetInteger64v 读当前 GPU 时钟; 返回 0 表示该接口在本机不可用。
     private static long readGpuClockFast() {
-        long[] t = new long[1];
-        GL33C.glGetInteger64v(GL33C.GL_TIMESTAMP, t);
-        return t[0];
+        glFastReadBuf[0] = 0L;
+        GL33C.glGetInteger64v(GL33C.GL_TIMESTAMP, glFastReadBuf);
+        return glFastReadBuf[0];
     }
 
     // 查询 TIMESTAMP target 的计数器位数(诊断用, 帮助判断该驱动属于哪种情况)。
@@ -511,33 +542,59 @@ public class GpuTimeCollector {
         }
     }
 
-    // 回退路径: 打桩 + glFinish + 读回, 拿到一个精确的 GPU 时刻(会阻塞到 GPU 执行完)。
-    private static long readGpuClockViaFinish(int scratchQuery) {
-        GL33C.glQueryCounter(scratchQuery, GL33C.GL_TIMESTAMP);
-        GL33C.glFinish();                                    // 唯一一次阻塞: 等 GPU 真的执行到那个桩
-        return GL33C.glGetQueryObjecti64(scratchQuery, GL33C.GL_QUERY_RESULT);
+    // 回退路径: 仅在真正重标时按需创建并释放临时查询对象(打桩 + glFinish + 读回), 避免快路径每帧分配/销毁 GL 查询。
+    private static long readGpuClockViaFinish() {
+        int scratchQuery = GL32C.glGenQueries();
+        try {
+            GL33C.glQueryCounter(scratchQuery, GL33C.GL_TIMESTAMP);
+            GL33C.glFinish();                                    // 唯一一次阻塞: 等 GPU 真的执行到那个桩
+            return GL33C.glGetQueryObjecti64(scratchQuery, GL33C.GL_QUERY_RESULT);
+        } finally {
+            GL32C.glDeleteQueries(scratchQuery);
+        }
     }
 
     // 计算并缓存 GPU→系统时钟的 offset。
     // 返回值 0 表示两条路都失败(本机无法取得 GPU 时钟), 此时调用方应放弃 GPU 对齐。
-    private static long computeGpuToSystemOffset(int scratchQuery) {
+    private static long computeGpuToSystemOffset() {
+        long now = System.nanoTime();
+        // 快路径缓存有效（1 秒内直接复用紧括号偏移，零 GL 调用、零分配）
+        if (offsetSource == 1
+                && lastFastCalibNs != 0L
+                && (now - lastFastCalibNs < GpuClockCalibrator.DEFAULT_REFRESH_INTERVAL_NS)) {
+            return cachedOffset;
+        }
+
         // counterBits 只作诊断记录, 【不参与】可用性判断。
         // 实测(#22): AMD 报 64 位、GL_NO_ERROR, 但 glGetInteger64v 仍返回 0 ——
         // 所以"看位数决定要不要读"是错的, 必须真的读一次看结果。
-        counterBits = queryTimestampCounterBits();
+        if (counterBits < 0) {
+            counterBits = queryTimestampCounterBits();
+        }
 
-        // 快路径: 读一次, 非 0 就用
-        long tick = readGpuClockFast();
-        if (tick != 0) {
-            offsetSource = 1;
-            long nowFast = System.nanoTime();
-            cachedOffset = nowFast - tick;
-            lastFinishCalibNs = 0;
-            driftPerSecNs = 0.0;
-            // 快路径每次调用都会重算, 日志要限频(每 10 秒最多一行), 否则刷屏
-            if (lastFastLogNs == 0 || nowFast - lastFastLogNs >= 10_000_000_000L) {
-                lastFastLogNs = nowFast;
-                logRawTickDiagnostic(tick, nowFast);
+        // 快路径: 零阻塞最小括号采样（4 次择最窄括号，抗 OS 抢占毛刺）
+        final long[] lastNonZeroTick = {0L};
+        boolean fastOk = GpuClockCalibrator.sampleMinBracket(() -> {
+            long tick = readGpuClockFast();
+            if (tick == 0L) {
+                return Long.MIN_VALUE;
+            }
+            lastNonZeroTick[0] = tick;
+            return tick;
+        }, GpuClockCalibrator.DEFAULT_PROBE_COUNT, glCalibScratch);
+        if (fastOk) {
+            boolean hadFast = (offsetSource == 1 && lastFastCalibNs != 0L);
+            if (GpuClockCalibrator.shouldAcceptRefresh(hadFast, lastFastBracketNs, glCalibScratch[1])) {
+                offsetSource = 1;
+                cachedOffset = glCalibScratch[0];
+                lastFastBracketNs = glCalibScratch[1];
+                lastFastCalibNs = now;
+                lastFinishCalibNs = 0;
+                driftPerSecNs = 0.0;
+                if (lastFastLogNs == 0 || now - lastFastLogNs >= 10_000_000_000L) {
+                    lastFastLogNs = now;
+                    logRawTickDiagnostic(lastNonZeroTick[0], now);
+                }
             }
             return cachedOffset;
         }
@@ -557,7 +614,7 @@ public class GpuTimeCollector {
         boolean finishDue = !firstEver && (now2 - lastFinishCalibNs >= FALLBACK_REBASE_INTERVAL_NS);
 
         if (firstEver || finishDue) {
-            tick = readGpuClockViaFinish(scratchQuery);
+            long tick = readGpuClockViaFinish();
             lastFinishCalibNs = now2;
             if (tick != 0) {
                 offsetSource = 2;
@@ -811,7 +868,11 @@ public class GpuTimeCollector {
         alignmentPerformed = false;
         vulkanSubmitIndex = 0L;
         targetVBlankNs = 0L;
+        targetVBlankPeriodNs = 0L;
         warpGpuWaitNs = 0L;
+        worldOriginTime = 0L;
+        viewOriginTime = 0L;
+        moveOriginTime = 0L;
     }
 }
 *///?} else {
@@ -839,7 +900,11 @@ public class GpuTimeCollector {
     public boolean alignmentPerformed = false;
     public long vulkanSubmitIndex = 0L;
     public long targetVBlankNs = 0L;
+    public long targetVBlankPeriodNs = 0L;
     public long warpGpuWaitNs = 0L;
+    public long worldOriginTime = 0L;
+    public long viewOriginTime = 0L;
+    public long moveOriginTime = 0L;
 
     public Long startTimeSystem = null;
     public Long endTimeSystem = null;
@@ -1039,7 +1104,11 @@ public class GpuTimeCollector {
         alignmentPerformed = false;
         vulkanSubmitIndex = 0L;
         targetVBlankNs = 0L;
+        targetVBlankPeriodNs = 0L;
         warpGpuWaitNs = 0L;
+        worldOriginTime = 0L;
+        viewOriginTime = 0L;
+        moveOriginTime = 0L;
     }
 }
 *///?}

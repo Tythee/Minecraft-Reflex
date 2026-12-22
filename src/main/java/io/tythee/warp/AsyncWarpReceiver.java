@@ -143,6 +143,7 @@ public final class AsyncWarpReceiver {
     private long lastSubmittedVBlankPeriodNs = 0L;
     private boolean lastCycleVsyncMode = false;
     private final long[] vblankClockScratch = new long[2];
+    private final long[] asyncPresentIdScratch = new long[1];
     private final FrameDeadlinePolicy.ConsumerSignal rxDisplaySignal = new FrameDeadlinePolicy.ConsumerSignal();
     private final FrameDeadlinePolicy.ConsumerSignal rxEffectiveDisplaySignal = new FrameDeadlinePolicy.ConsumerSignal();
     private final FrameDeadlinePolicy.DeadlinePlan rxDeadlinePlan = new FrameDeadlinePolicy.DeadlinePlan();
@@ -275,7 +276,9 @@ public final class AsyncWarpReceiver {
         if (faulted || surface == null || submitSemaphore == 0L) {
             return;
         }
+        boolean transitionedFromPaused;
         synchronized (stateLock) {
+            transitionedFromPaused = !this.enabled;
             this.boundSurface = surface;
             this.boundSubmitSemaphore = submitSemaphore;
             this.swapchainNeedsReconfig = false;
@@ -283,6 +286,9 @@ public final class AsyncWarpReceiver {
             this.enabled = true;
             this.pauseRequested = false;
             stateLock.notifyAll();
+        }
+        if (transitionedFromPaused) {
+            io.tythee.vulkan.VulkanLatencyManager.INSTANCE.cancelHardwareScanoutObservationIfActive();
         }
         Thread t = this.workerThread;
         if (t != null) {
@@ -333,6 +339,7 @@ public final class AsyncWarpReceiver {
             }
         }
         waitRxFenceQuietly();
+        io.tythee.vulkan.VulkanLatencyManager.INSTANCE.cancelHardwareScanoutObservation();
     }
 
     /** 彻底停止线程并释放所有接收器独占的 Vulkan 资源（设备销毁时由主线程调用）。 */
@@ -897,6 +904,9 @@ public final class AsyncWarpReceiver {
             checkVk(VK10.vkResetFences(dev.vkDevice(), rxFence), "vkResetFences(rx)");
             checkVk(VK10.vkResetCommandBuffer(rxCommandBuffer, 0), "vkResetCommandBuffer(rx)");
 
+            long submitDoneNs = 0L;
+            long rxGpuWorkNs = Math.max(0L, pacer.getSmoothedGpuWorkNs());
+
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 long hudView = cur.hasHud ? engine.getSnapHudView(curIdx) : engine.getSnapColorView(curIdx);
                 WarpComputeRecorder.updateWarpDescriptorSet(
@@ -1058,7 +1068,6 @@ public final class AsyncWarpReceiver {
                         .pSignalSemaphoreInfos(sigSemInfo);
 
                 int subRes;
-                long submitDoneNs;
                 if (dedicated) {
                     subRes = KHRSynchronization2.vkQueueSubmit2KHR(rxDedicatedQueue, submitInfo, rxFence);
                     submitDoneNs = System.nanoTime();
@@ -1085,10 +1094,16 @@ public final class AsyncWarpReceiver {
                         .pImageIndices(stack.ints(imgIdx));
 
                 long nativeFrameId = (!explicitTargetFps) ? cur.reflexFrameId : 0L;
-                long savedNativePNext = (nativeFrameId > 0L)
-                        ? io.tythee.vulkan.VulkanLatencyManager.INSTANCE.beforeAsyncQueuePresent(nativeFrameId, presentInfo, stack)
+                // 仅在固定刷新率 FIFO 或无丢帧 MAILBOX+VBlank 下用 VK_KHR_present_wait 观测真实扫描等待；
+                // IMMEDIATE（无 VSync）、VRR 或可能覆盖丢帧的自由 MAILBOX 不计入等 VSync。
+                boolean observeScanoutWait = vsyncMode && !vrrAutoCap && (fifoMode || vblankAlignedThisCycle);
+                long projectedGpuDoneNs = (submitDoneNs > 0L ? submitDoneNs : System.nanoTime()) + rxGpuWorkNs;
+                asyncPresentIdScratch[0] = 0L;
+                long savedNativePNext = (nativeFrameId > 0L || observeScanoutWait)
+                        ? io.tythee.vulkan.VulkanLatencyManager.INSTANCE.beforeAsyncQueuePresent(
+                                nativeFrameId, observeScanoutWait, presentInfo, stack, asyncPresentIdScratch)
                         : presentInfo.pNext();
-                int presRes;
+                int presRes = VK10.VK_ERROR_UNKNOWN;
                 try {
                     if (dedicated) {
                         presRes = KHRSwapchain.vkQueuePresentKHR(rxDedicatedQueue, presentInfo);
@@ -1102,9 +1117,11 @@ public final class AsyncWarpReceiver {
                         }
                     }
                 } finally {
-                    if (nativeFrameId > 0L) {
+                    if (nativeFrameId > 0L || observeScanoutWait) {
                         io.tythee.vulkan.VulkanLatencyManager.INSTANCE.afterAsyncQueuePresent(
-                                nativeFrameId, presentInfo, savedNativePNext);
+                                nativeFrameId, swapchain, asyncPresentIdScratch[0],
+                                observeScanoutWait, projectedGpuDoneNs, presRes,
+                                presentInfo, savedNativePNext);
                     }
                 }
                 if (presRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
@@ -1122,7 +1139,6 @@ public final class AsyncWarpReceiver {
                     lastSubmittedVBlankTargetNs = committedVBlankTargetNs;
                     lastSubmittedVBlankPeriodNs = committedVBlankPeriodNs;
                     long stepNs = committedVBlankPeriodNs * Math.max(1, committedVBlankStepDiv);
-                    long projectedGpuDoneNs = submitDoneNs + pacer.getSmoothedGpuWorkNs();
                     long lateByNs = projectedGpuDoneNs - committedVBlankTargetNs;
                     pacer.recordVBlankOutcome(missedVBlankBeatThisCycle, lateByNs, committedVBlankPeriodNs);
                     long nextLeadNs = pacer.computeVBlankLeadNs(committedVBlankPeriodNs);
@@ -1178,6 +1194,35 @@ public final class AsyncWarpReceiver {
                     ? (1_000_000_000.0 / smoothedPresentIntervalNs) : 0.0;
             double recordMs = (doneNs - warpStartNs) / 1_000_000.0;
             double frameAgeMs = Math.max(0.0, (warpStartNs - cur.extractTimestampNs) / 1_000_000.0);
+            long projectedGpuDoneNs = (submitDoneNs > 0L ? submitDoneNs : doneNs) + rxGpuWorkNs;
+
+            // 随帧出厂时间戳归约（谁产出或改写画面成分，谁提供该成分的出厂时刻）：
+            //   - 世界成分：始终来自世界帧 advanceGameTime 冻结游戏时钟 cur.worldOriginNs；
+            //   - 视角成分：默认继承世界帧输入轮询时刻 cur.viewOriginNs，仅当消费了有效 livePose 时覆写为 livePose.viewOriginNs；
+            //   - 移动成分：默认继承 cur.worldOriginNs，仅当 6DoF 生效且连续性纪元一致时覆写为 SubMsDeltaTracker 钳制后的 livePose.moveOriginNs。
+            long worldOriginNs = (cur.worldOriginNs > 0L) ? cur.worldOriginNs : cur.extractTimestampNs;
+            long viewOriginNs = (cur.viewOriginNs > 0L) ? cur.viewOriginNs : cur.extractTimestampNs;
+            long moveOriginNs = worldOriginNs;
+            if (poseValidForCur && matOk && livePose != null) {
+                if (livePose.viewOriginNs > 0L) {
+                    viewOriginNs = livePose.viewOriginNs;
+                }
+                if (cur.mode6DoF && cur.continuityEpoch == livePose.continuityEpoch && livePose.moveOriginNs > 0L) {
+                    moveOriginNs = livePose.moveOriginNs;
+                }
+            }
+            io.tythee.LatencyBreakdownTracker tracker = io.tythee.ReflexMetrics.getInstance().getLatencyBreakdown();
+            tracker.recordRenderProvenance(viewOriginNs, moveOriginNs, worldOriginNs, projectedGpuDoneNs);
+            boolean expectScanoutWait = vsyncMode && !vrrAutoCap && (fifoMode || vblankAlignedThisCycle);
+            if (!expectScanoutWait) {
+                io.tythee.vulkan.VulkanLatencyManager.INSTANCE.cancelHardwareScanoutObservationIfActive();
+                tracker.resetScanoutWait();
+            } else if (committedVBlankTargetNs > 0L) {
+                tracker.recordVBlankTargetProjection(
+                        projectedGpuDoneNs, committedVBlankTargetNs, committedVBlankPeriodNs);
+            } else {
+                tracker.clearVBlankPacerWait();
+            }
 
             FrameWarpState.INSTANCE.recordAsyncPresent(
                     cur.mode6DoF,

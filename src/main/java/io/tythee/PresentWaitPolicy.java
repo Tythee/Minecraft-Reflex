@@ -20,6 +20,12 @@ public final class PresentWaitPolicy {
     public static final long MIN_TIMEOUT_NS = 50_000_000L;
     public static final long DEFAULT_TIMEOUT_NS = 100_000_000L;
     public static final long MAX_TIMEOUT_NS = 150_000_000L;
+    /** 后台上屏观测器在刷新率未知/无效（<= 0 / NaN / Infinity）时的回退切片（2 × 60Hz 周期）。 */
+    public static final long DEFAULT_OBSERVER_SLICE_TIMEOUT_NS = 33_333_334L;
+    /** 后台观测器在无法查询 Swapchain 图像数时的保守默认图像数（常见三缓冲）。 */
+    public static final int DEFAULT_SWAPCHAIN_IMAGE_COUNT = 3;
+    /** 后台观测器销毁排空时在单次切片上限之上追加的 OS 调度裕量（ms）。 */
+    public static final long OBSERVER_DRAIN_SCHED_MARGIN_MS = 100L;
 
     public enum WaitOutcome {
         SUCCESS,
@@ -71,6 +77,54 @@ public final class PresentWaitPolicy {
             return MIN_TIMEOUT_NS;
         }
         return Math.min(candidate, MAX_TIMEOUT_NS);
+    }
+
+    /**
+     * 计算后台上屏观测器单次 {@code vkWaitForPresentKHR} 阻塞切片时长：{@code 2 / refreshRateHz}。
+     * 仅剔除数学上无意义的 {@code <= 0 / NaN / Infinity}（回退 2×60Hz），不对合法刷新率做人为区间钳制；
+     * 返回值严格 {@code >= 1L}（Vulkan 规范中 {@code timeout == 0} 为非阻塞轮询）。
+     */
+    public static long computeObserverSliceTimeoutNs(double refreshRateHz) {
+        if (!(refreshRateHz > 0.0 && Double.isFinite(refreshRateHz))) {
+            return DEFAULT_OBSERVER_SLICE_TIMEOUT_NS;
+        }
+        double twoPeriodsNs = 2_000_000_000.0 / refreshRateHz;
+        if (!Double.isFinite(twoPeriodsNs) || twoPeriodsNs >= (double) Long.MAX_VALUE) {
+            return Long.MAX_VALUE;
+        }
+        return Math.max(1L, Math.round(twoPeriodsNs));
+    }
+
+    /**
+     * 基于当前在途 {@code vkWaitForPresentKHR} 切片时长动态推导 Swapchain/Device 销毁前的排空等待上限（ms），
+     * 避免硬编码毫秒值在低刷新率显示器上早于单次切片超时退出。
+     */
+    public static long computeObserverDrainLimitMs(long activeSliceTimeoutNs) {
+        long safeSliceNs = (activeSliceTimeoutNs > 0L) ? activeSliceTimeoutNs : DEFAULT_OBSERVER_SLICE_TIMEOUT_NS;
+        long sliceMs = (safeSliceNs >= Long.MAX_VALUE - 999_999L)
+                ? (safeSliceNs / 1_000_000L)
+                : ((safeSliceNs + 999_999L) / 1_000_000L);
+        if (sliceMs >= Long.MAX_VALUE - OBSERVER_DRAIN_SCHED_MARGIN_MS) {
+            return Long.MAX_VALUE;
+        }
+        return sliceMs + OBSERVER_DRAIN_SCHED_MARGIN_MS;
+    }
+
+    /**
+     * Swapchain 图像数鸽笼判据：判断正在观测的 {@code waitingPresentId} 是否已在物理上必然离开交换链。
+     * 若在 {@code waitingPresentId} 之后已有至少 {@code swapchainImageCount + 2} 帧成功完成
+     * {@code vkQueuePresentKHR}，说明旧图像早已复用，此时 {@code vkWaitForPresentKHR} 仍返回超时即判定该帧卡死。
+     * 该判据与帧率无关：1 FPS 或着色器编译长卡顿下不会递增 {@code latestSubmittedPresentId}，永不误丢。
+     */
+    public static boolean shouldDropStaleObservation(
+            long waitingPresentId, long latestSubmittedPresentId, int swapchainImageCount) {
+        if (waitingPresentId <= 0L || latestSubmittedPresentId <= waitingPresentId) {
+            return false;
+        }
+        int effectiveImages = (swapchainImageCount > 0)
+                ? Math.max(2, swapchainImageCount)
+                : DEFAULT_SWAPCHAIN_IMAGE_COUNT;
+        return (latestSubmittedPresentId - waitingPresentId) >= (effectiveImages + 2L);
     }
 
     private int lastDepthCeiling = 2;

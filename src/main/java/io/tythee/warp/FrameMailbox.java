@@ -34,6 +34,10 @@ public final class FrameMailbox {
     public static final class LiveCameraPose {
         public final long sequence;
         public final long timestampNs;
+        /** 本位姿视角朝向对应的真实鼠标轮询时刻（System.nanoTime 域）。 */
+        public final long viewOriginNs;
+        /** 本位姿相机位置对应的真实有效游戏时钟时刻（SubMsDeltaTracker 钳制后的连续时钟，剥离 +1t 前）。 */
+        public final long moveOriginNs;
         public final double camPosX;
         public final double camPosY;
         public final double camPosZ;
@@ -60,7 +64,7 @@ public final class FrameMailbox {
                 float xRot,
                 Matrix4fc viewRotMatrix,
                 Object levelObj) {
-            this(sequence, timestampNs,
+            this(sequence, timestampNs, timestampNs, timestampNs,
                     camPosX, camPosY, camPosZ,
                     camPosX, camPosY, camPosZ,
                     yRot, xRot,
@@ -83,8 +87,35 @@ public final class FrameMailbox {
                 Matrix4fc projMatrix,
                 Object levelObj,
                 long continuityEpoch) {
+            this(sequence, timestampNs, timestampNs, timestampNs,
+                    camPosX, camPosY, camPosZ,
+                    rawCamPosX, rawCamPosY, rawCamPosZ,
+                    yRot, xRot,
+                    viewRotMatrix, rawViewRotMatrix, projMatrix, levelObj, continuityEpoch);
+        }
+
+        public LiveCameraPose(
+                long sequence,
+                long timestampNs,
+                long viewOriginNs,
+                long moveOriginNs,
+                double camPosX,
+                double camPosY,
+                double camPosZ,
+                double rawCamPosX,
+                double rawCamPosY,
+                double rawCamPosZ,
+                float yRot,
+                float xRot,
+                Matrix4fc viewRotMatrix,
+                Matrix4fc rawViewRotMatrix,
+                Matrix4fc projMatrix,
+                Object levelObj,
+                long continuityEpoch) {
             this.sequence = sequence;
             this.timestampNs = timestampNs;
+            this.viewOriginNs = (viewOriginNs > 0L) ? viewOriginNs : timestampNs;
+            this.moveOriginNs = (moveOriginNs > 0L) ? moveOriginNs : timestampNs;
             this.camPosX = camPosX;
             this.camPosY = camPosY;
             this.camPosZ = camPosZ;
@@ -192,6 +223,10 @@ public final class FrameMailbox {
         public long reflexFrameId = 0L;
         public long submitIndex = 0L;
         public long extractTimestampNs = 0L;
+        /** 该世界帧对应的输入轮询时刻（当 livePose 不可用回退旧旋转时的视角出厂时刻）。 */
+        public long viewOriginNs = 0L;
+        /** 该世界帧对应的 advanceGameTime 冻结游戏时钟时刻（世界与未 6DoF 推进时的移动出厂时刻）。 */
+        public long worldOriginNs = 0L;
         public long continuityEpoch = 0L;
         public int width = 0;
         public int height = 0;
@@ -234,6 +269,8 @@ public final class FrameMailbox {
             reflexFrameId = 0L;
             submitIndex = 0L;
             extractTimestampNs = 0L;
+            viewOriginNs = 0L;
+            worldOriginNs = 0L;
             continuityEpoch = 0L;
             width = 0;
             height = 0;
@@ -306,9 +343,38 @@ public final class FrameMailbox {
             Matrix4fc projMatrix,
             Object levelObj,
             long continuityEpoch) {
+        long nowNs = System.nanoTime();
+        return publishLivePose(
+                nowNs, nowNs,
+                camPosX, camPosY, camPosZ,
+                rawCamPosX, rawCamPosY, rawCamPosZ,
+                yRot, xRot,
+                viewRotMatrix, rawViewRotMatrix, projMatrix,
+                levelObj, continuityEpoch);
+    }
+
+    public LiveCameraPose publishLivePose(
+            long viewOriginNs,
+            long moveOriginNs,
+            double camPosX,
+            double camPosY,
+            double camPosZ,
+            double rawCamPosX,
+            double rawCamPosY,
+            double rawCamPosZ,
+            float yRot,
+            float xRot,
+            Matrix4fc viewRotMatrix,
+            Matrix4fc rawViewRotMatrix,
+            Matrix4fc projMatrix,
+            Object levelObj,
+            long continuityEpoch) {
+        long nowNs = System.nanoTime();
         LiveCameraPose pose = new LiveCameraPose(
                 nextPoseSeq++,
-                System.nanoTime(),
+                nowNs,
+                viewOriginNs,
+                moveOriginNs,
                 camPosX, camPosY, camPosZ,
                 rawCamPosX, rawCamPosY, rawCamPosZ,
                 yRot, xRot,
@@ -542,6 +608,49 @@ public final class FrameMailbox {
             Matrix4fc nominalVP,
             Matrix4fc invNominalVP,
             Object levelObj) {
+        return commitWriteSlot(
+                reflexFrameId, submitIndex, extractTimestampNs,
+                extractTimestampNs, extractTimestampNs, continuityEpoch,
+                srcWidth, srcHeight, dstWidth, dstHeight, marginX, marginY,
+                overscanPercent, exactCenterCrop, mode6DoF, hasHud, hasHandMask,
+                handLayered, irisActive, canUseLiveProj,
+                camPosX, camPosY, camPosZ, oldYRot, oldXRot,
+                nominalProjMatrix, oldViewRot, oldVP, invOldVP, nominalVP, invNominalVP, levelObj);
+    }
+
+    public synchronized FrameSlot commitWriteSlot(
+            long reflexFrameId,
+            long submitIndex,
+            long extractTimestampNs,
+            long viewOriginNs,
+            long worldOriginNs,
+            long continuityEpoch,
+            int srcWidth,
+            int srcHeight,
+            int dstWidth,
+            int dstHeight,
+            int marginX,
+            int marginY,
+            int overscanPercent,
+            boolean exactCenterCrop,
+            boolean mode6DoF,
+            boolean hasHud,
+            boolean hasHandMask,
+            boolean handLayered,
+            boolean irisActive,
+            boolean canUseLiveProj,
+            double camPosX,
+            double camPosY,
+            double camPosZ,
+            float oldYRot,
+            float oldXRot,
+            Matrix4fc nominalProjMatrix,
+            Matrix4fc oldViewRot,
+            Matrix4fc oldVP,
+            Matrix4fc invOldVP,
+            Matrix4fc nominalVP,
+            Matrix4fc invNominalVP,
+            Object levelObj) {
         if (writingSlot < 0) {
             return null;
         }
@@ -551,6 +660,8 @@ public final class FrameMailbox {
         s.reflexFrameId = reflexFrameId;
         s.submitIndex = submitIndex;
         s.extractTimestampNs = extractTimestampNs;
+        s.viewOriginNs = (viewOriginNs > 0L) ? viewOriginNs : extractTimestampNs;
+        s.worldOriginNs = (worldOriginNs > 0L) ? worldOriginNs : extractTimestampNs;
         s.continuityEpoch = continuityEpoch;
         s.width = srcWidth;
         s.height = srcHeight;

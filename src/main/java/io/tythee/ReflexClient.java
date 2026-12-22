@@ -19,7 +19,7 @@ public class ReflexClient {
     /*public static final org.apache.logging.log4j.Logger LOGGER = LogManager.getLogger(MOD_ID);
     *///?}
 
-    public static final String VERSION = /*$ mod_version*/ "2.1.0";
+    public static final String VERSION = /*$ mod_version*/ "2.1.1";
     public static final String MINECRAFT = /*$ minecraft*/ "26.4";
 
     public static void init() {

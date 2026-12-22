@@ -1,10 +1,13 @@
 import io.tythee.FrameDeadlinePolicy;
+import io.tythee.GpuClockCalibrator;
 import io.tythee.GpuTimeCollector;
+import io.tythee.LatencyBreakdownTracker;
 import io.tythee.NativeFrameTimingReport;
 import io.tythee.NativeLatencyBridge;
 import io.tythee.PresentWaitPolicy;
 import io.tythee.ReflexMetrics;
 import io.tythee.ReflexScheduler;
+import io.tythee.SleepOvershootTracker;
 import io.tythee.VBlankPacer;
 import io.tythee.VulkanSoftwareBridge;
 import io.tythee.config.ModConfig;
@@ -408,21 +411,65 @@ public class NativeAndLayoutTest {
                 simAfterSpike / 1e6, subAfterSpike / 1e6),
                 simAfterSpike <= 1_250_000L && subAfterSpike <= 3_750_000L);
 
-        // N5c: parkOvershootNs 单位为纳秒（1.5ms 实睡 -> +0.5ms 过冲 -> 自旋阈值 1.5ms），且极端抢占被钳制
+        // N5c: 统一 SleepOvershootTracker（1.5ms 实睡 @ 1ms 预算 -> +0.5ms 过冲 + 0.2ms 基础裕量 = 0.70ms，
+        //      不再硬绑 1ms 固定底噪；高精度定时器可收敛至 0.30ms，粗 15.6ms Windows 定时器可自然抬升，极端抢占钳制 <= 16.2ms）
         Method mRecordPark = ReflexScheduler.class.getDeclaredMethod("recordParkElapsedNs", long.class);
         Method mSpinThreshold = ReflexScheduler.class.getDeclaredMethod("getSpinThresholdNs");
         mRecordPark.setAccessible(true);
         mSpinThreshold.setAccessible(true);
         mRecordPark.invoke(s, 1_500_000L);
         long threshold1 = (Long) mSpinThreshold.invoke(s);
-        check("N5c park 实睡 1.5ms => 自旋阈值 1.50ms (修复前误除以 1e6 退化为 1.00ms, 实得 " + (threshold1 / 1e6) + "ms)",
-                threshold1 == 1_500_000L);
+        check("N5c park 实睡 1.5ms (+0.5ms 过冲) => 自旋阈值 0.70ms (实得 " + (threshold1 / 1e6) + "ms)",
+                threshold1 == SleepOvershootTracker.DEFAULT_BASE_SAFETY_NS + 500_000L);
         for (int i = 0; i < 40; i++) {
             mRecordPark.invoke(s, 200_000_000L);
         }
         long thresholdCapped = (Long) mSpinThreshold.invoke(s);
-        check("N5d 连续 200ms OS 抢占被钳制在 <= 17.0ms 以内 (实得 " + (thresholdCapped / 1e6) + "ms)",
-                thresholdCapped <= 17_000_000L);
+        check("N5d 连续 200ms OS 抢占被钳制在 [15.8ms, 16.2ms] 以内 (实得 " + (thresholdCapped / 1e6) + "ms)",
+                thresholdCapped >= 15_800_000L
+                        && thresholdCapped <= SleepOvershootTracker.DEFAULT_BASE_SAFETY_NS
+                        + SleepOvershootTracker.DEFAULT_MAX_OVERSHOOT_SAMPLE_NS);
+
+        // N5g: SleepOvershootTracker 跨环境验证（高精度 Linux/Win 0.1ms 过冲 vs 粗粒度 15.6ms Windows 定时器 + 提前唤醒免疫）
+        SleepOvershootTracker trk = new SleepOvershootTracker();
+        for (int i = 0; i < 30; i++) {
+            trk.recordElapsedNs(1_100_000L, 1_000_000L); // 100us 过冲
+        }
+        long fineThreshold = trk.getSpinThresholdNs();
+        trk.recordElapsedNs(200_000L, 1_000_000L); // 提前 unpark，应忽略
+        boolean earlyIgnored = (trk.getSpinThresholdNs() == fineThreshold);
+        for (int i = 0; i < 20; i++) {
+            trk.recordElapsedNs(16_600_000L, 1_000_000L); // 15.6ms 粗定时器过冲
+        }
+        long coarseThreshold = trk.getSpinThresholdNs();
+        check(String.format(Locale.ROOT,
+                        "N5g 统一 SleepOvershootTracker: 高精度=%.2fms 提前唤醒免疫=%s 15.6ms粗定时器=%.2fms",
+                        fineThreshold / 1e6, earlyIgnored, coarseThreshold / 1e6),
+                fineThreshold == 300_000L && earlyIgnored
+                        && coarseThreshold >= 15_600_000L && coarseThreshold <= 16_200_000L);
+
+        // N5h: GpuClockCalibrator 最小括号宽度择优 + 抢占污染门控 + 物理因果律（放行 4s 长帧、拦截 -gpuNow 原版 Bug）
+        long[] tBef = {1_000_000_000L, 1_005_000_000L, 1_006_000_000L, 1_007_000_000L};
+        long[] tAft = {1_002_500_000L, 1_005_012_000L, 1_006_006_000L, 1_007_020_000L}; // idx=2 最窄 6us
+        long[] gClk = {  500_000_000L,   505_006_000L,   506_003_000L,   507_010_000L};
+        long[] outCal = new long[2];
+        boolean selOk = GpuClockCalibrator.selectTightestBracket(tBef, tAft, gClk, 4, outCal)
+                && outCal[1] == 6_000L
+                && outCal[0] == 500_000_000L;
+        boolean gateOk = GpuClockCalibrator.shouldAcceptRefresh(false, 0L, 5_000_000L) // 冷启动接受
+                && GpuClockCalibrator.shouldAcceptRefresh(true, 10_000L, 400_000L)     // <= 0.5ms 接受
+                && !GpuClockCalibrator.shouldAcceptRefresh(true, 10_000L, 2_000_000L)  // 被抢占 2ms 拒绝
+                && GpuClockCalibrator.shouldAcceptRefresh(true, 600_000L, 1_000_000L); // <= 2*prev 接受
+        long nowC = 200_000_000_000L;
+        long trueOff = 150_000_000_000L;
+        long gpu4sAgo = (nowC - 4_000_000_000L) - trueOff;
+        boolean causalOk = GpuClockCalibrator.isConvertedTimestampPlausible(trueOff, gpu4sAgo, nowC - 4_200_000_000L, nowC)
+                && !GpuClockCalibrator.isConvertedTimestampPlausible(-gpu4sAgo, gpu4sAgo, nowC - 20_000_000L, nowC) // 拦截 offset=-gpuNow
+                && !GpuClockCalibrator.isConvertedTimestampPlausible(trueOff + 500_000_000L, nowC - trueOff, nowC - 20_000_000L, nowC); // 拦截未来
+        check(String.format(Locale.ROOT,
+                        "N5h GpuClockCalibrator(最小括号=%s 抢占门控=%s 因果校验=%s)",
+                        selOk, gateOk, causalOk),
+                selOk && gateOk && causalOk);
 
         // N5e: ModConfig 手动休眠偏置允许超出 ±5ms 范围
         ModConfig cfg = new ModConfig();
@@ -646,6 +693,37 @@ public class NativeAndLayoutTest {
                 extraAfterLate == VBlankPacer.ADAPTIVE_BUMP_NS
                         && marginAfterLate > marginBefore
                         && extraAfterDecay < extraAfterLate);
+
+        // N7g: 后台 PresentWaitObserver 动态切片（2/refreshHz，无 [8,25]ms 与 10~1000Hz 人为钳制）、动态排空上限、Swapchain 鸽笼判据
+        boolean sliceOk = Math.abs(PresentWaitPolicy.computeObserverSliceTimeoutNs(240.0) - 8_333_333L) <= 1L
+                && Math.abs(PresentWaitPolicy.computeObserverSliceTimeoutNs(60.0) - 33_333_333L) <= 1L
+                && Math.abs(PresentWaitPolicy.computeObserverSliceTimeoutNs(30.0) - 66_666_667L) <= 1L
+                && Math.abs(PresentWaitPolicy.computeObserverSliceTimeoutNs(24.0) - 83_333_333L) <= 1L
+                && PresentWaitPolicy.computeObserverSliceTimeoutNs(5.0) == 400_000_000L
+                && PresentWaitPolicy.computeObserverSliceTimeoutNs(2000.0) == 1_000_000L
+                && PresentWaitPolicy.computeObserverSliceTimeoutNs(1e12) == 1L
+                && PresentWaitPolicy.computeObserverSliceTimeoutNs(0.0) == PresentWaitPolicy.DEFAULT_OBSERVER_SLICE_TIMEOUT_NS
+                && PresentWaitPolicy.computeObserverSliceTimeoutNs(-60.0) == PresentWaitPolicy.DEFAULT_OBSERVER_SLICE_TIMEOUT_NS
+                && PresentWaitPolicy.computeObserverSliceTimeoutNs(Double.NaN) == PresentWaitPolicy.DEFAULT_OBSERVER_SLICE_TIMEOUT_NS
+                && PresentWaitPolicy.computeObserverSliceTimeoutNs(Double.POSITIVE_INFINITY) == PresentWaitPolicy.DEFAULT_OBSERVER_SLICE_TIMEOUT_NS
+                && PresentWaitPolicy.computeObserverSliceTimeoutNs(Double.NEGATIVE_INFINITY) == PresentWaitPolicy.DEFAULT_OBSERVER_SLICE_TIMEOUT_NS;
+        boolean drainOk = PresentWaitPolicy.computeObserverDrainLimitMs(8_333_333L) == 109L
+                && PresentWaitPolicy.computeObserverDrainLimitMs(66_666_667L) == 167L
+                && PresentWaitPolicy.computeObserverDrainLimitMs(400_000_000L) == 500L
+                && PresentWaitPolicy.computeObserverDrainLimitMs(0L) == 134L;
+        boolean pigeonholeOk = !PresentWaitPolicy.shouldDropStaleObservation(10L, 10L, 3)
+                && !PresentWaitPolicy.shouldDropStaleObservation(10L, 14L, 3)
+                && PresentWaitPolicy.shouldDropStaleObservation(10L, 15L, 3)
+                && !PresentWaitPolicy.shouldDropStaleObservation(10L, 13L, 2)
+                && PresentWaitPolicy.shouldDropStaleObservation(10L, 14L, 2)
+                && !PresentWaitPolicy.shouldDropStaleObservation(10L, 15L, 4)
+                && PresentWaitPolicy.shouldDropStaleObservation(10L, 16L, 4)
+                && !PresentWaitPolicy.shouldDropStaleObservation(10L, 14L, 0)
+                && PresentWaitPolicy.shouldDropStaleObservation(10L, 15L, 0);
+        check(String.format(Locale.ROOT,
+                        "N7g PresentWaitObserver 策略(2/Hz无钳制=%s 动态排空=%s 鸽笼深度=%s)",
+                        sliceOk, drainOk, pigeonholeOk),
+                sliceOk && drainOk && pigeonholeOk);
     }
 
     // ==================== N8: Vulkan Timeline Semaphore 中断唤醒替代 1ms 轮询 ====================
@@ -1123,12 +1201,16 @@ public class NativeAndLayoutTest {
         fSubDec.setAccessible(true);
         fGpuEndDec.setAccessible(true);
 
-        long nowDec = System.nanoTime();
-        decSched.updateGpuTime(14_000_000L);
+        // 显式注入无相位 120Hz FIFO 消费信号，避免无头单测依赖宿主机主屏刷新率与冷启动 dwmapi.dll 加载耗时；
+        // 设 estGpu=64ms / lead=4ms (需等 60ms)，确保即使 Windows 处于默认 15.6ms 定时器粒度也不会单次 park 过冲导致误就绪。
+        FrameDeadlinePolicy.ConsumerSignal unphasedFifo120 =
+                FrameDeadlinePolicy.ConsumerSignal.fixedRateUnphased(120.0, "vblank");
+        decSched.updateGpuTime(64_000_000L);
         fSimDec.set(decSched, 1_000_000L);
         fSubDec.set(decSched, 3_000_000L);
-        fGpuEndDec.set(decSched, nowDec);
 
+        long nowDec = System.nanoTime();
+        fGpuEndDec.set(decSched, nowDec);
         GpuTimeCollector inFlightDec = new GpuTimeCollector();
         inFlightDec.frameId = 1L;
         inFlightDec.startQueryInserted = true;
@@ -1138,16 +1220,16 @@ public class NativeAndLayoutTest {
         java.util.Deque<GpuTimeCollector> decDeque = (java.util.Deque<GpuTimeCollector>) fDeque.get(decSched);
         decDeque.addLast(inFlightDec);
 
-        // 1) gpuFree = now + 14ms, lead = 4ms => 需要等 10ms > 1.2ms 切片：必须返回 false（跳过 renderFrame）且刷新 sleep 诊断
-        boolean wakeEarly = decSched.pollDecoupledFrameWake(1_200_000L, 1, 0L, true);
+        // 1) gpuFree = now + 64ms, lead = 4ms => 需要等 60ms >> 1.2ms 切片：必须返回 false（跳过 renderFrame）且刷新 sleep 诊断
+        boolean wakeEarly = decSched.pollDecoupledFrameWake(1_200_000L, 1, 0L, unphasedFifo120);
         String internalsMid = decSched.getInternalsString();
         // 2) GPU 完成（移除在途并把锚点推至当前），下一次 poll 立即返回 true 且记录 FIFO 120Hz 世界帧率上限
         decDeque.clear();
         fGpuEndDec.set(decSched, System.nanoTime());
-        boolean wakeReady = decSched.pollDecoupledFrameWake(1_200_000L, 0, 0L, true);
+        boolean wakeReady = decSched.pollDecoupledFrameWake(1_200_000L, 0, 0L, unphasedFifo120);
         String internalsReady = decSched.getInternalsString();
         // 3) 队列深度 >= 2 时硬门禁必须拦截
-        boolean wakeBlocked2 = decSched.pollDecoupledFrameWake(500_000L, 2, 0L, true);
+        boolean wakeBlocked2 = decSched.pollDecoupledFrameWake(500_000L, 2, 0L, unphasedFifo120);
 
         check(String.format(Locale.ROOT,
                         "N9i 解耦调度收口 ReflexScheduler (sliceSkip=%s wakeReady=%s hardCap2=%s fifoCap120=%s)",
@@ -1258,10 +1340,11 @@ public class NativeAndLayoutTest {
         decSched90.updateGpuTime(2_000_000L);
         fSimDec.set(decSched90, 500_000L);
         fSubDec.set(decSched90, 1_000_000L);
-        // 非 V-Sync 下接收器暴露 90Hz 固定拍点信号 -> 世界侧直接进入 ALIGN_CONSUMER（跳过独立软件锁帧定时器，不走 cap）
+        // 非 V-Sync 下接收器暴露 90Hz 固定拍点信号 -> 世界侧直接进入 ALIGN_CONSUMER（跳过独立软件锁帧定时器，不走 cap）；
+        // 使用 100us 切片避免 Windows 默认 15.6ms 定时器粒度下 parkNanos 越过 ~6.7ms 的 90Hz 目标窗
         FrameDeadlinePolicy.ConsumerSignal rxSig90 =
                 FrameDeadlinePolicy.ConsumerSignal.fixedRate(now90 + period90, period90, "pre-warp");
-        boolean wake90 = decSched90.pollDecoupledFrameWake(500_000L, 0, 0L, rxSig90);
+        boolean wake90 = decSched90.pollDecoupledFrameWake(100_000L, 0, 0L, rxSig90);
         String internalsPreWarp90 = decSched90.getInternalsString();
         cfgDec.setFrameWarpTargetFps(0);
 
@@ -1399,27 +1482,123 @@ public class NativeAndLayoutTest {
                         seqBeforeGpu, seqAfterGpu, seqAfterSecond),
                 n9kOk);
 
-        // N9l: F3 面板异步重投影实时帧率行（含窄列 260~360px 像素预算、单行模式及暂停后自动隐藏）
+        // N9l: 随帧出厂时间戳 + LatencyBreakdownTracker 统一归约 + present_wait 实测优先级 + F3 异步/非异步延迟行
         ReflexMetrics warpMetrics = ReflexMetrics.getInstance();
+        LatencyBreakdownTracker latTracker = warpMetrics.getLatencyBreakdown();
         ToIntFunction<String> mcFont = NativeAndLayoutTest::approxMcFontWidth;
+        boolean prevVrrCap = ModConfig.INSTANCE.isVrrAutoFpsCap();
+        ModConfig.INSTANCE.setVrrAutoFpsCap(false);
         st.clearFault();
+        st.onAsyncReceiverPaused();
+        latTracker.reset();
+
+        // 1) 异步 6DoF 独立双时间戳：视角来自 pollEvents (1.2ms前)，移动被 SubMsDeltaTracker 钳制在 tick 边界 (5.4ms前)，世界 94.3ms前，VBlank余量 1.8ms
+        long asyncGpuDoneNs = System.nanoTime();
+        latTracker.recordRenderProvenance(
+                asyncGpuDoneNs - 1_200_000L,
+                asyncGpuDoneNs - 5_400_000L,
+                asyncGpuDoneNs - 94_300_000L,
+                asyncGpuDoneNs);
+        latTracker.recordVBlankTargetProjection(asyncGpuDoneNs, asyncGpuDoneNs + 1_800_000L, 8_333_333L);
         st.recordAsyncPresent(true, true, true, true, false,
-                120, io.tythee.warp.FrameWarpPacing.MODE_FIFO, true, true,
-                0.2f, -0.1f, 0.01f, 0.15, 14.2, 120.4);
+                120, io.tythee.warp.FrameWarpPacing.MODE_MAILBOX, true, true, true, 30,
+                0.2f, -0.1f, 0.01f, 0.35, 92.8, 120.4);
         warpMetrics.invalidateDisplayCache();
         List<String> warpFull = warpMetrics.getMetricsLines();
         boolean hasWarpFullLine = false;
+        boolean hasBreakdown6DoF = false;
         for (String l : warpFull) {
-            if (l.contains("Async Warp") && l.contains("120.4 FPS") && l.contains("VSync+VBlank") && l.contains("独立队列")) {
+            if (l.contains("Async Warp") && l.contains("120.4 FPS") && l.contains("VSync+VBlank")
+                    && l.contains("独立队列") && !l.contains("帧龄")) {
                 hasWarpFullLine = true;
             }
+            if (l.contains("└ 延迟") && l.contains("视角: §a1.2ms")
+                    && l.contains("移动: §a5.4ms§7+1t") && l.contains("世界: §c94.3ms§7+1t")
+                    && l.contains("等VSync: §b+1.8ms")) {
+                hasBreakdown6DoF = true;
+            }
         }
+        String internalsWithLat = latTracker.formatInternals();
+        boolean internalsLatOk = internalsWithLat != null
+                && internalsWithLat.contains("view:1.20ms")
+                && internalsWithLat.contains("move:5.40ms")
+                && internalsWithLat.contains("world:94.30ms")
+                && internalsWithLat.contains("vsW:1.80ms(vb)");
+
+        // 2) 3DoF 模式下 moveOrigin 直接继承 worldOrigin (94.3ms)，且关闭 VSync 时省略等VSync 尾项
+        latTracker.reset();
+        latTracker.recordRenderProvenance(
+                asyncGpuDoneNs - 1_200_000L,
+                asyncGpuDoneNs - 94_300_000L,
+                asyncGpuDoneNs - 94_300_000L,
+                asyncGpuDoneNs);
+        st.recordAsyncPresent(false, true, true, true, false,
+                120, io.tythee.warp.FrameWarpPacing.MODE_IMMEDIATE, false, false, true, 0,
+                0.2f, -0.1f, 0.0f, 0.35, 92.8, 120.4);
+        warpMetrics.invalidateDisplayCache();
+        List<String> warp3DoFNoVs = warpMetrics.getMetricsLines();
+        boolean hasBreakdown3DoF = false;
+        for (String l : warp3DoFNoVs) {
+            if (l.contains("└ 延迟") && l.contains("视角: §a1.2ms")
+                    && l.contains("移动: §c94.3ms§7+1t") && l.contains("世界: §c94.3ms§7+1t")
+                    && !l.contains("等VSync")) {
+                hasBreakdown3DoF = true;
+            }
+        }
+
+        // 3) 无 present_wait 且无 VBlank 时钟的普通 FIFO VSync -> 等VSync: FIFO；接入 present_wait 实测后覆盖为真实排队延迟 (14.2ms)
+        st.onAsyncReceiverPaused();
+        latTracker.reset();
+        latTracker.recordRenderProvenance(
+                asyncGpuDoneNs - 1_200_000L,
+                asyncGpuDoneNs - 1_200_000L,
+                asyncGpuDoneNs - 94_300_000L,
+                asyncGpuDoneNs);
+        st.recordAsyncPresent(true, true, true, true, false,
+                120, io.tythee.warp.FrameWarpPacing.MODE_FIFO, true, false, true, 30,
+                0.2f, -0.1f, 0.01f, 0.35, 92.8, 120.4);
+        warpMetrics.invalidateDisplayCache();
+        boolean hasFifoWaitTag = false;
+        for (String l : warpMetrics.getMetricsLines()) {
+            if (l.contains("└ 延迟") && l.contains("等VSync: §7FIFO")) {
+                hasFifoWaitTag = true;
+            }
+        }
+        // 写入 VBlank 回退 (1.8ms) 与硬件 present_wait 实测 (14.2ms)：硬件实测必须优先；
+        // 且事件驱动清零硬件通道后必须立即退回 VBlank 回退通道，同时拒绝清零前旧纪元的在途回写
+        long pwNow = System.nanoTime();
+        long hwEpoch0 = latTracker.getHardwareScanoutEpoch();
+        latTracker.recordVBlankTargetProjection(pwNow, pwNow + 1_800_000L, 8_333_333L);
+        latTracker.recordHardwareScanoutWaitNs(14_200_000L, hwEpoch0);
+        warpMetrics.invalidateDisplayCache();
+        boolean pwPriorityOk = latTracker.getEffectiveVsyncWaitSource()
+                == LatencyBreakdownTracker.VsyncWaitSource.PRESENT_WAIT;
+        for (String l : warpMetrics.getMetricsLines()) {
+            if (l.contains("└ 延迟") && !l.contains("等VSync: §b+14.2ms")) {
+                pwPriorityOk = false;
+            }
+        }
+        // 事件驱动硬件清零（模拟熔断/切出硬件观测）：立刻降级到 VBlank 回退 (1.8ms)，且旧纪元 hwEpoch0 写入被拒
+        latTracker.clearHardwareScanoutWait();
+        boolean staleEpochRejected = !latTracker.recordHardwareScanoutWaitNs(99_000_000L, hwEpoch0)
+                && latTracker.getEffectiveVsyncWaitSource() == LatencyBreakdownTracker.VsyncWaitSource.VBLANK_PACER
+                && Math.abs(latTracker.getEffectiveVsyncWaitMs() - 1.8) < 1e-6;
+        // 新纪元写入恢复硬件通道优先
+        long hwEpoch1 = latTracker.getHardwareScanoutEpoch();
+        boolean newEpochAccepted = hwEpoch1 > hwEpoch0
+                && latTracker.recordHardwareScanoutWaitNs(14_200_000L, hwEpoch1)
+                && latTracker.getEffectiveVsyncWaitSource() == LatencyBreakdownTracker.VsyncWaitSource.PRESENT_WAIT
+                && Math.abs(latTracker.getEffectiveVsyncWaitMs() - 14.2) < 1e-6;
+        pwPriorityOk = pwPriorityOk && staleEpochRejected && newEpochAccepted;
+
+        // 4) 窄列 260~360px 像素宽度预算 + 关闭时间轴单行模式
         boolean narrowBudgetsOk = true;
         int[] warpBudgets = {360, 320, 280, 260};
         for (int b : warpBudgets) {
             warpMetrics.invalidateDisplayCache();
             List<String> lines = warpMetrics.getMetricsLines(b, mcFont);
             boolean foundFps = false;
+            boolean foundLat = false;
             for (String l : lines) {
                 if (l.contains("120.4 FPS")) {
                     foundFps = true;
@@ -1427,38 +1606,227 @@ public class NativeAndLayoutTest {
                         narrowBudgetsOk = false;
                     }
                 }
+                if (l.contains("└ ")) {
+                    foundLat = true;
+                    if (mcFont.applyAsInt(l) > b) {
+                        narrowBudgetsOk = false;
+                    }
+                }
             }
-            if (!foundFps) {
+            if (!foundFps || !foundLat) {
                 narrowBudgetsOk = false;
             }
         }
-        // 关闭时间轴单行模式下同样展示异步重投影帧率行
         boolean prevTimeline = ModConfig.INSTANCE.isTimelineDiagram();
         ModConfig.INSTANCE.setTimelineDiagram(false);
         warpMetrics.invalidateDisplayCache();
-        List<String> singleModeLines = warpMetrics.getMetricsLines();
-        boolean singleModeHasFps = false;
-        for (String l : singleModeLines) {
-            if (l.contains("120.4 FPS")) {
-                singleModeHasFps = true;
-            }
+        boolean sFps = false;
+        boolean sLat = false;
+        for (String l : warpMetrics.getMetricsLines()) {
+            if (l.contains("120.4 FPS")) sFps = true;
+            if (l.contains("└ 延迟")) sLat = true;
         }
+        boolean singleModeHasBoth = sFps && sLat;
         ModConfig.INSTANCE.setTimelineDiagram(prevTimeline);
-        // 暂停异步接收器后立即清空并隐藏该行
+
+        // 5) 非异步无重投影：严格区分 sleepReturn (PC=25.0ms)、inputSample (视角=24.0ms) 与 worldOrigin (移动/世界=24.6ms，含0.6ms整毫秒截断)
         st.onAsyncReceiverPaused();
+        st.recordBypass("off");
+        latTracker.reset();
+        boolean prevForceSw = ModConfig.INSTANCE.isSoftwareBackendForced();
+        ModConfig.INSTANCE.setLatencyBackendMode(ModConfig.LatencyBackendMode.SOFTWARE);
+        ReflexScheduler globalSched = io.tythee.ReflexClient.getScheduler();
+        globalSched.updateFrameEnvironment(0, 120.0, false, true, false);
+        long nonAsyncBase = System.nanoTime();
+        GpuTimeCollector nonAsyncCol = new GpuTimeCollector();
+        nonAsyncCol.sleepReturnTime = nonAsyncBase;
+        nonAsyncCol.inputSampleTime = nonAsyncBase + 1_000_000L;      // T+1.0ms -> 视角 24.0ms (≠ PC 25.0ms)
+        nonAsyncCol.viewOriginTime = nonAsyncCol.inputSampleTime;
+        nonAsyncCol.worldOriginTime = nonAsyncBase + 400_000L;        // 整毫秒截断早 0.6ms -> 世界/移动 24.6ms
+        nonAsyncCol.moveOriginTime = nonAsyncCol.worldOriginTime;
+        nonAsyncCol.simulationStartTime = nonAsyncBase + 1_100_000L;
+        nonAsyncCol.simulationEndTime = nonAsyncBase + 2_100_000L;
+        nonAsyncCol.renderSubmitStartTime = nonAsyncBase + 2_200_000L;
+        nonAsyncCol.renderSubmitEndTime = nonAsyncBase + 3_000_000L;
+        nonAsyncCol.presentStartTime = nonAsyncBase + 3_050_000L;
+        nonAsyncCol.presentEndTime = nonAsyncBase + 3_200_000L;
+        nonAsyncCol.startTimeSystem = nonAsyncBase + 3_100_000L;
+        nonAsyncCol.endTimeSystem = nonAsyncBase + 25_000_000L;
+        nonAsyncCol.targetVBlankNs = 0L;
+        warpMetrics.recordFrame(nonAsyncCol, 3_000_000L, 0L, 21_900_000L, 0L, Long.MIN_VALUE, false);
         warpMetrics.invalidateDisplayCache();
         List<String> afterPause = warpMetrics.getMetricsLines();
-        boolean hiddenAfterPause = !st.isAsyncReceiverActive();
+        boolean asyncHeaderHidden = !st.isAsyncReceiverActive();
+        boolean nonAsyncOffOk = false;
         for (String l : afterPause) {
             if (l.contains("Async Warp") || l.contains("[Warp]")) {
-                hiddenAfterPause = false;
+                asyncHeaderHidden = false;
+            }
+            if (l.contains("└ 延迟") && l.contains("视角: §e24.0ms")
+                    && l.contains("移动: §e24.6ms§7+1t") && l.contains("世界: §e24.6ms§7+1t")
+                    && !l.contains("等VSync")) {
+                nonAsyncOffOk = true;
             }
         }
+        // 非异步开启 VSync+VBlank 对齐（targetVBlank 比 gpuEnd 晚 2.5ms）-> 展示 等VSync: +2.5ms
+        globalSched.updateFrameEnvironment(0, 120.0, false, true, true);
+        nonAsyncCol.targetVBlankNs = nonAsyncCol.endTimeSystem + 2_500_000L;
+        warpMetrics.recordFrame(nonAsyncCol, 3_000_000L, 0L, 21_900_000L, 0L, Long.MIN_VALUE, false);
+        warpMetrics.invalidateDisplayCache();
+        boolean nonAsyncVbOk = false;
+        for (String l : warpMetrics.getMetricsLines()) {
+            if (l.contains("└ 延迟") && l.contains("等VSync: §b+2.5ms")) {
+                nonAsyncVbOk = true;
+            }
+        }
+        // 非异步普通 FIFO VSync（无 targetVBlank 且无 present_wait）-> 等VSync: FIFO；开 VRR 自动隐藏
+        nonAsyncCol.targetVBlankNs = 0L;
+        warpMetrics.recordFrame(nonAsyncCol, 3_000_000L, 0L, 21_900_000L, 0L, Long.MIN_VALUE, false);
+        warpMetrics.invalidateDisplayCache();
+        boolean nonAsyncFifoOk = false;
+        for (String l : warpMetrics.getMetricsLines()) {
+            if (l.contains("└ 延迟") && l.contains("等VSync: §7FIFO")) {
+                nonAsyncFifoOk = true;
+            }
+        }
+        ModConfig.INSTANCE.setVrrAutoFpsCap(true);
+        warpMetrics.invalidateDisplayCache();
+        boolean nonAsyncVrrHidesVs = false;
+        for (String l : warpMetrics.getMetricsLines()) {
+            if (l.contains("└ 延迟") && !l.contains("等VSync")) {
+                nonAsyncVrrHidesVs = true;
+            }
+        }
+        ModConfig.INSTANCE.setVrrAutoFpsCap(false);
+
+        // 6) 同步帧尾 6DoF 触顶钳制数学验证：partial=0.7, mspt=50ms, elapsed=35ms -> 移动最多推进 15ms (≠ 视角 35ms)
+        long clampedMoveAdvNs = io.tythee.warp.FrameWarpMath.computeEffectiveMoveAdvanceNs(0.7f, 35.0, 50.0f);
+        long unclampedMoveAdvNs = io.tythee.warp.FrameWarpMath.computeEffectiveMoveAdvanceNs(0.2f, 20.0, 50.0f);
+        long posTimerClk = io.tythee.warp.FrameWarpMath.resolveTimerClockNs(10_500_650_000L, 10_500L);
+        long negTimerClk = io.tythee.warp.FrameWarpMath.resolveTimerClockNs(-10_500_350_000L, -10_500L);
+        boolean mathOriginOk = Math.abs(clampedMoveAdvNs - 15_000_000L) <= 1_000L
+                && Math.abs(unclampedMoveAdvNs - 20_000_000L) <= 1_000L
+                && posTimerClk == 10_500_000_000L
+                && negTimerClk == -10_501_000_000L;
+
+        // 同步帧尾 6DoF 走真实随帧出厂时间戳：world=40.0ms, 视角在 gpuEnd-2.0ms 现读 SDL (2.0ms), 移动被钳制只推进 15.0ms (25.0ms)
+        latTracker.reset();
+        st.recordWarpedFrame(true, false, true, false, false, 0,
+                0.2f, 0.0f, 0.01f, 35.0, 0.5, 35.0);
+        GpuTimeCollector syncWarpCol = new GpuTimeCollector();
+        syncWarpCol.sleepReturnTime = nonAsyncBase;
+        syncWarpCol.inputSampleTime = nonAsyncBase;
+        syncWarpCol.worldOriginTime = nonAsyncBase;
+        syncWarpCol.viewOriginTime = nonAsyncBase + 38_000_000L; // SDL 现读点距完工 2.0ms
+        syncWarpCol.moveOriginTime = syncWarpCol.worldOriginTime + clampedMoveAdvNs; // 仅推进 15.0ms -> 距完工 25.0ms
+        syncWarpCol.renderSubmitStartTime = nonAsyncBase + 1_000_000L;
+        syncWarpCol.renderSubmitEndTime = nonAsyncBase + 38_500_000L;
+        syncWarpCol.presentEndTime = nonAsyncBase + 39_000_000L;
+        syncWarpCol.startTimeSystem = nonAsyncBase + 2_000_000L;
+        syncWarpCol.endTimeSystem = nonAsyncBase + 40_000_000L;
+        warpMetrics.recordFrame(syncWarpCol, 3_500_000L, 0L, 38_000_000L, 0L, Long.MIN_VALUE, false);
+        warpMetrics.invalidateDisplayCache();
+        boolean syncWarp6DoFOk = false;
+        for (String l : warpMetrics.getMetricsLines()) {
+            if (l.contains("└ 延迟") && l.contains("视角: §a2.0ms")
+                    && l.contains("移动: §e25.0ms§7+1t") && l.contains("世界: §c40.0ms§7+1t")) {
+                syncWarp6DoFOk = true;
+            }
+        }
+
+        // 6b) ReflexScheduler 真实出厂链验证：startFrame -> afterInputPoll -> recordWorldOriginTime
+        //     确认 moveOriginTime 不再被 startFrame/afterInputPoll 提前写死，常规帧移动严格继承 worldOriginTime，
+        //     且仅当同步 6DoF (moveAdvanced=true) 时独立覆写；同时验证 30Hz targetVBlankPeriodNs 跨拍精确取余（不回退 60Hz）
+        ReflexScheduler chainSched = new ReflexScheduler();
+        Field curColField = ReflexScheduler.class.getDeclaredField("currentCollector");
+        curColField.setAccessible(true);
+        long chainT0 = 80_000_000_000L;
+        chainSched.startFrame(chainT0, 0L);
+        chainSched.afterInputPoll(chainT0 + 1_000_000L);
+        chainSched.recordWorldOriginTime(chainT0 + 400_000L);
+        GpuTimeCollector chainCol = (GpuTimeCollector) curColField.get(chainSched);
+        boolean chainPreMoveZero = (chainCol != null
+                && chainCol.moveOriginTime == 0L
+                && chainCol.viewOriginTime == chainT0 + 1_000_000L
+                && chainCol.worldOriginTime == chainT0 + 400_000L);
+        chainCol.renderSubmitStartTime = chainT0 + 2_000_000L;
+        chainCol.renderSubmitEndTime = chainT0 + 3_000_000L;
+        chainCol.presentStartTime = chainT0 + 3_050_000L;
+        chainCol.presentEndTime = chainT0 + 3_200_000L;
+        chainCol.startTimeSystem = chainT0 + 3_100_000L;
+        chainCol.endTimeSystem = chainT0 + 25_000_000L;
+        // 30Hz (33.333ms) 周期下错过 targetVBlankNs 3.333ms -> 距下一拍严格为 30.0ms（若误用 60Hz 兜底则会算成 13.3ms）
+        chainCol.targetVBlankNs = chainCol.endTimeSystem - 3_333_333L;
+        chainCol.targetVBlankPeriodNs = 33_333_333L;
+        latTracker.reset();
+        globalSched.updateFrameEnvironment(0, 0.0, false, true, true);
+        warpMetrics.recordFrame(chainCol, 3_000_000L, 0L, 21_900_000L, 0L, Long.MIN_VALUE, false);
+        boolean chainReduceOk = chainPreMoveZero
+                && Math.abs(latTracker.getSmoothViewMs() - 24.0) < 1e-6
+                && Math.abs(latTracker.getSmoothMoveMs() - 24.6) < 1e-6
+                && Math.abs(latTracker.getSmoothWorldMs() - 24.6) < 1e-6
+                && Math.abs(latTracker.getEffectiveVsyncWaitMs() - 30.0) < 1e-3;
+        // 同步 3DoF (moveAdvanced=false) 仅更新 viewOriginTime，不污染 moveOriginTime；6DoF (moveAdvanced=true) 才推进 moveOriginTime
+        chainSched.recordSyncWarpProvenance(chainT0 + 23_000_000L, 10_000_000L, false);
+        boolean chain3DoFStillInherits = (chainCol.moveOriginTime == 0L
+                && chainCol.viewOriginTime == chainT0 + 23_000_000L);
+        chainSched.recordSyncWarpProvenance(chainT0 + 23_000_000L, 10_000_000L, true);
+        boolean chain6DoFAdvances = (chainCol.moveOriginTime == chainT0 + 10_400_000L);
+        boolean chainProvenanceOk = chainReduceOk && chain3DoFStillInherits && chain6DoFAdvances;
+
+        // 7) 原厂报告同域 worldLagNs 换算验证（含 >50ms 真实重卡顿不再被 50ms 截断：视角 18.0ms + worldLag 80.0ms -> 移动/世界 98.0ms）
+        st.recordBypass("off");
+        latTracker.reset();
+        ModConfig.INSTANCE.setLatencyBackendMode(ModConfig.LatencyBackendMode.AUTO);
+        NativeFrameTimingReport natRpt = new NativeFrameTimingReport(
+                500L, 1_000_000_000L, 1_001_000_000L, 1_002_000_000L,
+                1_003_000_000L, 1_005_000_000L, 1_005_500_000L, 1_006_000_000L,
+                1_005_200_000L, 1_006_500_000L, 1_006_500_000L, 1_007_000_000L,
+                1_007_000_000L, 1_018_000_000L, 0L);
+        warpMetrics.recordNativeTimingReport(natRpt, 0L, 800_000L);
+        boolean nativeLagSmallOk = Math.abs(latTracker.getSmoothViewMs() - 18.0) < 1e-6
+                && Math.abs(latTracker.getSmoothMoveMs() - 18.8) < 1e-6
+                && Math.abs(latTracker.getSmoothWorldMs() - 18.8) < 1e-6;
+        latTracker.reset();
+        warpMetrics.recordNativeTimingReport(natRpt, 0L, 80_000_000L);
+        boolean nativeLagLargeOk = Math.abs(latTracker.getSmoothViewMs() - 18.0) < 1e-6
+                && Math.abs(latTracker.getSmoothMoveMs() - 98.0) < 1e-6
+                && Math.abs(latTracker.getSmoothWorldMs() - 98.0) < 1e-6;
+        boolean nativeLagOk = nativeLagSmallOk && nativeLagLargeOk && chainProvenanceOk;
+
+        // 8) 非异步窄列 260~360px 同样不得越界
+        boolean nonAsyncNarrowOk = true;
+        for (int b : warpBudgets) {
+            warpMetrics.invalidateDisplayCache();
+            List<String> lines = warpMetrics.getMetricsLines(b, mcFont);
+            boolean foundLat = false;
+            for (String l : lines) {
+                if (l.contains("└ ")) {
+                    foundLat = true;
+                    if (mcFont.applyAsInt(l) > b) {
+                        nonAsyncNarrowOk = false;
+                    }
+                }
+            }
+            if (!foundLat) {
+                nonAsyncNarrowOk = false;
+            }
+        }
+        globalSched.updateFrameEnvironment(0, 120.0, false, true, false);
+        ModConfig.INSTANCE.setVrrAutoFpsCap(prevVrrCap);
+        ModConfig.INSTANCE.setLatencyBackendMode(prevForceSw
+                ? ModConfig.LatencyBackendMode.SOFTWARE : ModConfig.LatencyBackendMode.AUTO);
         st.recordBypass("off");
         check(String.format(Locale.ROOT,
-                        "N9l F3 异步重投影帧率行(full=%s narrow260..360=%s single=%s hideOnPause=%s)",
-                        hasWarpFullLine, narrowBudgetsOk, singleModeHasFps, hiddenAfterPause),
-                hasWarpFullLine && narrowBudgetsOk && singleModeHasFps && hiddenAfterPause);
+                        "N9l 统一出厂时间戳与延迟拆解(hdr=%s 6dof=%s 3dof=%s fifo=%s pwPrio=%s log=%s narrow=%s single=%s nonAsync=%s/%s/%s/%s math=%s syncWarp=%s natLag=%s naNarrow=%s)",
+                        hasWarpFullLine, hasBreakdown6DoF, hasBreakdown3DoF, hasFifoWaitTag, pwPriorityOk,
+                        internalsLatOk, narrowBudgetsOk, singleModeHasBoth,
+                        asyncHeaderHidden && nonAsyncOffOk, nonAsyncVbOk, nonAsyncFifoOk, nonAsyncVrrHidesVs,
+                        mathOriginOk, syncWarp6DoFOk, nativeLagOk, nonAsyncNarrowOk),
+                hasWarpFullLine && hasBreakdown6DoF && hasBreakdown3DoF && hasFifoWaitTag && pwPriorityOk
+                        && internalsLatOk && narrowBudgetsOk && singleModeHasBoth
+                        && asyncHeaderHidden && nonAsyncOffOk && nonAsyncVbOk && nonAsyncFifoOk
+                        && nonAsyncVrrHidesVs && mathOriginOk && syncWarp6DoFOk && nativeLagOk && nonAsyncNarrowOk);
 
         // N9m: 完整方案重构验证 —— DisplayConsumer 三态纯物理信号（FREE / VRR / FIXED_RATE）+ 消费信号链 + VRR/1:1 PresentMode + bobView 解耦 + 高速飞行连续位移 + 原生切片睡眠
         FrameDeadlinePolicy.DeadlinePlan dPlan = new FrameDeadlinePolicy.DeadlinePlan();

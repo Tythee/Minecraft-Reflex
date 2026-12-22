@@ -26,6 +26,7 @@ public final class FrameWarpState {
     private volatile float lastDeltaYawDeg = 0.0f;
     private volatile float lastDeltaPitchDeg = 0.0f;
     private volatile float lastDeltaPosBlocks = 0.0f;
+
     private volatile double lastGpuWaitMs = 0.0;
     private volatile double lastWarpRecordMs = 0.0;
     private volatile double lastSavedLatencyMs = 0.0;
@@ -54,6 +55,8 @@ public final class FrameWarpState {
         this.faultReason = reason;
         this.engineReady = false;
         this.activeLastFrame = false;
+        this.asyncReceiverActive = false;
+        this.asyncPresentHz = 0.0;
         this.inactiveReason = "fault";
     }
 
@@ -355,6 +358,10 @@ public final class FrameWarpState {
 
     public int getOverscanPercent() {
         return overscanPercent;
+    }
+
+    public boolean isMode6DoF() {
+        return mode6DoF;
     }
 
     public double getLastFrameAgeMs() {

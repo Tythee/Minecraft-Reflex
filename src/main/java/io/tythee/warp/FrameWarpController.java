@@ -132,6 +132,8 @@ public final class FrameWarpController {
     private int frameOverscanPercent = 0;
     private boolean frameExactCenterCrop = true;
     private long extractTimestampNs = 0L;
+    private long frameViewOriginNs = 0L;
+    private long frameWorldOriginNs = 0L;
 
     // extract() 时刻相机姿态（同步 DXGI 回退路径另保留实体位移参数）
     private float oldYRot = 0.0f;
@@ -617,7 +619,7 @@ public final class FrameWarpController {
                 skipRenderThisIteration = true;
                 return true;
             }
-            long nextFrameId = sched.getCurrentFrameId() + 1L;
+            long nextFrameId = sched.peekNextFrameId();
             long nativeRes = io.tythee.NativeLatencyBridge.pollSlicedSleep(nextFrameId, maxWaitSliceNs);
             if (nativeRes == io.tythee.NativeLatencyBridge.SLICE_PENDING) {
                 skipRenderThisIteration = true;
@@ -832,6 +834,14 @@ public final class FrameWarpController {
         frameEligible = true;
         mode6DoF = (cfgMode == ModConfig.FrameWarpMode.LATE_6DOF);
         extractTimestampNs = System.nanoTime();
+        frameViewOriginNs = ReflexClient.getScheduler().getCurrentFrameInputSampleTime();
+        if (frameViewOriginNs <= 0L) {
+            frameViewOriginNs = extractTimestampNs;
+        }
+        frameWorldOriginNs = ReflexClient.getScheduler().getCurrentFrameWorldOriginTime();
+        if (frameWorldOriginNs <= 0L) {
+            frameWorldOriginNs = frameViewOriginNs;
+        }
         oldYRot = state.yRot;
         oldXRot = state.xRot;
         oldViewRot.set(state.viewRotationMatrix);
@@ -891,6 +901,8 @@ public final class FrameWarpController {
                     double pubZ = oldPoseFolded ? oldFoldedCamPos[2] : curCamPosZ;
                     Matrix4fc pubRot = oldPoseFolded ? oldFoldedViewRot : oldViewRot;
                     mailbox.publishLivePose(
+                            frameViewOriginNs,
+                            frameWorldOriginNs,
                             pubX, pubY, pubZ,
                             curCamPosX, curCamPosY, curCamPosZ,
                             oldYRot, oldXRot,
@@ -1297,6 +1309,8 @@ public final class FrameWarpController {
                         reflexFrameId,
                         submitIdx,
                         extractTimestampNs,
+                        frameViewOriginNs,
+                        frameWorldOriginNs,
                         livePoseSampler.getContinuityEpoch(),
                         frameWidth,
                         frameHeight,
@@ -1560,6 +1574,11 @@ public final class FrameWarpController {
         }
 
         double recordMs = (System.nanoTime() - warpStartNs) / 1_000_000.0;
+        boolean moveAdvanced = mode6DoF && translationAllowed && matOk && curContinuityEpoch == curEpoch;
+        long moveAdvanceNs = moveAdvanced
+                ? FrameWarpMath.computeEffectiveMoveAdvanceNs(partialTickAtExtract, elapsedMs, msPerTick)
+                : 0L;
+        ReflexClient.getScheduler().recordSyncWarpProvenance(warpStartNs, moveAdvanceNs, moveAdvanced);
         FrameWarpState.INSTANCE.recordWarpedFrame(
                 mode6DoF,
                 irisActiveThisFrame,

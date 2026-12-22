@@ -88,7 +88,7 @@ public abstract class DebugOverlayMixin {
         } catch (Throwable ignored) {
         }
 
-        int estCardHeight = (ModConfig.INSTANCE.isTimelineDiagram() ? 96 : 28)
+        int estCardHeight = (ModConfig.INSTANCE.isTimelineDiagram() ? 106 : 38)
                 + (io.tythee.warp.FrameWarpState.INSTANCE.isAsyncReceiverActive() ? 10 : 0);
         int leftH = this.leftColumn.getHeightSoFar();
         int rightH = this.rightColumn.getHeightSoFar();

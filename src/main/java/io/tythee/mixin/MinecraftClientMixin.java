@@ -47,6 +47,7 @@ public abstract class MinecraftClientMixin {
     private void reflex$syncFrameEnvironment() {
         int vanillaLimit = 0;
         boolean iconified = false;
+        boolean vanillaVsync = false;
         long now = System.nanoTime();
         boolean queryHz = (now - reflex$lastRefreshQueryNs) >= 1_000_000_000L || reflex$cachedRefreshHz <= 0.0;
         try {
@@ -123,10 +124,17 @@ public abstract class MinecraftClientMixin {
                 }
             }
             *///?}
+            Minecraft mcOpts = (Minecraft) (Object) this;
+            if (mcOpts.options != null) {
+                //? if gte_1_19 {
+                vanillaVsync = Boolean.TRUE.equals(mcOpts.options.enableVsync().get());
+                //?} else {
+                /*vanillaVsync = mcOpts.options.enableVsync;*///?}
+            }
         } catch (Throwable ignored) {
         }
         ReflexClient.getScheduler().updateFrameEnvironment(
-                vanillaLimit, reflex$cachedRefreshHz, iconified, reflex$cachedOnPrimaryMonitor);
+                vanillaLimit, reflex$cachedRefreshHz, iconified, reflex$cachedOnPrimaryMonitor, vanillaVsync);
     }
     // Mojang renamed this method from runTick(Z)V (pre-26.1) to renderFrame(Z)V (26.1+)
     @Unique
@@ -221,6 +229,16 @@ public abstract class MinecraftClientMixin {
         ReflexClient.getScheduler().afterSimulation();
     }
 
+    //? if gte_26_3 {
+    @Inject(method = RENDER_FRAME, at = @At("HEAD"))
+    private void reflex$onRenderFrameHead(CallbackInfo ci) {
+        long worldOriginNs = reflex$resolveWorldClockNs();
+        if (worldOriginNs > 0L) {
+            ReflexClient.getScheduler().recordWorldOriginTime(worldOriginNs);
+        }
+    }
+    //?}
+
     @Inject(
             method = RENDER_FRAME,
             at = @At(
@@ -231,6 +249,24 @@ public abstract class MinecraftClientMixin {
     private void beforeRenderSubmit(CallbackInfo ci) {
         ReflexClient.getScheduler().beforeRenderSubmit();
     }
+
+    //? if gte_26_3 {
+    @Unique
+    private long reflex$resolveWorldClockNs() {
+        try {
+            Minecraft mc = (Minecraft) (Object) this;
+            net.minecraft.client.DeltaTracker dt = mc.getDeltaTracker();
+            if (dt instanceof io.tythee.warp.DeltaTrackerTimerAccess timer) {
+                long nowSys = System.nanoTime();
+                long nowUtil = net.minecraft.util.Util.getNanos();
+                long timerClockUtilNs = io.tythee.warp.FrameWarpMath.resolveTimerClockNs(nowUtil, timer.reflex$getLastMs());
+                return nowSys - Math.max(0L, nowUtil - timerClockUtilNs);
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0L;
+    }
+    //?}
 
     //? if gte_26_3 {
     @WrapOperation(

@@ -1,6 +1,7 @@
 package io.tythee.vulkan;
 
 //? if gte_26_2 {
+import io.tythee.GpuClockCalibrator;
 import io.tythee.NativeFrameTimingReport;
 import io.tythee.NativeLatencyBridge;
 import io.tythee.PresentWaitPolicy;
@@ -25,6 +26,7 @@ import org.lwjgl.vulkan.VkPresentInfoKHR;
 import org.lwjgl.vulkan.VkSemaphoreWaitInfo;
 import org.lwjgl.vulkan.VkSwapchainCreateInfoKHR;
 
+import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.Locale;
 
@@ -63,8 +65,11 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
     private volatile boolean presentWaitSupported = false;
     private long swapchainLastPresentId = 0L;
     private long inflightPresentId = 0L;
+    private long inflightSyncFrameId = 0L;
     private volatile long lastSubmittedPresentId = 0L;
     private final PresentWaitPolicy presentWaitPolicy = new PresentWaitPolicy();
+    private final PresentWaitObserver presentWaitObserver = new PresentWaitObserver();
+    private final Object presentIdLock = new Object();
 
     private volatile Object activeDeviceOwner = null;
     private volatile Object submitSemaphoreOwner = null;
@@ -141,6 +146,7 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
             return;
         }
         NativeLatencyBackend b = this.backend;
+        this.presentWaitObserver.onDeviceDestroyed(vkDevice);
         this.backend = null;
         this.activeDevice = null;
         this.activeDeviceOwner = null;
@@ -204,10 +210,19 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
         this.dxgiSurfaceActive = false;
         this.activeSwapchain = swapchain;
         this.activePresentMode = presentMode;
-        this.swapchainLastPresentId = 0L;
-        this.inflightPresentId = 0L;
+        synchronized (presentIdLock) {
+            this.swapchainLastPresentId = 0L;
+            this.inflightPresentId = 0L;
+            this.inflightSyncFrameId = 0L;
+        }
         this.lastSubmittedPresentId = 0L;
         this.presentWaitPolicy.resetForSwapchainChange();
+        if (this.presentWaitSupported && swapchain != 0L) {
+            int imageCount = querySwapchainImageCount(device, swapchain);
+            this.presentWaitObserver.onSwapchainCreated(device, swapchain, imageCount);
+        } else {
+            this.presentWaitObserver.onSwapchainDestroyed(0L);
+        }
 
         NativeLatencyBackend b = this.backend;
         if (b == null || faulted) {
@@ -225,11 +240,15 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
     }
 
     public void onSwapchainDestroyed(long swapchain) {
+        this.presentWaitObserver.onSwapchainDestroyed(swapchain);
         if (this.activeSwapchain != 0L && (swapchain == 0L || this.activeSwapchain == swapchain)) {
             this.activeSwapchain = 0L;
             this.activePresentMode = -1;
-            this.swapchainLastPresentId = 0L;
-            this.inflightPresentId = 0L;
+            synchronized (presentIdLock) {
+                this.swapchainLastPresentId = 0L;
+                this.inflightPresentId = 0L;
+                this.inflightSyncFrameId = 0L;
+            }
             this.lastSubmittedPresentId = 0L;
             this.presentWaitPolicy.resetForSwapchainChange();
         }
@@ -245,6 +264,7 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
 
     /** 26.4 Windows 实验性 DXGI Present 路径激活时回调。 */
     public void onDxgiSurfaceActive() {
+        this.presentWaitObserver.onSwapchainDestroyed(0L);
         this.dxgiSurfaceActive = true;
         this.activeSwapchain = 0L;
         this.activePresentMode = -1;
@@ -269,6 +289,24 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
         }
     }
 
+    private static int querySwapchainImageCount(VkDevice device, long swapchain) {
+        if (device == null || swapchain == 0L) {
+            return 0;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer pCount = stack.mallocInt(1);
+            int res = KHRSwapchain.vkGetSwapchainImagesKHR(device, swapchain, pCount, null);
+            if (res == VK10.VK_SUCCESS) {
+                int count = pCount.get(0);
+                if (count > 0) {
+                    return count;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
     private boolean isFifoPresentMode() {
         return activePresentMode == KHRSurface.VK_PRESENT_MODE_FIFO_KHR
                 || activePresentMode == KHRSurface.VK_PRESENT_MODE_FIFO_RELAXED_KHR;
@@ -276,43 +314,54 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
 
     public long beforeQueuePresent(VkPresentInfoKHR presentInfo, MemoryStack stack) {
         long oldPNext = presentInfo.pNext();
+        long frameIdSnap = this.currentFrameId;
         this.inflightPresentId = 0L;
+        this.inflightSyncFrameId = 0L;
         boolean presentIdAttachedByBackend = false;
 
         NativeLatencyBackend b = this.backend;
         if (b != null && !faulted && b.isReady()) {
             try {
                 syncModeIfNeeded(b);
-                b.beforeQueuePresent(presentInfo, currentFrameId, stack);
+                b.beforeQueuePresent(presentInfo, frameIdSnap, stack);
                 presentIdAttachedByBackend = (presentInfo.pNext() != oldPNext);
-                if (presentIdAttachedByBackend && currentFrameId > swapchainLastPresentId) {
-                    swapchainLastPresentId = currentFrameId;
-                    inflightPresentId = currentFrameId;
+                if (presentIdAttachedByBackend && frameIdSnap > 0L) {
+                    synchronized (presentIdLock) {
+                        if (frameIdSnap > swapchainLastPresentId) {
+                            swapchainLastPresentId = frameIdSnap;
+                            inflightPresentId = frameIdSnap;
+                            inflightSyncFrameId = frameIdSnap;
+                        }
+                    }
                 }
             } catch (Throwable t) {
                 tripFault("beforeQueuePresent", t);
                 presentInfo.pNext(oldPNext);
                 presentIdAttachedByBackend = false;
                 inflightPresentId = 0L;
+                inflightSyncFrameId = 0L;
             }
         }
 
-        // 若未由原生后端挂载 VkPresentIdKHR（例如 Intel / AMD / 原厂熔断），且设备支持 present_wait，
-        // 为 FIFO Swapchain 挂载严格递增的 VkPresentIdKHR，供软件模式帧首执行 vkWaitForPresentKHR。
+        // 若未由原生后端挂载 VkPresentIdKHR（例如 Intel / AMD / 原厂未就绪或熔断），且设备支持 present_wait，
+        // 为 FIFO Swapchain 挂载严格递增的 VkPresentIdKHR，供队列深度控制与 PresentWaitObserver 实测上屏等待。
         if (!presentIdAttachedByBackend
                 && presentWaitSupported
                 && activeSwapchain != 0L
-                && isFifoPresentMode()
-                && currentFrameId > swapchainLastPresentId) {
-            long pidVal = currentFrameId;
+                && isFifoPresentMode()) {
+            long pidVal;
+            synchronized (presentIdLock) {
+                pidVal = Math.max(frameIdSnap, swapchainLastPresentId + 1L);
+                swapchainLastPresentId = pidVal;
+                inflightPresentId = pidVal;
+                inflightSyncFrameId = frameIdSnap;
+            }
             VkPresentIdKHR pid = VkPresentIdKHR.calloc(stack)
                     .sType$Default()
                     .pNext(presentInfo.pNext())
                     .swapchainCount(1)
                     .pPresentIds(stack.longs(pidVal));
             presentInfo.pNext(pid.address());
-            swapchainLastPresentId = pidVal;
-            inflightPresentId = pidVal;
         }
         return oldPNext;
     }
@@ -329,15 +378,30 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
             presentInfo.pNext(savedPNext);
         }
         long submitted = this.inflightPresentId;
+        long syncFid = this.inflightSyncFrameId;
         this.inflightPresentId = 0L;
+        this.inflightSyncFrameId = 0L;
         if (presentResult == VK10.VK_SUCCESS || presentResult == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
             if (submitted > 0L) {
                 this.lastSubmittedPresentId = submitted;
+            }
+            boolean observeSyncHw = submitted > 0L
+                    && presentWaitSupported
+                    && activeSwapchain != 0L
+                    && isFifoPresentMode()
+                    && !dxgiSurfaceActive
+                    && !ModConfig.INSTANCE.isVrrAutoFpsCap();
+            if (observeSyncHw) {
+                this.presentWaitObserver.recordPresented(
+                        activeSwapchain, submitted, syncFid, 0L);
+            } else {
+                this.presentWaitObserver.cancelIfActive();
             }
         } else if (presentResult == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR
                 || presentResult == KHRSurface.VK_ERROR_SURFACE_LOST_KHR) {
             this.lastSubmittedPresentId = 0L;
             this.presentWaitPolicy.recordWaitResult(PresentWaitPolicy.WaitOutcome.OUT_OF_DATE, null);
+            this.presentWaitObserver.cancelPendingObservations();
         }
     }
 
@@ -363,14 +427,15 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
      * 在 Windows 上该调用失败导致 CPU 侧读数为 0、返回偏移退化为 {@code -gpuNow}，
      * 使换算出的 GPU 完成时刻落到 0 附近并触发样本 100% 丢弃。</p>
      *
-     * <p>此处仅请求单域 {@code VK_TIME_DOMAIN_DEVICE_EXT (0)} 立即读取当前 GPU 时钟，
-     * 校验 {@code VK_SUCCESS} 与非零读数后，与调用前后 {@code System.nanoTime()} 中点做差，
-     * Windows / Linux / macOS 统一生效且无管线停顿。</p>
+     * <p>此处仅请求单域 {@code VK_TIME_DOMAIN_DEVICE_EXT (0)}，通过 {@link GpuClockCalibrator#sampleMinBracket}
+     * 连续采样 {@value GpuClockCalibrator#DEFAULT_PROBE_COUNT} 次并择取 {@code tAfter - tBefore} 最窄的一次
+     * 计算中点偏移，Windows / Linux / macOS 统一生效，无管线停顿且天然过滤单次 OS 调度抢占噪声。</p>
      *
-     * @param timestampPeriod {@code DeviceInfo.timestampPeriod()}（ns/tick）
+     * @param timestampPeriod     {@code DeviceInfo.timestampPeriod()}（ns/tick）
+     * @param outOffsetAndBracket 可选长度 >= 2 输出数组：{@code [0]=offsetNs, [1]=bracketNs}
      * @return {@code System.nanoTime() - gpuNowNs}；扩展不可用或调用失败返回 {@link Long#MIN_VALUE}
      */
-    public long calibrateGpuToSystemOffset(float timestampPeriod) {
+    public long calibrateGpuToSystemOffset(float timestampPeriod, long[] outOffsetAndBracket) {
         VkDevice dev = this.activeDevice;
         if (dev == null) {
             return Long.MIN_VALUE;
@@ -389,29 +454,34 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
                         .timeDomain(EXTCalibratedTimestamps.VK_TIME_DOMAIN_DEVICE_EXT);
                 LongBuffer pTimestamps = stack.callocLong(1);
                 LongBuffer pMaxDeviation = stack.callocLong(1);
-
-                long tBefore = System.nanoTime();
-                int res = useKhr
-                        ? KHRCalibratedTimestamps.vkGetCalibratedTimestampsKHR(dev, infos, pTimestamps, pMaxDeviation)
-                        : EXTCalibratedTimestamps.vkGetCalibratedTimestampsEXT(dev, infos, pTimestamps, pMaxDeviation);
-                long tAfter = System.nanoTime();
-
-                if (res != VK10.VK_SUCCESS) {
-                    return Long.MIN_VALUE;
-                }
-                long rawGpu = pTimestamps.get(0);
-                if (rawGpu == 0L) {
-                    return Long.MIN_VALUE;
-                }
-                long gpuNs = (timestampPeriod == 1.0f)
-                        ? rawGpu
-                        : Math.round(rawGpu * (double) timestampPeriod);
-                long cpuMid = tBefore + ((tAfter - tBefore) >>> 1);
-                return cpuMid - gpuNs;
+                long[] resBuf = (outOffsetAndBracket != null && outOffsetAndBracket.length >= 2)
+                        ? outOffsetAndBracket
+                        : new long[2];
+                boolean ok = GpuClockCalibrator.sampleMinBracket(() -> {
+                    int res = useKhr
+                            ? KHRCalibratedTimestamps.vkGetCalibratedTimestampsKHR(dev, infos, pTimestamps, pMaxDeviation)
+                            : EXTCalibratedTimestamps.vkGetCalibratedTimestampsEXT(dev, infos, pTimestamps, pMaxDeviation);
+                    if (res != VK10.VK_SUCCESS) {
+                        return Long.MIN_VALUE;
+                    }
+                    long rawGpu = pTimestamps.get(0);
+                    if (rawGpu == 0L) {
+                        return Long.MIN_VALUE;
+                    }
+                    return (timestampPeriod == 1.0f)
+                            ? rawGpu
+                            : Math.round(rawGpu * (double) timestampPeriod);
+                }, GpuClockCalibrator.DEFAULT_PROBE_COUNT, resBuf);
+                return ok ? resBuf[0] : Long.MIN_VALUE;
             }
         } catch (Throwable ignored) {
             return Long.MIN_VALUE;
         }
+    }
+
+    /** 兼容旧单参数签名。 */
+    public long calibrateGpuToSystemOffset(float timestampPeriod) {
+        return calibrateGpuToSystemOffset(timestampPeriod, null);
     }
 
     /**
@@ -550,46 +620,123 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
     }
 
     /**
-     * 供 26.4 1:1 Frame Warp 接收器线程在 {@code vkQueuePresentKHR} 前补齐原厂 {@code PRESENT_START}
-     * 与 {@code VkPresentIdKHR} / AMD {@code PRESENT} 阶段归因（线程安全）。
+     * 供 26.4 异步重投影接收器线程在 {@code vkQueuePresentKHR} 前：
+     * 1) 1:1 原厂模式下补齐 {@code PRESENT_START} 与原生 {@code VkPresentIdKHR}；
+     * 2) 当需要实测真实上屏等待（FIFO 或无丢帧 MAILBOX+VBlank）且设备支持 {@code VK_KHR_present_wait} 时，
+     *    若原生后端未挂载则分配严格递增的 {@code VkPresentIdKHR} 并写入 {@code outPresentId[0]}。
      */
-    public long beforeAsyncQueuePresent(long frameId, VkPresentInfoKHR presentInfo, MemoryStack stack) {
+    public long beforeAsyncQueuePresent(
+            long frameId,
+            boolean observeScanoutWait,
+            VkPresentInfoKHR presentInfo,
+            MemoryStack stack,
+            long[] outPresentId) {
         long oldPNext = presentInfo.pNext();
-        if (frameId <= 0L || this.asyncWarpActive) {
-            return oldPNext;
+        if (outPresentId != null && outPresentId.length > 0) {
+            outPresentId[0] = 0L;
         }
-        NativeLatencyBackend b = this.backend;
-        if (b == null || faulted || !isNativeReady()) {
-            return oldPNext;
+        boolean attachedByBackend = false;
+        if (frameId > 0L && !this.asyncWarpActive) {
+            NativeLatencyBackend b = this.backend;
+            if (b != null && !faulted && isNativeReady()) {
+                try {
+                    b.markPresentStart(frameId);
+                    b.beforeQueuePresent(presentInfo, frameId, stack);
+                    attachedByBackend = (presentInfo.pNext() != oldPNext);
+                    if (attachedByBackend) {
+                        synchronized (presentIdLock) {
+                            if (frameId > swapchainLastPresentId) {
+                                swapchainLastPresentId = frameId;
+                            }
+                        }
+                        if (outPresentId != null && outPresentId.length > 0) {
+                            outPresentId[0] = frameId;
+                        }
+                    }
+                } catch (Throwable t) {
+                    tripFault("beforeAsyncQueuePresent", t);
+                    presentInfo.pNext(oldPNext);
+                    attachedByBackend = false;
+                }
+            }
         }
-        try {
-            b.markPresentStart(frameId);
-            b.beforeQueuePresent(presentInfo, frameId, stack);
-        } catch (Throwable t) {
-            tripFault("beforeAsyncQueuePresent", t);
-            presentInfo.pNext(oldPNext);
+        if (!attachedByBackend && observeScanoutWait && presentWaitSupported && activeSwapchain != 0L) {
+            long pidVal;
+            synchronized (presentIdLock) {
+                pidVal = Math.max(frameId, swapchainLastPresentId + 1L);
+                swapchainLastPresentId = pidVal;
+            }
+            VkPresentIdKHR pid = VkPresentIdKHR.calloc(stack)
+                    .sType$Default()
+                    .pNext(presentInfo.pNext())
+                    .swapchainCount(1)
+                    .pPresentIds(stack.longs(pidVal));
+            presentInfo.pNext(pid.address());
+            if (outPresentId != null && outPresentId.length > 0) {
+                outPresentId[0] = pidVal;
+            }
         }
         return oldPNext;
     }
 
+    /** 兼容旧签名。 */
+    public long beforeAsyncQueuePresent(long frameId, VkPresentInfoKHR presentInfo, MemoryStack stack) {
+        return beforeAsyncQueuePresent(frameId, false, presentInfo, stack, null);
+    }
+
     /**
-     * 供 26.4 1:1 Frame Warp 接收器线程在 {@code vkQueuePresentKHR} 返回后恢复 {@code pNext}
-     * 并补齐原厂 {@code PRESENT_END} 标记。
+     * 供 26.4 异步重投影接收器线程在 {@code vkQueuePresentKHR} 返回后恢复 {@code pNext}、
+     * 补齐原厂 {@code PRESENT_END} 标记，并将成功呈现的 {@code presentId} 交由 {@link PresentWaitObserver} 实测上屏等待。
      */
-    public void afterAsyncQueuePresent(long frameId, VkPresentInfoKHR presentInfo, long savedPNext) {
+    public void afterAsyncQueuePresent(
+            long frameId,
+            long swapchain,
+            long presentId,
+            boolean observeScanoutWait,
+            long knownGpuDoneNs,
+            int presentResult,
+            VkPresentInfoKHR presentInfo,
+            long savedPNext) {
         NativeLatencyBackend b = this.backend;
         if (presentInfo != null) {
             presentInfo.pNext(savedPNext);
         }
-        if (frameId <= 0L || this.asyncWarpActive || b == null || faulted || !isNativeReady()) {
-            return;
+        if (frameId > 0L && !this.asyncWarpActive && b != null && !faulted && isNativeReady()) {
+            try {
+                b.afterQueuePresent(presentInfo, savedPNext);
+                b.markPresentEnd(frameId);
+            } catch (Throwable t) {
+                tripFault("afterAsyncQueuePresent", t);
+            }
         }
-        try {
-            b.afterQueuePresent(presentInfo, savedPNext);
-            b.markPresentEnd(frameId);
-        } catch (Throwable t) {
-            tripFault("afterAsyncQueuePresent", t);
+        if (observeScanoutWait
+                && presentWaitSupported
+                && presentId > 0L
+                && swapchain != 0L
+                && (presentResult == VK10.VK_SUCCESS || presentResult == KHRSwapchain.VK_SUBOPTIMAL_KHR)) {
+            this.lastSubmittedPresentId = Math.max(this.lastSubmittedPresentId, presentId);
+            this.presentWaitObserver.recordPresented(
+                    swapchain, presentId, 0L, knownGpuDoneNs);
+        } else if (!observeScanoutWait
+                || presentResult == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR
+                || presentResult == KHRSurface.VK_ERROR_SURFACE_LOST_KHR) {
+            this.presentWaitObserver.cancelIfActive();
         }
+    }
+
+    /** 兼容旧签名。 */
+    public void afterAsyncQueuePresent(long frameId, VkPresentInfoKHR presentInfo, long savedPNext) {
+        afterAsyncQueuePresent(frameId, 0L, 0L, false, 0L, VK10.VK_SUCCESS, presentInfo, savedPNext);
+    }
+
+    /** 显式撤销在途硬件上屏等待观测并递增归约器硬件纪元（用于异步/同步交接、退出固定 VSync 等事件）。 */
+    public void cancelHardwareScanoutObservation() {
+        this.presentWaitObserver.cancelPendingObservations();
+    }
+
+    /** 无锁快速检查版本：仅当硬件观测器处于活跃态时才撤销并清零硬件通道。 */
+    public void cancelHardwareScanoutObservationIfActive() {
+        this.presentWaitObserver.cancelIfActive();
     }
 
     @Override
@@ -702,6 +849,9 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
     @Override
     public void onConfigChanged() {
         this.configDirty = true;
+        if (ModConfig.INSTANCE.isVrrAutoFpsCap()) {
+            this.presentWaitObserver.cancelPendingObservations();
+        }
     }
 
     @Override
@@ -860,6 +1010,20 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
             return "§6[Reflex Vulkan] §ePresentWait 已熔断回退纯软件对齐 §7(" + presentWaitPolicy.getCircuitBreakReason() + ")";
         }
         return null;
+    }
+
+    @Override
+    public void onFrameGpuDone(long frameId, long gpuDoneSystemNs) {
+        if (presentWaitSupported && activeSwapchain != 0L && !dxgiSurfaceActive) {
+            this.presentWaitObserver.onFrameGpuDone(frameId, gpuDoneSystemNs);
+        }
+    }
+
+    @Override
+    public long getLastSwapchainPresentId() {
+        synchronized (presentIdLock) {
+            return Math.max(this.swapchainLastPresentId, this.lastSubmittedPresentId);
+        }
     }
 
     @Override

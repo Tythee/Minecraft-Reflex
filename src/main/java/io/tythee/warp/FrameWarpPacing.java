@@ -1,6 +1,7 @@
 package io.tythee.warp;
 
 import io.tythee.FrameDeadlinePolicy;
+import io.tythee.SleepOvershootTracker;
 import io.tythee.VBlankPacer;
 import io.tythee.config.ModConfig;
 
@@ -36,12 +37,8 @@ public final class FrameWarpPacing {
      * </ol>
      */
     public static final class AdaptivePacer {
-        public static final long MIN_SPIN_THRESHOLD_NS = 250_000L;
-        public static final long MAX_SPIN_THRESHOLD_NS = 3_000_000L;
-        public static final long MIN_PARK_BUDGET_NS = 100_000L;
-        private static final long SPIN_BASE_SAFETY_NS = 200_000L;
-        private static final double INITIAL_PARK_OVERSHOOT_NS = 900_000.0;
-        private static final long MAX_PARK_OVERSHOOT_SAMPLE_NS = 2_500_000L;
+        public static final long MIN_SPIN_THRESHOLD_NS = SleepOvershootTracker.DEFAULT_MIN_SPIN_THRESHOLD_NS;
+        public static final long MIN_PARK_BUDGET_NS = SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS;
 
         public static final long BASE_CPU_RECORD_NS = 250_000L;
         public static final long MIN_EXTRA_LEAD_NS = 150_000L;
@@ -51,8 +48,7 @@ public final class FrameWarpPacing {
         private static final long MIN_LATE_BUMP_NS = 150_000L;
         private static final long MAX_LATE_BUMP_NS = 600_000L;
 
-        private double parkOvershootNs = INITIAL_PARK_OVERSHOOT_NS;
-        private boolean parkMeasured = false;
+        private final SleepOvershootTracker parkTracker = new SleepOvershootTracker();
 
         private double smoothedGpuWorkNs = DEFAULT_RX_GPU_WORK_NS;
         private boolean gpuMeasured = false;
@@ -70,44 +66,24 @@ public final class FrameWarpPacing {
         /** 完全重置（含 OS 定时器过冲估计，主要用于单元测试）。 */
         public void resetAll() {
             resetSession();
-            parkOvershootNs = INITIAL_PARK_OVERSHOOT_NS;
-            parkMeasured = false;
+            parkTracker.reset();
         }
 
         /**
          * 记录一次节拍 {@code LockSupport.parkNanos(budgetNs)} 的实测耗时。
-         * 若线程被外部 {@code unpark()} 提前唤醒（{@code elapsedNs < budgetNs - 50us}），
-         * 则不计入 OS 定时器过冲统计，避免人为拉低自旋门槛。
+         * 委托统一 {@link SleepOvershootTracker} 自动过滤外部 {@code unpark()} 提前唤醒并执行快升慢降追踪。
          */
         public void recordParkElapsedNs(long elapsedNs, long budgetNs) {
-            if (budgetNs <= 0L || elapsedNs < 0L) {
-                return;
-            }
-            if (elapsedNs < budgetNs - 50_000L) {
-                return;
-            }
-            long rawOverNs = Math.max(0L, elapsedNs - budgetNs);
-            double clamped = Math.min((double) rawOverNs, (double) MAX_PARK_OVERSHOOT_SAMPLE_NS);
-            if (!parkMeasured) {
-                parkOvershootNs = clamped;
-                parkMeasured = true;
-            } else if (clamped > parkOvershootNs) {
-                // 快升：OS 定时器抖动突然变大时迅速抬高门槛，防止过冲丢拍
-                parkOvershootNs = parkOvershootNs * 0.60 + clamped * 0.40;
-            } else {
-                // 慢降：定时器稳定后平滑收敛，避免高刷下白烧自旋 CPU
-                parkOvershootNs = parkOvershootNs * 0.90 + clamped * 0.10;
-            }
+            parkTracker.recordElapsedNs(elapsedNs, budgetNs);
         }
 
         public long getEstimatedParkOvershootNs() {
-            return Math.round(parkOvershootNs);
+            return parkTracker.getEstimatedOvershootNs();
         }
 
         /** 返回当前应从 park 切换为末段自旋的剩余时间门槛（ns）。 */
         public long getSpinThresholdNs() {
-            long raw = SPIN_BASE_SAFETY_NS + Math.round(parkOvershootNs);
-            return Math.max(MIN_SPIN_THRESHOLD_NS, Math.min(MAX_SPIN_THRESHOLD_NS, raw));
+            return parkTracker.getSpinThresholdNs();
         }
 
         /**
@@ -115,12 +91,7 @@ public final class FrameWarpPacing {
          * 若扣除自适应自旋门槛后剩余不足 {@link #MIN_PARK_BUDGET_NS}，返回 {@code 0} 指示直接末段自旋。
          */
         public long computeParkBudgetNs(long remainNs, long maxChunkNs) {
-            long spinThreshold = getSpinThresholdNs();
-            long budget = remainNs - spinThreshold;
-            if (budget < MIN_PARK_BUDGET_NS) {
-                return 0L;
-            }
-            return (maxChunkNs > 0L) ? Math.min(budget, maxChunkNs) : budget;
+            return parkTracker.computeSleepBudgetNs(remainNs, maxChunkNs);
         }
 
         /** 记录一次真实硬件 GPU 时间戳（Warp + Blit）耗时（ns）。 */

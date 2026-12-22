@@ -519,6 +519,33 @@ public final class FrameWarpMath {
      * @param lastMs   {@code DeltaTracker.Timer#lastMs}
      * @param maxNs    上限保护（通常为 1 个 tick 周期）
      */
+    /**
+     * 将 {@code DeltaTracker.Timer#lastMs}（由 {@code Util.getMillis() = Util.getNanos() / 1_000_000L} 截断）
+     * 还原到与 {@code System.nanoTime()} 同域且不越过 {@code nowNanos} 的整毫秒冻结游戏时钟时刻。
+     */
+    public static long resolveTimerClockNs(long nowNanos, long lastMs) {
+        long clockNs = lastMs * 1_000_000L;
+        if (nowNanos < 0L) {
+            clockNs -= 1_000_000L;
+        }
+        return Math.min(clockNs, nowNanos);
+    }
+
+    /**
+     * 计算同步帧尾 6DoF 重投影在严格不越过 {@code partialTick = 1.0} 边界前提下，
+     * 实际将相机位置推进了多少纳秒（与 {@link #computeInterpolatedCameraDeltaOldMinusNew} 使用同一钳制公式）。
+     */
+    public static long computeEffectiveMoveAdvanceNs(float partialTickAtExtract, double elapsedMs, float msPerTick) {
+        if (elapsedMs <= 0.0 || msPerTick <= 1.0f
+                || !Double.isFinite(elapsedMs) || !Float.isFinite(partialTickAtExtract)) {
+            return 0L;
+        }
+        double clampedOldPartial = Math.max(0.0, Math.min(1.0, (double) partialTickAtExtract));
+        double targetPartial = Math.min(1.0, clampedOldPartial + elapsedMs / (double) msPerTick);
+        double effectiveDeltaTicks = Math.max(0.0, targetPartial - clampedOldPartial);
+        return Math.round(effectiveDeltaTicks * (double) msPerTick * 1_000_000.0);
+    }
+
     public static long computeSubMsRemainderNs(long nowNanos, long lastMs, long maxNs) {
         if (maxNs <= 0L) {
             return 0L;

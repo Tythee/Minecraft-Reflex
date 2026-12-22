@@ -35,10 +35,14 @@ final class LivePoseSampler {
         private DeltaTracker delegate;
         private float cachedPartialNotFrozen;
         private float cachedPartialIgnoreFreeze;
+        private long effectiveMoveClockNs;
 
         void prepare(Minecraft mc) {
+            long nowSys = System.nanoTime();
+            long nowUtil = Util.getNanos();
             DeltaTracker base = (mc != null) ? mc.getDeltaTracker() : null;
             this.delegate = base;
+            this.effectiveMoveClockNs = nowSys;
             if (base == null) {
                 this.cachedPartialNotFrozen = 0.0f;
                 this.cachedPartialIgnoreFreeze = 0.0f;
@@ -51,6 +55,10 @@ final class LivePoseSampler {
             if (mc.level == null || !(base instanceof DeltaTrackerTimerAccess timer)) {
                 return;
             }
+            long timerClockUtilNs = FrameWarpMath.resolveTimerClockNs(nowUtil, timer.reflex$getLastMs());
+            long baseClockAgeNs = Math.max(0L, nowUtil - timerClockUtilNs);
+            long baseClockSysNs = nowSys - baseClockAgeNs;
+            this.effectiveMoveClockNs = baseClockSysNs;
             if (timer.reflex$isPaused() || mc.isPaused()) {
                 return;
             }
@@ -58,16 +66,25 @@ final class LivePoseSampler {
             if (!(mspt >= 1.0f && Float.isFinite(mspt))) {
                 return;
             }
-            long maxSubMsNs = Math.round((double) mspt * 1_000_000.0);
-            long subMsNs = FrameWarpMath.computeSubMsRemainderNs(Util.getNanos(), timer.reflex$getLastMs(), maxSubMsNs);
+            double msptNs = (double) mspt * 1_000_000.0;
+            long maxSubMsNs = Math.round(msptNs);
+            long subMsNs = FrameWarpMath.computeSubMsRemainderNs(nowUtil, timer.reflex$getLastMs(), maxSubMsNs);
             if (subMsNs <= 0L) {
                 return;
             }
-            float extraTicks = (float) ((double) subMsNs / ((double) mspt * 1_000_000.0));
+            double extraTicks = (double) subMsNs / msptNs;
             if (!timer.reflex$isFrozen()) {
-                this.cachedPartialNotFrozen = Math.max(0.0f, Math.min(1.0f, baseP0 + extraTicks));
+                double clampedP0D = Math.max(0.0, Math.min(1.0, (double) baseP0 + extraTicks));
+                this.cachedPartialNotFrozen = (float) clampedP0D;
+                double effectiveAdvTicks = Math.max(0.0, clampedP0D - (double) baseP0);
+                long effectiveAdvNs = Math.round(effectiveAdvTicks * msptNs);
+                this.effectiveMoveClockNs = Math.min(nowSys, baseClockSysNs + effectiveAdvNs);
             }
-            this.cachedPartialIgnoreFreeze = Math.max(0.0f, Math.min(1.0f, baseP1 + extraTicks));
+            this.cachedPartialIgnoreFreeze = (float) Math.max(0.0, Math.min(1.0, (double) baseP1 + extraTicks));
+        }
+
+        long getEffectiveMoveClockNs() {
+            return effectiveMoveClockNs;
         }
 
         @Override
@@ -196,7 +213,13 @@ final class LivePoseSampler {
         Matrix4fc pubViewRot = folded ? liveEffViewRotScratch : scratchCameraState.viewRotationMatrix;
 
         FrameMailbox.LiveCameraPose prevPose = mailbox.getLivePose();
+        long nowSys = System.nanoTime();
+        long pollNs = io.tythee.ReflexClient.getScheduler().getLastInputPollNs();
+        long viewOriginNs = (pollNs > 0L && pollNs <= nowSys) ? pollNs : nowSys;
+        long moveOriginNs = subMsDeltaTracker.getEffectiveMoveClockNs();
         FrameMailbox.LiveCameraPose curPose = mailbox.publishLivePose(
+                viewOriginNs,
+                moveOriginNs,
                 pubX, pubY, pubZ,
                 pos.x, pos.y, pos.z,
                 scratchCameraState.yRot, scratchCameraState.xRot,
