@@ -47,14 +47,19 @@ stonecutter {
         match("26.2", "fabric", "neoforge")
         match("26.3", "fabric", "neoforge")
         match("26.4", "fabric", "neoforge")
-        // NeoForge 自 1.20.2 才存在, 故 1.20.1 及更早只有 fabric 节点
+        // NeoForge 自 1.20.2 才存在; 1.17.1~1.20.1 的现代 Forge 走 ModDevGradle legacyforge (build.modernforge.gradle.kts)
         match("1.20.6", "fabric", "neoforge")
         match("1.20.1", "fabric")
+        version("1.20.1-forge", "1.20.1").buildscript("build.modernforge.gradle.kts")
         match("1.19.4", "fabric")
+        version("1.19.4-forge", "1.19.4").buildscript("build.modernforge.gradle.kts")
+        version("1.19.2-forge", "1.19.2").buildscript("build.modernforge.gradle.kts")
         match("1.18.2", "fabric")
+        version("1.18.2-forge", "1.18.2").buildscript("build.modernforge.gradle.kts")
         match("1.17.1", "fabric")
-        // 1.16.5 及更早: 无 NeoForge, 且客户端跑在 Java 8 上
-        match("1.16.5", "fabric")
+        version("1.17.1-forge", "1.17.1").buildscript("build.modernforge.gradle.kts")
+        // 1.16.5 及更早: 无 NeoForge, 且客户端跑在 Java 8 上; 1.16.5 Forge 同样由 legacy-forge (Unimined) 编译与 remap
+        match("1.16.5", "fabric", "forge")
         match("1.15.2", "fabric")
         match("1.14.4", "fabric")
         // 1.13.2 及更早只有 Forge(MCP 映射)。这个节点只生成源码, 编译/打包在 legacy-forge 子构建里

@@ -1,0 +1,6 @@
+{
+  "pack": {
+    "description": "Reflex AntiLag resources",
+    "pack_format": ${pack_format}
+  }
+}

@@ -2,13 +2,14 @@
 mod.id = "reflex"
 mod.name = "Reflex AntiLag"
 mod.group = "io.tythee"
-mod.version = "2.1.1"
+mod.version = "2.1.2"
 
 deps.fabric_loader = "0.19.3"
 loomx.loom_version = "1.20.1"
 
 
 ["1.21.11"]
+mod.mc_range = "1.21.5-1.21.11"
 mod.mc_releases = ["1.21.5", "1.21.6", "1.21.7", "1.21.8", "1.21.9", "1.21.10", "1.21.11"]
 
 [fabric."1.21.11"]
@@ -25,6 +26,7 @@ deps.cloth_config = "21.11.153"
 
 # 代表 1.21.2 ~ 1.21.4 (Window#updateDisplay 从这一组起收 TracyFrameCapture 形参)
 ["1.21.4"]
+mod.mc_range = "1.21.2-1.21.4"
 mod.mc_releases = ["1.21.2", "1.21.3", "1.21.4"]
 
 [fabric."1.21.4"]
@@ -41,6 +43,7 @@ deps.cloth_config = "17.0.144"
 
 # 代表 1.21 ~ 1.21.1 (GameRenderer#render 已是 DeltaTracker, 但 present 仍是 Window#updateDisplay())
 ["1.21.1"]
+mod.mc_range = "1.21-1.21.1"
 mod.mc_releases = ["1.21", "1.21.1"]
 
 [fabric."1.21.1"]
@@ -57,6 +60,7 @@ deps.cloth_config = "15.0.140"
 
 # 代表 1.20.5 ~ 1.20.6 (DeltaTracker / TracyFrameCapture 分界线之后)
 ["1.20.6"]
+mod.mc_range = "1.20.5-1.20.6"
 mod.mc_releases = ["1.20.5", "1.20.6"]
 
 [fabric."1.20.6"]
@@ -71,8 +75,9 @@ deps.neo_loader = "20.6.144"
 deps.cloth_config = "14.0.139"
 
 
-# 代表 1.20 ~ 1.20.4 (pre-DeltaTracker; NeoForge 尚不存在, 只有 fabric)
+# 代表 1.20 ~ 1.20.4 (Fabric) 与 1.20 ~ 1.20.1 (Forge, 46.x~47.x)
 ["1.20.1"]
+mod.mc_range = "1.20-1.20.4"
 mod.mc_releases = ["1.20", "1.20.1", "1.20.2", "1.20.3", "1.20.4"]
 
 [fabric."1.20.1"]
@@ -81,9 +86,18 @@ deps.fabric_api = "0.92.12+1.20.1"
 deps.cloth_config = "11.1.136"
 deps.modmenu = "7.2.2"
 
+[forge."1.20.1"]
+mod.mc_range = "1.20-1.20.1"
+mod.mc_compat = "[1.20,1.20.2)"
+deps.forge = "47.4.32"
+deps.forge_loader_range = "[46,)"
+deps.forge_range = "[46,)"
+deps.cloth_config = "11.1.136"
 
-# 代表 1.19 ~ 1.19.4
+
+# 代表 1.19 ~ 1.19.4 (Fabric) 与 1.19.3 ~ 1.19.4 (Forge, 44.x~45.x)
 ["1.19.4"]
+mod.mc_range = "1.19-1.19.4"
 mod.mc_releases = ["1.19", "1.19.1", "1.19.2", "1.19.3", "1.19.4"]
 
 [fabric."1.19.4"]
@@ -92,9 +106,31 @@ deps.fabric_api = "0.87.2+1.19.4"
 deps.cloth_config = "10.1.135"
 deps.modmenu = "6.3.1"
 
+[forge."1.19.4"]
+mod.mc_range = "1.19.4"
+mod.mc_compat = "[1.19.4,1.19.5)"
+deps.forge = "45.4.0"
+deps.forge_loader_range = "[45,)"
+deps.forge_range = "[45,)"
+deps.cloth_config = "10.1.135"
+
+
+# 代表 1.19 ~ 1.19.2 (Forge 主力版本, 41.1+~43.x)
+["1.19.2"]
+mod.mc_range = "1.19-1.19.2"
+mod.mc_releases = ["1.19", "1.19.1", "1.19.2"]
+
+[forge."1.19.2"]
+mod.mc_compat = "[1.19,1.19.3)"
+deps.forge = "43.5.0"
+deps.forge_loader_range = "[41,)"
+deps.forge_range = "[41.1,)"
+deps.cloth_config = "8.3.134"
+
 
 # 代表 1.18 ~ 1.18.2
 ["1.18.2"]
+mod.mc_range = "1.18-1.18.2"
 mod.mc_releases = ["1.18", "1.18.1", "1.18.2"]
 
 [fabric."1.18.2"]
@@ -103,9 +139,17 @@ deps.fabric_api = "0.77.0+1.18.2"
 deps.cloth_config = "6.5.102"
 deps.modmenu = "3.2.5"
 
+[forge."1.18.2"]
+mod.mc_compat = "[1.18,1.18.3)"
+deps.forge = "40.3.0"
+deps.forge_loader_range = "[38,)"
+deps.forge_range = "[38,)"
+deps.cloth_config = "6.5.102"
 
-# 代表 1.17 ~ 1.17.1
+
+# 代表 1.17 ~ 1.17.1 (Forge 仅发布 1.17.1)
 ["1.17.1"]
+mod.mc_range = "1.17-1.17.1"
 mod.mc_releases = ["1.17", "1.17.1"]
 
 [fabric."1.17.1"]
@@ -114,9 +158,18 @@ deps.fabric_api = "0.46.1+1.17"
 deps.cloth_config = "5.3.63"
 deps.modmenu = "2.0.17"
 
+[forge."1.17.1"]
+mod.mc_range = "1.17.1"
+mod.mc_compat = "[1.17.1,1.17.2)"
+deps.forge = "37.1.1"
+deps.forge_loader_range = "[37,)"
+deps.forge_range = "[37,)"
+deps.cloth_config = "5.3.63"
+
 
 # 代表 1.16 ~ 1.16.5 (Cloth Config 4.x, 标题/提示收 Component; 客户端 Java 8)
 ["1.16.5"]
+mod.mc_range = "1.16-1.16.5"
 mod.mc_releases = ["1.16", "1.16.1", "1.16.2", "1.16.3", "1.16.4", "1.16.5"]
 
 [fabric."1.16.5"]
@@ -125,9 +178,18 @@ deps.fabric_api = "0.42.0+1.16"
 deps.cloth_config = "4.17.101"
 deps.modmenu = "1.16.23"
 
+[forge."1.16.5"]
+mod.mc_range = "1.16.4-1.16.5"
+mod.mc_compat = "[1.16.4,1.16.6)"
+deps.forge = "36.2.42"
+deps.forge_loader_range = "[35,)"
+deps.forge_range = "[35,)"
+deps.cloth_config = "4.17.101"
+
 
 # 代表 1.15 ~ 1.15.2 (Cloth Config 2.x = maven 坐标 config-2, 标题/提示仍是 String)
 ["1.15.2"]
+mod.mc_range = "1.15-1.15.2"
 mod.mc_releases = ["1.15", "1.15.1", "1.15.2"]
 
 [fabric."1.15.2"]
@@ -140,6 +202,7 @@ deps.modmenu = "1.10.7"
 
 # 代表 1.14 ~ 1.14.4 (同上; 且 Minecraft 还没有 getWindow())
 ["1.14.4"]
+mod.mc_range = "1.14-1.14.4"
 mod.mc_releases = ["1.14", "1.14.1", "1.14.2", "1.14.3", "1.14.4"]
 
 [fabric."1.14.4"]
@@ -152,6 +215,7 @@ deps.cloth_config_artifact = "config-2"
 
 # 代表 1.12 ~ 1.12.2 —— 只有 Forge, MCP 映射 + LWJGL2 + Java 8 (由 Unimined 承接)
 ["1.12.2"]
+mod.mc_range = "1.12-1.12.2"
 mod.mc_releases = ["1.12", "1.12.1", "1.12.2"]
 
 [forge."1.12.2"]
@@ -162,6 +226,7 @@ deps.mcp = "39-1.12"
 
 # 代表 1.10 ~ 1.10.2 (同一小版本线; 1.9.x 结构不同, 需要时单独建代表版本)
 ["1.10.2"]
+mod.mc_range = "1.10-1.10.2"
 mod.mc_releases = ["1.10", "1.10.1", "1.10.2"]
 
 [forge."1.10.2"]
@@ -172,6 +237,7 @@ deps.mcp = "29-1.10.2"
 
 # 代表 1.8 ~ 1.8.9 (帧循环结构比 1.10+ 更老)
 ["1.8.9"]
+mod.mc_range = "1.8-1.8.9"
 mod.mc_releases = ["1.8", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9"]
 
 [forge."1.8.9"]
@@ -182,6 +248,7 @@ deps.mcp = "22-1.8.9"
 
 # 代表 1.7.10 (最老的一代: 帧循环在 Minecraft#run() 里, F3 也不是 GuiOverlayDebug)
 ["1.7.10"]
+mod.mc_range = "1.7.10"
 mod.mc_releases = ["1.7.10"]
 
 [forge."1.7.10"]
@@ -195,6 +262,7 @@ deps.mcp = "12-1.7.10"
 
 # 代表 1.9 ~ 1.9.4
 ["1.9.4"]
+mod.mc_range = "1.9-1.9.4"
 mod.mc_releases = ["1.9", "1.9.1", "1.9.2", "1.9.3", "1.9.4"]
 
 [forge."1.9.4"]
@@ -205,6 +273,7 @@ deps.mcp = "26-1.9.4"
 
 # 代表 1.11 ~ 1.11.2 (1.11 对应的 MCP 通道名是 32-1.11)
 ["1.11.2"]
+mod.mc_range = "1.11-1.11.2"
 mod.mc_releases = ["1.11", "1.11.1", "1.11.2"]
 
 [forge."1.11.2"]
@@ -214,6 +283,7 @@ deps.mcp = "32-1.11"
 
 
 ["26.1.2"]
+mod.mc_range = "26.1-26.1.2"
 mod.mc_releases = ["26.1", "26.1.1", "26.1.2"]
 
 [fabric."26.1.2"]

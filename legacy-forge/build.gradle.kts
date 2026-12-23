@@ -36,8 +36,15 @@ val modVersion: String = tomlLines
 val forgeVersion: String = tomlValue("forge.\"$mc\"", "deps.forge")
     ?: error("stonecutter.properties.toml 里缺少 [forge.\"$mc\"] deps.forge")
 
-val mcpChannel: String = tomlValue("forge.\"$mc\"", "deps.mcp")
-    ?: error("stonecutter.properties.toml 里缺少 [forge.\"$mc\"] deps.mcp")
+val mcRange: String = tomlValue("forge.\"$mc\"", "mod.mc_range")
+    ?: tomlValue("\"$mc\"", "mod.mc_range")
+    ?: mc
+
+val isModern116 = (mc == "1.16.5")
+val mcpChannel: String? = tomlValue("forge.\"$mc\"", "deps.mcp")
+if (!isModern116) {
+    require(mcpChannel != null) { "stonecutter.properties.toml 里缺少 [forge.\"$mc\"] deps.mcp" }
+}
 
 /** 由主构建的 :<mc>-forge:stonecutterGenerate 产出(条件块已按该版本解析完毕)。 */
 val generatedMain = rootProject.file("../versions/$mc-forge/build/generated/stonecutter/main")
@@ -47,22 +54,26 @@ require(generatedMain.isDirectory) {
         "请先运行主构建的 ./gradlew :$mc-forge:stonecutterGenerate (或 buildAll)。"
 }
 
-version = "$modVersion+$mc"
+version = "$modVersion+$mcRange"
 base.archivesName = "reflex-forge"
 
 repositories {
     maven("https://maven.wagyourtail.xyz/releases")
     maven("https://maven.minecraftforge.net/")
+    maven("https://maven.shedaniel.me/") { name = "Shedaniel" }
     mavenCentral()
 }
 
 unimined.minecraft {
     version(mc)
 
-    // 这些版本没有 Mojang 官方映射(1.14.4 才有), 走 MCP: searge 名 + mcp 名两层
     mappings {
         searge()
-        mcp("stable", mcpChannel)
+        if (isModern116) {
+            mojmap()
+        } else {
+            mcp("stable", mcpChannel!!)
+        }
     }
 
     minecraftForge {
@@ -73,8 +84,14 @@ unimined.minecraft {
 }
 
 dependencies {
-    // 这些老 Forge 不自带 Mixin; 生产环境还需要 MixinBootstrap 引导(见 mcmod.info 声明)
-    implementation("org.spongepowered:mixin:0.8.5") { isTransitive = false }
+    if (isModern116) {
+        val clothVersion = tomlValue("forge.\"$mc\"", "deps.cloth_config")
+            ?: error("stonecutter.properties.toml 里缺少 [forge.\"$mc\"] deps.cloth_config")
+        "modImplementation"("me.shedaniel.cloth:cloth-config-forge:$clothVersion")
+    } else {
+        // 这些老 Forge 不自带 Mixin; 生产环境还需要 MixinBootstrap 引导(见 mcmod.info 声明)
+        implementation("org.spongepowered:mixin:0.8.5") { isTransitive = false }
+    }
 }
 
 /** 1.7.10 的 FML 包名/F3 结构都与 1.8.9+ 不同, 因此入口与 mixin 各有一套实现, 按版本二选一。 */
@@ -82,26 +99,31 @@ val is1710 = (mc == "1.7.10")
 
 sourceSets {
     main {
-        java.srcDirs(
-            generatedMain.resolve("java"),
-            rootProject.file("../src/legacy/java")
-        )
-        resources.srcDirs(generatedMain.resolve("resources"))
-
-        // 1.14+ 的两份 mixin 实现与 Cloth Config 配置界面在这些版本上不成立,
-        // 分别由 src/legacy 的 *Legacy 实现与 config/reflex.json 取代。
-        java.exclude("io/tythee/mixin/MinecraftClientMixin.java")
-        java.exclude("io/tythee/mixin/DebugOverlayMixin.java")
-        java.exclude("io/tythee/config/ConfigScreen.java")
-
-        if (is1710) {
-            java.exclude("io/tythee/forge/ReflexClientForge.java")
-            java.exclude("io/tythee/mixin/DebugOverlayMixinLegacy.java")
-            // 1.8.9+ 的帧实现(渲染点带 long、呈递走 updateDisplay())在 1.7.10 上不成立
-            java.exclude("io/tythee/mixin/MinecraftClientMixinLegacy.java")
+        if (isModern116) {
+            java.srcDirs(generatedMain.resolve("java"))
+            resources.srcDirs(generatedMain.resolve("resources"))
         } else {
-            java.exclude("io/tythee/forge/ReflexClientForge1710.java")
-            java.exclude("io/tythee/mixin/MinecraftClientMixinLegacy1710.java")
+            java.srcDirs(
+                generatedMain.resolve("java"),
+                rootProject.file("../src/legacy/java")
+            )
+            resources.srcDirs(generatedMain.resolve("resources"))
+
+            // 1.14+ 的两份 mixin 实现与 Cloth Config 配置界面在这些版本上不成立,
+            // 分别由 src/legacy 的 *Legacy 实现与 config/reflex.json 取代。
+            java.exclude("io/tythee/mixin/MinecraftClientMixin.java")
+            java.exclude("io/tythee/mixin/DebugOverlayMixin.java")
+            java.exclude("io/tythee/config/ConfigScreen.java")
+
+            if (is1710) {
+                java.exclude("io/tythee/forge/ReflexClientForge.java")
+                java.exclude("io/tythee/mixin/DebugOverlayMixinLegacy.java")
+                // 1.8.9+ 的帧实现(渲染点带 long、呈递走 updateDisplay())在 1.7.10 上不成立
+                java.exclude("io/tythee/mixin/MinecraftClientMixinLegacy.java")
+            } else {
+                java.exclude("io/tythee/forge/ReflexClientForge1710.java")
+                java.exclude("io/tythee/mixin/MinecraftClientMixinLegacy1710.java")
+            }
         }
     }
 }
@@ -121,32 +143,57 @@ tasks.withType<JavaCompile>().configureEach {
 
 tasks {
     processResources {
-        val props = mapOf(
-            "id" to "reflex",
-            "name" to "Reflex AntiLag",
-            "version" to modVersion,
-            "mcversion" to mc
-        )
-
         inputs.property("version", modVersion)
         inputs.property("mc", mc)
 
-        filesMatching("mcmod.info") { expand(props) }
-        filesMatching("*.mixins.json") {
-            expand(
-                mapOf(
-                    "java" to "JAVA_8",
-                    "mixins_client" to if (is1710) {
-                        """["MinecraftClientMixinLegacy1710"]"""
-                    } else {
-                        """["MinecraftClientMixinLegacy","DebugOverlayMixinLegacy"]"""
-                    }
-                )
+        if (isModern116) {
+            val props = mapOf(
+                "id" to "reflex",
+                "name" to "Reflex AntiLag",
+                "version" to modVersion,
+                "minecraft" to (tomlValue("forge.\"$mc\"", "mod.mc_compat") ?: "[1.16.4,1.16.6)"),
+                "loader_range" to (tomlValue("forge.\"$mc\"", "deps.forge_loader_range") ?: "[35,)"),
+                "forge_range" to (tomlValue("forge.\"$mc\"", "deps.forge_range") ?: "[35,)")
             )
+            inputs.properties(props)
+            filesMatching("META-INF/mods.toml") { expand(props) }
+            filesMatching("pack.mcmeta") { expand(mapOf("pack_format" to "6")) }
+            filesMatching("*.mixins.json") {
+                expand(
+                    mapOf(
+                        "java" to "JAVA_8",
+                        "mixins_client" to """["MinecraftClientMixin","DebugOverlayMixin"]"""
+                    )
+                )
+            }
+            exclude("fabric.mod.json")
+            exclude("META-INF/neoforge.mods.toml")
+            exclude("mcmod.info")
+        } else {
+            val props = mapOf(
+                "id" to "reflex",
+                "name" to "Reflex AntiLag",
+                "version" to modVersion,
+                "mcversion" to mc
+            )
+            filesMatching("mcmod.info") { expand(props) }
+            filesMatching("*.mixins.json") {
+                expand(
+                    mapOf(
+                        "java" to "JAVA_8",
+                        "mixins_client" to if (is1710) {
+                            """["MinecraftClientMixinLegacy1710"]"""
+                        } else {
+                            """["MinecraftClientMixinLegacy","DebugOverlayMixinLegacy"]"""
+                        }
+                    )
+                )
+            }
+            exclude("fabric.mod.json")
+            exclude("META-INF/neoforge.mods.toml")
+            exclude("META-INF/mods.toml")
+            exclude("pack.mcmeta")
         }
-
-        exclude("fabric.mod.json")
-        exclude("META-INF/neoforge.mods.toml")
     }
 
     register<Copy>("buildAndCollect") {
@@ -156,9 +203,10 @@ tasks {
         dependsOn("build")
         inputs.property("version", modVersion)
         inputs.property("mc", mc)
+        inputs.property("mcRange", mcRange)
         // Unimined 产物: <name>-<version>-dev.jar(开发名空间) 与 <name>-<version>.jar(已 remap 到 SRG)
         from(layout.buildDirectory.dir("libs")) {
-            include("reflex-forge-$modVersion+$mc.jar")
+            include("reflex-forge-$modVersion+$mcRange.jar")
             exclude("*-dev.jar", "*-sources.jar")
         }
         into(rootProject.file("../build/libs/$modVersion"))

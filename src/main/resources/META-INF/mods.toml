@@ -1,0 +1,36 @@
+modLoader = "javafml"
+loaderVersion = "${loader_range}"
+issueTrackerURL = "https://github.com/Tythee/Minecraft-Reflex/issues"
+license = "All rights reserved"
+
+[[mods]]
+modId = "${id}"
+version = "${version}"
+displayName = "${name}"
+authors = "Tythee"
+credits = "OrzMiku"
+description = '''
+Low-latency frame pacing for Minecraft: vendor-neutral Just-in-Time rendering scheduler for any GPU.
+'''
+logoFile = "assets/reflex/icon.png"
+
+[[dependencies.${id}]]
+modId = "forge"
+mandatory = true
+versionRange = "${forge_range}"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.${id}]]
+modId = "minecraft"
+mandatory = true
+versionRange = "${minecraft}"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.${id}]]
+modId = "cloth_config"
+mandatory = true
+versionRange = "[1,)"
+ordering = "BEFORE"
+side = "CLIENT"

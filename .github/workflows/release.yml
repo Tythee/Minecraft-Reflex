@@ -58,10 +58,11 @@ jobs:
       - name: Build with Gradle
         run: ./gradlew buildAll --no-daemon --console=plain
 
-      # 1.12.2 / 1.10.2(Forge) 走独立子构建: Unimined 与 Loom 的 tiny-remapper 版本互斥,
+      # 1.16.5 与 1.12.2 及更早 Forge 走独立子构建: Unimined 与 Loom 的 tiny-remapper 版本互斥,
       # 不能共处一个插件类路径。它们消费上一步生成的 Stonecutter 产物, 并把 jar 复制进 build/libs/<version>/。
       - name: Build legacy Forge targets (legacy sub-build)
         run: |
+          ./gradlew -p legacy-forge buildAndCollect "-Pmc=1.16.5" --no-daemon --console=plain
           ./gradlew -p legacy-forge buildAndCollect "-Pmc=1.12.2" --no-daemon --console=plain
           ./gradlew -p legacy-forge buildAndCollect "-Pmc=1.10.2" --no-daemon --console=plain
           ./gradlew -p legacy-forge buildAndCollect "-Pmc=1.8.9" --no-daemon --console=plain
@@ -140,6 +141,7 @@ jobs:
           - loader: "fabric"
             loader_name: "Fabric"
             target: "1.21.11"
+            jar_range: "1.21.5-1.21.11"
             display_version: "1.21.5 - 1.21.11"
             game_versions: |
               1.21.5
@@ -152,6 +154,7 @@ jobs:
           - loader: "neoforge"
             loader_name: "NeoForge"
             target: "1.21.11"
+            jar_range: "1.21.5-1.21.11"
             display_version: "1.21.5 - 1.21.11"
             game_versions: |
               1.21.5
@@ -164,6 +167,7 @@ jobs:
           - loader: "fabric"
             loader_name: "Fabric"
             target: "26.1.2"
+            jar_range: "26.1-26.1.2"
             display_version: "26.1 - 26.1.2"
             game_versions: |
               26.1
@@ -172,6 +176,7 @@ jobs:
           - loader: "neoforge"
             loader_name: "NeoForge"
             target: "26.1.2"
+            jar_range: "26.1-26.1.2"
             display_version: "26.1 - 26.1.2"
             game_versions: |
               26.1
@@ -180,36 +185,42 @@ jobs:
           - loader: "fabric"
             loader_name: "Fabric"
             target: "26.2"
+            jar_range: "26.2"
             display_version: "26.2"
             game_versions: |
               26.2
           - loader: "neoforge"
             loader_name: "NeoForge"
             target: "26.2"
+            jar_range: "26.2"
             display_version: "26.2"
             game_versions: |
               26.2
           - loader: "fabric"
             loader_name: "Fabric"
             target: "26.3"
+            jar_range: "26.3"
             display_version: "26.3"
             game_versions: |
               26.3
           - loader: "neoforge"
             loader_name: "NeoForge"
             target: "26.3"
+            jar_range: "26.3"
             display_version: "26.3"
             game_versions: |
               26.3
           - loader: "fabric"
             loader_name: "Fabric"
             target: "26.4"
+            jar_range: "26.4"
             display_version: "26.4+"
             game_versions: |
               26.4
           - loader: "neoforge"
             loader_name: "NeoForge"
             target: "26.4"
+            jar_range: "26.4"
             display_version: "26.4+"
             game_versions: |
               26.4
@@ -218,6 +229,7 @@ jobs:
           - loader: "fabric"
             loader_name: "Fabric"
             target: "1.21.4"
+            jar_range: "1.21.2-1.21.4"
             display_version: "1.21.2 - 1.21.4"
             game_versions: |
               1.21.2
@@ -226,6 +238,7 @@ jobs:
           - loader: "neoforge"
             loader_name: "NeoForge"
             target: "1.21.4"
+            jar_range: "1.21.2-1.21.4"
             display_version: "1.21.2 - 1.21.4"
             game_versions: |
               1.21.2
@@ -234,6 +247,7 @@ jobs:
           - loader: "fabric"
             loader_name: "Fabric"
             target: "1.21.1"
+            jar_range: "1.21-1.21.1"
             display_version: "1.21 - 1.21.1"
             game_versions: |
               1.21
@@ -241,6 +255,7 @@ jobs:
           - loader: "neoforge"
             loader_name: "NeoForge"
             target: "1.21.1"
+            jar_range: "1.21-1.21.1"
             display_version: "1.21 - 1.21.1"
             game_versions: |
               1.21
@@ -248,6 +263,7 @@ jobs:
           - loader: "fabric"
             loader_name: "Fabric"
             target: "1.20.6"
+            jar_range: "1.20.5-1.20.6"
             display_version: "1.20.5 - 1.20.6"
             game_versions: |
               1.20.5
@@ -255,6 +271,7 @@ jobs:
           - loader: "neoforge"
             loader_name: "NeoForge"
             target: "1.20.6"
+            jar_range: "1.20.5-1.20.6"
             display_version: "1.20.5 - 1.20.6"
             game_versions: |
               1.20.5
@@ -262,6 +279,7 @@ jobs:
           - loader: "fabric"
             loader_name: "Fabric"
             target: "1.20.1"
+            jar_range: "1.20-1.20.4"
             display_version: "1.20 - 1.20.4"
             game_versions: |
               1.20
@@ -269,9 +287,18 @@ jobs:
               1.20.2
               1.20.3
               1.20.4
+          - loader: "forge"
+            loader_name: "Forge"
+            target: "1.20.1"
+            jar_range: "1.20-1.20.1"
+            display_version: "1.20 - 1.20.1"
+            game_versions: |
+              1.20
+              1.20.1
           - loader: "fabric"
             loader_name: "Fabric"
             target: "1.19.4"
+            jar_range: "1.19-1.19.4"
             display_version: "1.19 - 1.19.4"
             game_versions: |
               1.19
@@ -279,9 +306,35 @@ jobs:
               1.19.2
               1.19.3
               1.19.4
+          - loader: "forge"
+            loader_name: "Forge"
+            target: "1.19.4"
+            jar_range: "1.19.4"
+            display_version: "1.19.4"
+            game_versions: |
+              1.19.4
+          - loader: "forge"
+            loader_name: "Forge"
+            target: "1.19.2"
+            jar_range: "1.19-1.19.2"
+            display_version: "1.19 - 1.19.2"
+            game_versions: |
+              1.19
+              1.19.1
+              1.19.2
           - loader: "fabric"
             loader_name: "Fabric"
             target: "1.18.2"
+            jar_range: "1.18-1.18.2"
+            display_version: "1.18 - 1.18.2"
+            game_versions: |
+              1.18
+              1.18.1
+              1.18.2
+          - loader: "forge"
+            loader_name: "Forge"
+            target: "1.18.2"
+            jar_range: "1.18-1.18.2"
             display_version: "1.18 - 1.18.2"
             game_versions: |
               1.18
@@ -290,15 +343,24 @@ jobs:
           - loader: "fabric"
             loader_name: "Fabric"
             target: "1.17.1"
+            jar_range: "1.17-1.17.1"
             display_version: "1.17 - 1.17.1"
             game_versions: |
               1.17
               1.17.1
-          # 1.16.5 及更早: 只有 fabric, 且客户端跑在 Java 8 上
-          # (1.14.4 那一版没有 ModMenu 集成: 当年的坐标 io.github.prospector 已不可达, 配置改 config/reflex.json)
+          - loader: "forge"
+            loader_name: "Forge"
+            target: "1.17.1"
+            jar_range: "1.17.1"
+            display_version: "1.17.1"
+            game_versions: |
+              1.17.1
+          # 1.16.5 及更早: 客户端跑在 Java 8 上; 1.16.5 Forge 走 legacy-forge (Unimined + mojmap)
+          # (1.14.4 Fabric 没有 ModMenu 集成: 当年的坐标 io.github.prospector 已不可达, 配置改 config/reflex.json)
           - loader: "fabric"
             loader_name: "Fabric"
             target: "1.16.5"
+            jar_range: "1.16-1.16.5"
             display_version: "1.16 - 1.16.5"
             game_versions: |
               1.16
@@ -307,9 +369,18 @@ jobs:
               1.16.3
               1.16.4
               1.16.5
+          - loader: "forge"
+            loader_name: "Forge"
+            target: "1.16.5"
+            jar_range: "1.16.4-1.16.5"
+            display_version: "1.16.4 - 1.16.5"
+            game_versions: |
+              1.16.4
+              1.16.5
           - loader: "fabric"
             loader_name: "Fabric"
             target: "1.15.2"
+            jar_range: "1.15-1.15.2"
             display_version: "1.15 - 1.15.2"
             game_versions: |
               1.15
@@ -318,6 +389,7 @@ jobs:
           - loader: "fabric"
             loader_name: "Fabric"
             target: "1.14.4"
+            jar_range: "1.14-1.14.4"
             display_version: "1.14 - 1.14.4"
             game_versions: |
               1.14
@@ -332,6 +404,7 @@ jobs:
           - loader: "forge"
             loader_name: "Forge"
             target: "1.12.2"
+            jar_range: "1.12-1.12.2"
             display_version: "1.12 - 1.12.2"
             game_versions: |
               1.12
@@ -340,6 +413,7 @@ jobs:
           - loader: "forge"
             loader_name: "Forge"
             target: "1.10.2"
+            jar_range: "1.10-1.10.2"
             display_version: "1.10 - 1.10.2"
             game_versions: |
               1.10
@@ -348,6 +422,7 @@ jobs:
           - loader: "forge"
             loader_name: "Forge"
             target: "1.8.9"
+            jar_range: "1.8-1.8.9"
             display_version: "1.8 - 1.8.9"
             game_versions: |
               1.8
@@ -363,12 +438,14 @@ jobs:
           - loader: "forge"
             loader_name: "Forge"
             target: "1.7.10"
+            jar_range: "1.7.10"
             display_version: "1.7.10"
             game_versions: |
               1.7.10
           - loader: "forge"
             loader_name: "Forge"
             target: "1.9.4"
+            jar_range: "1.9-1.9.4"
             display_version: "1.9 - 1.9.4"
             game_versions: |
               1.9
@@ -379,6 +456,7 @@ jobs:
           - loader: "forge"
             loader_name: "Forge"
             target: "1.11.2"
+            jar_range: "1.11-1.11.2"
             display_version: "1.11 - 1.11.2"
             game_versions: |
               1.11
@@ -433,7 +511,7 @@ jobs:
 
           # Target Files & Loaders
           files: |
-            build/libs/${{ needs.build.outputs.version }}/reflex-${{ matrix.loader }}-*+${{ matrix.target }}.jar
+            build/libs/${{ needs.build.outputs.version }}/reflex-${{ matrix.loader }}-${{ needs.build.outputs.version }}+${{ matrix.jar_range }}.jar
             !build/libs/**/*-sources.jar
 
           name: "Reflex ${{ needs.build.outputs.version }} [${{ matrix.loader_name }} ${{ matrix.display_version }}]"

@@ -42,6 +42,8 @@ stonecutter parameters {
         put("gte_1_15", current.parsed >= "1.15")
         // 1.19 起才有 Component.literal (更早是 TextComponent)
         put("lt_1_19", current.parsed < "1.19")
+        // 1.18 起 Forge 迁出 fmllegacy/fmlclient 包 (NetworkConstants & client.ConfigGuiHandler)
+        put("gte_1_18", current.parsed >= "1.18")
         // 1.19 起 Component 才有 getString() (取本地化后的纯文本; 更早走 TranslatableComponent/I18n)
         put("gte_1_19", current.parsed >= "1.19")
     }
@@ -107,7 +109,7 @@ tasks.register("buildAll") {
 }
 
 // Builds only the given loader's versions
-for (branch in setOf("fabric", "neoforge")) {
+for (branch in setOf("fabric", "neoforge", "forge")) {
     val name = branch.replaceFirstChar { it.uppercase() }
     tasks.register("buildAll$name") {
         group = "project"

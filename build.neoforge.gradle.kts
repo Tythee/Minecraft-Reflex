@@ -4,7 +4,8 @@ plugins {
     id("tools-regression")
 }
 
-version = "${property("mod.version")}+${sc.current.version}"
+val mcRange: String = (findProperty("mod.mc_range") as String?) ?: sc.current.version
+version = "${property("mod.version")}+$mcRange"
 base.archivesName = "${property("mod.id") as String}-neoforge"
 
 val requiredJava = when {
@@ -121,9 +122,11 @@ tasks {
             )
         }
 
-        // mcmod.info 是 Forge 1.12.2 及更早的元数据, 其它 loader 不能带
-        // (否则会被原样打进 jar, 留下未展开的 ${version} 字面量)
+        // 其它 loader 的元数据与 Forge pack.mcmeta 模板不能带入 NeoForge jar
+        // (否则会被原样打进 jar, 留下未展开的 ${version}/${pack_format} 字面量)
         exclude("fabric.mod.json")
+        exclude("META-INF/mods.toml")
+        exclude("pack.mcmeta")
         exclude("mcmod.info")
     }
 

@@ -9,7 +9,7 @@
 [![CurseForge Downloads](https://img.shields.io/curseforge/dt/reflex-antilag?logo=curseforge&label=CurseForge&color=F16436)](https://www.curseforge.com/minecraft/mc-mods/reflex-antilag)
 [![GitHub Stars](https://img.shields.io/github/stars/Tythee/Minecraft-Reflex?logo=github&label=Stars&color=181717)](https://github.com/Tythee/Minecraft-Reflex)
 
-*Client-Only • Fabric, NeoForge & Legacy Forge (1.7.10 – 26.4) • NVIDIA / AMD / Intel • OpenGL & Vulkan*
+*Client-Only • Fabric, NeoForge & Forge (1.7.10 – 26.4) • NVIDIA / AMD / Intel • OpenGL & Vulkan*
 
 </div>
 
@@ -52,7 +52,7 @@ When your GPU is the bottleneck (heavy shaders, high render distance), vanilla M
 **Supported Versions / 支持版本:**
 - **Fabric**: `1.14 – 1.21.11`, `26.1 – 26.4`
 - **NeoForge**: `1.20.5 – 1.21.11`, `26.1 – 26.4`
-- **Forge**: `1.7.10`, `1.8 – 1.12.2` *(requires MixinBootstrap)*
+- **Forge**: `1.16.4 – 1.20.1` (`1.20.1`, `1.19.4`, `1.19 – 1.19.2`, `1.18 – 1.18.2`, `1.17.1`, `1.16.4 – 1.16.5`), plus Legacy Forge `1.7.10`, `1.8 – 1.12.2` *(1.7.10–1.12.2 require MixinBootstrap)*
 
 ---
 
