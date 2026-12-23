@@ -697,6 +697,23 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
             int presentResult,
             VkPresentInfoKHR presentInfo,
             long savedPNext) {
+        afterAsyncQueuePresent(
+                frameId, swapchain, presentId, observeScanoutWait, knownGpuDoneNs,
+                0L, 0L, 0L, presentResult, presentInfo, savedPNext);
+    }
+
+    public void afterAsyncQueuePresent(
+            long frameId,
+            long swapchain,
+            long presentId,
+            boolean observeScanoutWait,
+            long knownGpuDoneNs,
+            long targetVBlankNs,
+            long expectedStepNs,
+            long vblankPeriodNs,
+            int presentResult,
+            VkPresentInfoKHR presentInfo,
+            long savedPNext) {
         NativeLatencyBackend b = this.backend;
         if (presentInfo != null) {
             presentInfo.pNext(savedPNext);
@@ -716,7 +733,8 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
                 && (presentResult == VK10.VK_SUCCESS || presentResult == KHRSwapchain.VK_SUBOPTIMAL_KHR)) {
             this.lastSubmittedPresentId = Math.max(this.lastSubmittedPresentId, presentId);
             this.presentWaitObserver.recordPresented(
-                    swapchain, presentId, 0L, knownGpuDoneNs);
+                    swapchain, presentId, 0L, knownGpuDoneNs,
+                    targetVBlankNs, expectedStepNs, vblankPeriodNs);
         } else if (!observeScanoutWait
                 || presentResult == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR
                 || presentResult == KHRSurface.VK_ERROR_SURFACE_LOST_KHR) {

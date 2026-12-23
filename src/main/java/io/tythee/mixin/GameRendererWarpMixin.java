@@ -159,9 +159,11 @@ public abstract class GameRendererWarpMixin implements GameRendererWarpAccess {
         this.reflex$savedNominalHudFov = Float.NaN;
         CameraRenderState camState = this.gameRenderState.levelRenderState.cameraRenderState;
         if (camState == null) {
+            FrameWarpController.INSTANCE.endLevelRenderHandProjection();
             return;
         }
         boolean hasPostEffects = this.appliedPostEffects != null && !this.appliedPostEffects.isEmpty();
+        FrameWarpController.INSTANCE.beginLevelRenderHandProjection(hasPostEffects);
         float adjusted = FrameWarpController.INSTANCE.resolveHandHudFovForLevelRender(camState.hudFov, hasPostEffects);
         if (adjusted != camState.hudFov) {
             this.reflex$savedNominalHudFov = camState.hudFov;
@@ -171,6 +173,7 @@ public abstract class GameRendererWarpMixin implements GameRendererWarpAccess {
 
     @Inject(method = "renderLevel", at = @At("RETURN"))
     private void reflex$afterRenderLevelReturn(CallbackInfo ci) {
+        FrameWarpController.INSTANCE.endLevelRenderHandProjection();
         if (Float.isFinite(this.reflex$savedNominalHudFov)) {
             CameraRenderState camState = this.gameRenderState.levelRenderState.cameraRenderState;
             if (camState != null) {

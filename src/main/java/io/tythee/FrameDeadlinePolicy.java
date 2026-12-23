@@ -335,7 +335,7 @@ public final class FrameDeadlinePolicy {
             int stepDiv = computeConsumerStepDivisor(effectiveCapHz, consumerSignal.periodNs);
             if (stepDiv >= 1) {
                 long stepPeriodNs = consumerSignal.periodNs * stepDiv;
-                if (VBlankPacer.canSustainRefreshRate(estLeadNs, estGpuNs, stepPeriodNs)) {
+                if (DeadlinePacer.canSustainRefreshRate(estLeadNs, estGpuNs, stepPeriodNs)) {
                     out.mode = DeadlineMode.ALIGN_CONSUMER;
                     out.deadlineAnchorNs = consumerSignal.anchorNs;
                     out.baseLatticePeriodNs = consumerSignal.periodNs;

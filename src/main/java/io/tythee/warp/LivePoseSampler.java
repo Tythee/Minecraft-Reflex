@@ -36,13 +36,21 @@ final class LivePoseSampler {
         private float cachedPartialNotFrozen;
         private float cachedPartialIgnoreFreeze;
         private long effectiveMoveClockNs;
+        private long tickBoundaryGameSysNs;
+        private long sampleSysNs;
+        private double cachedMsptNs;
+        private boolean cachedClockAdvancing;
 
         void prepare(Minecraft mc) {
             long nowSys = System.nanoTime();
             long nowUtil = Util.getNanos();
             DeltaTracker base = (mc != null) ? mc.getDeltaTracker() : null;
             this.delegate = base;
+            this.sampleSysNs = nowSys;
             this.effectiveMoveClockNs = nowSys;
+            this.tickBoundaryGameSysNs = 0L;
+            this.cachedMsptNs = 0.0;
+            this.cachedClockAdvancing = false;
             if (base == null) {
                 this.cachedPartialNotFrozen = 0.0f;
                 this.cachedPartialIgnoreFreeze = 0.0f;
@@ -67,6 +75,10 @@ final class LivePoseSampler {
                 return;
             }
             double msptNs = (double) mspt * 1_000_000.0;
+            this.cachedMsptNs = msptNs;
+            this.cachedClockAdvancing = true;
+            double clampedBaseP0 = Math.max(0.0, Math.min(1.0, (double) baseP0));
+            this.tickBoundaryGameSysNs = baseClockSysNs - Math.round(clampedBaseP0 * msptNs);
             long maxSubMsNs = Math.round(msptNs);
             long subMsNs = FrameWarpMath.computeSubMsRemainderNs(nowUtil, timer.reflex$getLastMs(), maxSubMsNs);
             if (subMsNs <= 0L) {
@@ -87,6 +99,22 @@ final class LivePoseSampler {
             return effectiveMoveClockNs;
         }
 
+        long getTickBoundaryGameSysNs() {
+            return tickBoundaryGameSysNs;
+        }
+
+        long getSampleSysNs() {
+            return sampleSysNs;
+        }
+
+        double getCachedMsptNs() {
+            return cachedMsptNs;
+        }
+
+        boolean isClockAdvancing() {
+            return cachedClockAdvancing;
+        }
+
         @Override
         public float getGameTimeDeltaTicks() {
             return (delegate != null) ? delegate.getGameTimeDeltaTicks() : 0.0f;
@@ -104,6 +132,7 @@ final class LivePoseSampler {
     }
 
     private final SubMsDeltaTracker subMsDeltaTracker = new SubMsDeltaTracker();
+    private final TickTrajectoryBuffer tickTrajectoryBuffer = new TickTrajectoryBuffer();
     private CameraRenderState scratchCameraState = null;
     private final PoseStack scratchPoseStack = new PoseStack();
     private final double[] liveEffPosScratch = new double[3];
@@ -117,9 +146,14 @@ final class LivePoseSampler {
         return continuityEpoch;
     }
 
+    TickTrajectoryBuffer getTickTrajectoryBuffer() {
+        return tickTrajectoryBuffer;
+    }
+
     void resetContinuityTracking(boolean bumpEpoch) {
         if (bumpEpoch) {
             continuityEpoch++;
+            tickTrajectoryBuffer.invalidateTrajectory();
         }
         trackedLevelRef = null;
         trackedEntityRef = null;
@@ -163,6 +197,7 @@ final class LivePoseSampler {
         }
         if (target == camEntity || target.hasIndirectPassenger(camEntity)) {
             continuityEpoch++;
+            tickTrajectoryBuffer.invalidateTrajectory();
         }
     }
 
@@ -173,6 +208,19 @@ final class LivePoseSampler {
             Minecraft mc,
             FrameMailbox mailbox,
             boolean notifyReceiverIfChanged) {
+        return sampleAndPublish(mc, mailbox, notifyReceiverIfChanged, false, 0L);
+    }
+
+    /**
+     * 在主线程采样最新相机位姿；若 {@code recordCompletedTickNow=true}（刚完成一次 {@code Minecraft#tick()}），
+     * 同步把本次已算完的离散位移 {@code p0 -> p1} 推入无死区自适应 {@link TickTrajectoryBuffer} 并随位姿无锁发布。
+     */
+    FrameMailbox.LiveCameraPose sampleAndPublish(
+            Minecraft mc,
+            FrameMailbox mailbox,
+            boolean notifyReceiverIfChanged,
+            boolean recordCompletedTickNow,
+            long completedTickStartNs) {
         if (mc == null || mc.level == null || mc.gameRenderer == null || mailbox == null) {
             return null;
         }
@@ -212,8 +260,111 @@ final class LivePoseSampler {
         double pubZ = folded ? liveEffPosScratch[2] : pos.z;
         Matrix4fc pubViewRot = folded ? liveEffViewRotScratch : scratchCameraState.viewRotationMatrix;
 
-        FrameMailbox.LiveCameraPose prevPose = mailbox.getLivePose();
+        // 提取当前 Tick 内有效相机端点与线性运动段，驱动无死区 Tick 轨迹缓冲（主路径）及冷启动单段现算（回退）；
+        // 若检测到相机位置与原版插值公式偏差超过 1e-3 格（例如自定义轨迹相机 Mod），自动降级不启用现算，零兼容性冲突。
+        boolean hasMoveSegment = false;
+        boolean vanillaEndpointsValid = false;
+        double ep0X = 0.0, ep0Y = 0.0, ep0Z = 0.0;
+        double ep1X = 0.0, ep1Y = 0.0, ep1Z = 0.0;
+        long moveSegAnchorNs = subMsDeltaTracker.getSampleSysNs();
+        float moveSegBasePartial = 1.0f;
+        double moveSegMsptNs = subMsDeltaTracker.getCachedMsptNs();
+        double moveVelX = 0.0;
+        double moveVelY = 0.0;
+        double moveVelZ = 0.0;
+        Entity camEntity = cam.entity();
+        if (subMsDeltaTracker.isClockAdvancing()
+                && moveSegMsptNs >= 1_000_000.0
+                && camEntity != null
+                && !mc.level.tickRateManager().isEntityFrozen(camEntity)) {
+            float pNow = Math.max(0.0f, Math.min(1.0f, cam.getCameraEntityPartialTicks(subMsDeltaTracker)));
+            moveSegBasePartial = pNow;
+            float eyeCur = (cam instanceof CameraEyeHeightAccess eh) ? eh.reflex$getEyeHeight() : camEntity.getEyeHeight();
+            float eyeOld = (cam instanceof CameraEyeHeightAccess eh) ? eh.reflex$getEyeHeightOld() : eyeCur;
+            if (camEntity.isPassenger()
+                    && camEntity.getVehicle() instanceof net.minecraft.world.entity.vehicle.minecart.Minecart cart
+                    && cart.getBehavior() instanceof net.minecraft.world.entity.vehicle.minecart.NewMinecartBehavior nmb
+                    && nmb.cartHasPosRotLerp()) {
+                Vec3 cartStart = nmb.getCartLerpPosition(0.0f);
+                Vec3 cartNow = nmb.getCartLerpPosition(pNow);
+                Vec3 cartEnd = nmb.getCartLerpPosition(1.0f);
+                if (cartStart != null && cartNow != null && cartEnd != null) {
+                    double rideOffX = pos.x - cartNow.x;
+                    double rideOffY = pos.y - cartNow.y;
+                    double rideOffZ = pos.z - cartNow.z;
+                    double dEye = (double) (eyeCur - eyeOld);
+                    double p0X = cartStart.x + rideOffX;
+                    double p0Y = cartStart.y + rideOffY - (double) pNow * dEye;
+                    double p0Z = cartStart.z + rideOffZ;
+                    double p1X = cartEnd.x + rideOffX;
+                    double p1Y = cartEnd.y + rideOffY + (1.0 - (double) pNow) * dEye;
+                    double p1Z = cartEnd.z + rideOffZ;
+                    if (Double.isFinite(p0X) && Double.isFinite(p0Y) && Double.isFinite(p0Z)
+                            && Double.isFinite(p1X) && Double.isFinite(p1Y) && Double.isFinite(p1Z)) {
+                        ep0X = p0X; ep0Y = p0Y; ep0Z = p0Z;
+                        ep1X = p1X; ep1Y = p1Y; ep1Z = p1Z;
+                        vanillaEndpointsValid = true;
+                    }
+                    if (pNow < 0.999f) {
+                        double invRem = 1.0 / (1.0 - (double) pNow);
+                        double vx = (cartEnd.x - cartNow.x) * invRem;
+                        double vy = (cartEnd.y - cartNow.y) * invRem + dEye;
+                        double vz = (cartEnd.z - cartNow.z) * invRem;
+                        if (Double.isFinite(vx) && Double.isFinite(vy) && Double.isFinite(vz)) {
+                            moveVelX = vx;
+                            moveVelY = vy;
+                            moveVelZ = vz;
+                            hasMoveSegment = true;
+                        }
+                    }
+                }
+            } else {
+                double p0X = camEntity.xo;
+                double p1X = camEntity.getX();
+                double p0Y = camEntity.yo + (double) eyeOld;
+                double p1Y = camEntity.getY() + (double) eyeCur;
+                double p0Z = camEntity.zo;
+                double p1Z = camEntity.getZ();
+                double pd = (double) pNow;
+                double expX = p0X + pd * (p1X - p0X);
+                double expY = p0Y + pd * (p1Y - p0Y);
+                double expZ = p0Z + pd * (p1Z - p0Z);
+                if (Math.abs(pos.x - expX) < 1e-3
+                        && Math.abs(pos.y - expY) < 1e-3
+                        && Math.abs(pos.z - expZ) < 1e-3
+                        && Double.isFinite(p0X) && Double.isFinite(p0Y) && Double.isFinite(p0Z)
+                        && Double.isFinite(p1X) && Double.isFinite(p1Y) && Double.isFinite(p1Z)) {
+                    ep0X = p0X; ep0Y = p0Y; ep0Z = p0Z;
+                    ep1X = p1X; ep1Y = p1Y; ep1Z = p1Z;
+                    vanillaEndpointsValid = true;
+                    if (pNow < 1.0f) {
+                        moveVelX = p1X - p0X;
+                        moveVelY = p1Y - p0Y;
+                        moveVelZ = p1Z - p0Z;
+                        hasMoveSegment = true;
+                    }
+                }
+            }
+        }
+
         long nowSys = System.nanoTime();
+        TickTrajectoryBuffer.Snapshot trajSnap = null;
+        if (vanillaEndpointsValid) {
+            if (recordCompletedTickNow) {
+                trajSnap = tickTrajectoryBuffer.recordCompletedTick(
+                        ep0X, ep0Y, ep0Z,
+                        ep1X, ep1Y, ep1Z,
+                        completedTickStartNs,
+                        nowSys,
+                        subMsDeltaTracker.getTickBoundaryGameSysNs(),
+                        moveSegMsptNs,
+                        continuityEpoch);
+            } else {
+                trajSnap = tickTrajectoryBuffer.getLatestSnapshot();
+            }
+        }
+
+        FrameMailbox.LiveCameraPose prevPose = mailbox.getLivePose();
         long pollNs = io.tythee.ReflexClient.getScheduler().getLastInputPollNs();
         long viewOriginNs = (pollNs > 0L && pollNs <= nowSys) ? pollNs : nowSys;
         long moveOriginNs = subMsDeltaTracker.getEffectiveMoveClockNs();
@@ -227,7 +378,15 @@ final class LivePoseSampler {
                 scratchCameraState.viewRotationMatrix,
                 scratchCameraState.projectionMatrix,
                 mc.level,
-                continuityEpoch);
+                continuityEpoch,
+                hasMoveSegment,
+                moveSegAnchorNs,
+                moveSegBasePartial,
+                moveSegMsptNs,
+                moveVelX,
+                moveVelY,
+                moveVelZ,
+                trajSnap);
         if (notifyReceiverIfChanged && !curPose.isEquivalentTo(prevPose)) {
             AsyncWarpReceiver.INSTANCE.notifyWorkAvailable();
         }

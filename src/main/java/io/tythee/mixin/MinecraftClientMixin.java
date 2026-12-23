@@ -188,7 +188,7 @@ public abstract class MinecraftClientMixin {
     )
     private void reflex$maybeSkipDecoupledRenderFrame(
             Minecraft instance, boolean renderLevel, Operation<Void> original) {
-        if (io.tythee.warp.FrameWarpController.INSTANCE.isSkipRenderThisIteration()) {
+        if (io.tythee.warp.FrameWarpController.INSTANCE.shouldSkipDecoupledRenderFrame(instance)) {
             io.tythee.warp.FrameWarpController.INSTANCE.onDecoupledTickOnlyIteration(instance);
             return;
         }
@@ -211,6 +211,9 @@ public abstract class MinecraftClientMixin {
     )
     private void afterInputPoll(CallbackInfo ci) {
         ReflexClient.getScheduler().afterInputPoll(System.nanoTime());
+        //? if gte_26_3 {
+        io.tythee.warp.FrameWarpController.INSTANCE.onAfterInputPoll((Minecraft) (Object) this);
+        //?}
     }
     //?}
 
@@ -220,6 +223,9 @@ public abstract class MinecraftClientMixin {
     @Inject(method = "tick", at = @At("HEAD"))
     private void onSimulationStart(CallbackInfo ci) {
         ReflexClient.getScheduler().beforeSimulation();
+        //? if gte_26_3 {
+        io.tythee.warp.FrameWarpController.INSTANCE.onBeforeTick();
+        //?}
     }
 
     // SIMULATION_END: 用 RETURN 而非 TAIL —— 四个版本组的 tick() 实测都只有 1 个 return
@@ -227,6 +233,9 @@ public abstract class MinecraftClientMixin {
     @Inject(method = "tick", at = @At("RETURN"))
     private void onSimulationEnd(CallbackInfo ci) {
         ReflexClient.getScheduler().afterSimulation();
+        //? if gte_26_3 {
+        io.tythee.warp.FrameWarpController.INSTANCE.onAfterTick((Minecraft) (Object) this);
+        //?}
     }
 
     //? if gte_26_3 {

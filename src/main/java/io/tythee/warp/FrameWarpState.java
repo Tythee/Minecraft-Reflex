@@ -39,7 +39,9 @@ public final class FrameWarpState {
     private volatile boolean vsyncActive = false;
     private volatile boolean vblankAligned = false;
     private volatile boolean dedicatedQueueActive = false;
-    private volatile int overscanPercent = 0;
+    private volatile boolean asyncComputeQueueActive = false;
+    private volatile int overscanXPercent = 0;
+    private volatile int overscanYPercent = 0;
 
     private FrameWarpState() {
     }
@@ -211,6 +213,57 @@ public final class FrameWarpState {
             double recordMs,
             double frameAgeMs,
             double presentHz) {
+        recordAsyncPresent(is6DoF, irisActive, hudSplit, historyActive, handLayeredActive,
+                targetFps, vkPresentMode, vsyncEnabled, vblankPaced, dedicatedQueue,
+                activeOverscanPercent, activeOverscanPercent,
+                dYawDeg, dPitchDeg, dPosBlocks, recordMs, frameAgeMs, presentHz);
+    }
+
+    public void recordAsyncPresent(
+            boolean is6DoF,
+            boolean irisActive,
+            boolean hudSplit,
+            boolean historyActive,
+            boolean handLayeredActive,
+            int targetFps,
+            int vkPresentMode,
+            boolean vsyncEnabled,
+            boolean vblankPaced,
+            boolean dedicatedQueue,
+            int activeOverscanXPercent,
+            int activeOverscanYPercent,
+            float dYawDeg,
+            float dPitchDeg,
+            float dPosBlocks,
+            double recordMs,
+            double frameAgeMs,
+            double presentHz) {
+        recordAsyncPresent(is6DoF, irisActive, hudSplit, historyActive, handLayeredActive,
+                targetFps, vkPresentMode, vsyncEnabled, vblankPaced, dedicatedQueue, false,
+                activeOverscanXPercent, activeOverscanYPercent,
+                dYawDeg, dPitchDeg, dPosBlocks, recordMs, frameAgeMs, presentHz);
+    }
+
+    public void recordAsyncPresent(
+            boolean is6DoF,
+            boolean irisActive,
+            boolean hudSplit,
+            boolean historyActive,
+            boolean handLayeredActive,
+            int targetFps,
+            int vkPresentMode,
+            boolean vsyncEnabled,
+            boolean vblankPaced,
+            boolean dedicatedQueue,
+            boolean asyncComputeQueue,
+            int activeOverscanXPercent,
+            int activeOverscanYPercent,
+            float dYawDeg,
+            float dPitchDeg,
+            float dPosBlocks,
+            double recordMs,
+            double frameAgeMs,
+            double presentHz) {
         this.activeLastFrame = true;
         this.asyncReceiverActive = true;
         this.mode6DoF = is6DoF;
@@ -223,7 +276,9 @@ public final class FrameWarpState {
         this.vsyncActive = vsyncEnabled;
         this.vblankAligned = vblankPaced;
         this.dedicatedQueueActive = dedicatedQueue;
-        this.overscanPercent = Math.max(0, activeOverscanPercent);
+        this.asyncComputeQueueActive = dedicatedQueue && asyncComputeQueue;
+        this.overscanXPercent = Math.max(0, activeOverscanXPercent);
+        this.overscanYPercent = Math.max(0, activeOverscanYPercent);
         this.inactiveReason = null;
         this.lastDeltaYawDeg = dYawDeg;
         this.lastDeltaPitchDeg = dPitchDeg;
@@ -294,6 +349,25 @@ public final class FrameWarpState {
             double gpuWaitMs,
             double recordMs,
             double savedMs) {
+        recordWarpedFrame(is6DoF, irisActive, hudSplit, historyActive, handLayeredActive,
+                activeOverscanPercent, activeOverscanPercent,
+                dYawDeg, dPitchDeg, dPosBlocks, gpuWaitMs, recordMs, savedMs);
+    }
+
+    public void recordWarpedFrame(
+            boolean is6DoF,
+            boolean irisActive,
+            boolean hudSplit,
+            boolean historyActive,
+            boolean handLayeredActive,
+            int activeOverscanXPercent,
+            int activeOverscanYPercent,
+            float dYawDeg,
+            float dPitchDeg,
+            float dPosBlocks,
+            double gpuWaitMs,
+            double recordMs,
+            double savedMs) {
         this.activeLastFrame = true;
         this.asyncReceiverActive = false;
         this.mode6DoF = is6DoF;
@@ -301,7 +375,8 @@ public final class FrameWarpState {
         this.hudSeparated = hudSplit;
         this.handLayered = handLayeredActive;
         this.historyCacheActive = historyActive;
-        this.overscanPercent = Math.max(0, activeOverscanPercent);
+        this.overscanXPercent = Math.max(0, activeOverscanXPercent);
+        this.overscanYPercent = Math.max(0, activeOverscanYPercent);
         this.inactiveReason = null;
         this.lastDeltaYawDeg = dYawDeg;
         this.lastDeltaPitchDeg = dPitchDeg;
@@ -356,8 +431,20 @@ public final class FrameWarpState {
         return dedicatedQueueActive;
     }
 
+    public boolean isAsyncComputeQueueActive() {
+        return asyncComputeQueueActive;
+    }
+
     public int getOverscanPercent() {
-        return overscanPercent;
+        return Math.max(overscanXPercent, overscanYPercent);
+    }
+
+    public int getOverscanXPercent() {
+        return overscanXPercent;
+    }
+
+    public int getOverscanYPercent() {
+        return overscanYPercent;
     }
 
     public boolean isMode6DoF() {
@@ -380,8 +467,8 @@ public final class FrameWarpState {
         if (irisDepthActive) {
             sb.append("+Iris");
         }
-        if (overscanPercent > 0) {
-            sb.append("+OS").append(overscanPercent).append('%');
+        if (overscanXPercent > 0 || overscanYPercent > 0) {
+            sb.append("+OS").append(io.tythee.config.ModConfig.formatOverscanPercent(overscanXPercent, overscanYPercent));
         }
         if (asyncReceiverActive) {
             if (targetOutputFps > 0) {
@@ -420,8 +507,8 @@ public final class FrameWarpState {
             return "warp{" + inactiveReason + "}";
         }
         String handTag = handLayered ? "layer" : (irisDepthActive ? "iris-mask" : "mask");
-        String osTag = (overscanPercent > 0)
-                ? (" os:" + overscanPercent + "%")
+        String osTag = (overscanXPercent > 0 || overscanYPercent > 0)
+                ? (" os:" + io.tythee.config.ModConfig.formatOverscanPercent(overscanXPercent, overscanYPercent))
                 : (overscanOomDegraded ? " os:oom-off" : "");
         if (asyncReceiverActive) {
             String tgtTag = (targetOutputFps > 0) ? Integer.toString(targetOutputFps) : "1:1";
@@ -437,7 +524,7 @@ public final class FrameWarpState {
                     historyCacheActive ? "on" : "off",
                     handTag,
                     osTag,
-                    dedicatedQueueActive ? "ded" : "shr",
+                    asyncComputeQueueActive ? "acmp" : (dedicatedQueueActive ? "ded" : "shr"),
                     tgtTag,
                     vsTag,
                     lastDeltaYawDeg,

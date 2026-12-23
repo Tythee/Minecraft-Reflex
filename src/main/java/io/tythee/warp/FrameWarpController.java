@@ -57,11 +57,6 @@ public final class FrameWarpController {
     private static final long WORLD_BATCH_WAIT_TIMEOUT_NS = 250_000_000L;
     /** 同步回退路径历史帧缓存最大有效时长（500ms）。 */
     private static final long HISTORY_MAX_AGE_NS = 500_000_000L;
-    /** 解耦主循环单次切片上下限：既保证重负载下键鼠轮询 >= 250Hz，又避免高刷下高频空转。 */
-    private static final long MIN_INPUT_SLICE_NS = 1_000_000L;
-    private static final long MAX_INPUT_SLICE_NS = 4_000_000L;
-    /** 解耦空闲循环相对异步接收器起跑时刻的提前采样窗口（0.50ms），使接收器消费极新鲜位姿且零外推。 */
-    private static final long POSE_PRE_WARP_LEAD_NS = 500_000L;
 
     private final FrameMailbox mailbox = new FrameMailbox();
     private final OverscanManager overscan = new OverscanManager();
@@ -79,7 +74,13 @@ public final class FrameWarpController {
     private boolean asyncCommittedThisFrame = false;
     private boolean pendingAsyncDeactivateAfterSubmit = false;
     private boolean screenshotCapturePendingSubmit = false;
+    private long screenshotPendingSubmitIndex = 0L;
     private int activeWriteSlot = -1;
+    private long lastLivePosePublishNs = 0L;
+    private long currentTickStartNs = 0L;
+    private boolean ranTickThisIteration = false;
+    private boolean yieldedRenderThisIteration = false;
+    private boolean resumedDeferredRenderThisIteration = false;
 
     // 世界帧刚体归一缓冲（直接调用原版 bobHurt/bobView，按最终组合 VP 核对以同时兼容原版与 Iris 等将 bob 移入视图矩阵的光影）
     private final PoseStack scratchPoseStack = new PoseStack();
@@ -129,7 +130,8 @@ public final class FrameWarpController {
     private int frameDstHeight = 0;
     private int frameMarginX = 0;
     private int frameMarginY = 0;
-    private int frameOverscanPercent = 0;
+    private int frameOverscanXPercent = 0;
+    private int frameOverscanYPercent = 0;
     private boolean frameExactCenterCrop = true;
     private long extractTimestampNs = 0L;
     private long frameViewOriginNs = 0L;
@@ -174,11 +176,17 @@ public final class FrameWarpController {
     private final Matrix4f invHistVP = new Matrix4f();
     private final Vector3f histDeltaPosOldMinusNew = new Vector3f();
 
+    private final long[] tickScheduleScratch = new long[2];
+
     private FrameWarpController() {
     }
 
     public FrameMailbox getMailbox() {
         return mailbox;
+    }
+
+    public TickTrajectoryBuffer getTickTrajectoryBuffer() {
+        return livePoseSampler.getTickTrajectoryBuffer();
     }
 
     public boolean isDecoupledAsyncActive() {
@@ -215,7 +223,8 @@ public final class FrameWarpController {
         frameDstHeight = 0;
         frameMarginX = 0;
         frameMarginY = 0;
-        frameOverscanPercent = 0;
+        frameOverscanXPercent = 0;
+        frameOverscanYPercent = 0;
         frameExactCenterCrop = true;
         irisSnapshot.reset();
     }
@@ -266,8 +275,32 @@ public final class FrameWarpController {
         return overscan.getDesiredMainTargetHeight(frameEligible, windowHeight);
     }
 
+    private boolean hasFrameOverscan() {
+        return frameOverscanXPercent > 0 || frameOverscanYPercent > 0;
+    }
+
     public float resolveHandHudFovForLevelRender(float nominalHudFovDeg, boolean hasPostEffects) {
         return overscan.resolveHandHudFovForLevelRender(frameEligible, nominalHudFovDeg, hasPostEffects);
+    }
+
+    public void beginLevelRenderHandProjection(boolean hasPostEffects) {
+        overscan.beginLevelRenderHandProjection(frameEligible, hasPostEffects);
+    }
+
+    public void endLevelRenderHandProjection() {
+        overscan.endLevelRenderHandProjection();
+    }
+
+    public boolean shouldOverrideHandProjectionSize(float width, float height) {
+        return overscan.shouldOverrideHandProjectionSize(width, height);
+    }
+
+    public float getOverscanWorldWidth() {
+        return overscan.getWorldW();
+    }
+
+    public float getOverscanWorldHeight() {
+        return overscan.getWorldH();
     }
 
     /**
@@ -304,6 +337,7 @@ public final class FrameWarpController {
         TextureTarget ssTarget = VulkanFrameWarpEngine.INSTANCE.prepareScreenshotTargetFromWarpOut(vce, dispW, dispH);
         if (ssTarget != null) {
             screenshotCapturePendingSubmit = true;
+            screenshotPendingSubmitIndex = (vce instanceof VulkanSplitSubmitAccess s) ? s.reflex$getCurrentSubmitIndex() : 0L;
             return ssTarget;
         }
         return vanillaMainTarget;
@@ -314,7 +348,7 @@ public final class FrameWarpController {
      * 若本帧开启超视场，将超视场 {@code mainRenderTarget} 中心裁切回名义分辨率，避免缩略图带入广角外圈。
      */
     public RenderTarget resolveWorldAutoScreenshotTarget(RenderTarget mainTarget) {
-        if (mainTarget == null || !frameEligible || frameOverscanPercent <= 0
+        if (mainTarget == null || !frameEligible || !hasFrameOverscan()
                 || frameDstWidth <= 0 || frameDstHeight <= 0
                 || mainTarget.width != frameWidth || mainTarget.height != frameHeight) {
             return mainTarget;
@@ -406,6 +440,11 @@ public final class FrameWarpController {
         asyncCommittedThisFrame = false;
         pendingAsyncDeactivateAfterSubmit = false;
         activeWriteSlot = -1;
+        lastLivePosePublishNs = 0L;
+        currentTickStartNs = 0L;
+        ranTickThisIteration = false;
+        yieldedRenderThisIteration = false;
+        resumedDeferredRenderThisIteration = false;
         ReflexClient.getScheduler().resetDecoupledWaitState();
         overscan.clear();
         if (clearMailbox) {
@@ -535,6 +574,9 @@ public final class FrameWarpController {
         asyncNativeFrameActive = false;
         asyncCommittedThisFrame = false;
         pendingAsyncDeactivateAfterSubmit = false;
+        ranTickThisIteration = false;
+        yieldedRenderThisIteration = false;
+        resumedDeferredRenderThisIteration = false;
 
         if (syncSurfacePresentModeIfNeeded(mc, surfaceNeedsReconfig)) {
             return false;
@@ -600,10 +642,21 @@ public final class FrameWarpController {
             return true;
         }
 
+        // 上一轮在 tick() 后因欠异步重投影一拍鼠标而顺延了 renderFrame()：本轮零等待恢复，立刻跑 pollEvents() 并提交世界帧
+        if (sched.hasDeferredDecoupledFrame()) {
+            computeInputAndTickSliceNs(mc, sched);
+            if (sched.resumeDeferredDecoupledFrame(System.nanoTime())) {
+                asyncRenderFrameActive = true;
+                asyncNativeFrameActive = false;
+                resumedDeferredRenderThisIteration = true;
+                return true;
+            }
+        }
+
         long completedSub = split.reflex$queryCompletedSubmitIndex();
         int inFlightFrames = mailbox.countInFlightSlots(completedSub);
         long earliestInFlightSub = mailbox.getEarliestInFlightSubmitIndex(completedSub);
-        long maxWaitSliceNs = computeInputAndTickSliceNs(mc, sched.getLastRefreshRateHz());
+        long maxWaitSliceNs = computeInputAndTickSliceNs(mc, sched);
 
         // 1:1 仅降延迟 + 原厂 Reflex / Anti-Lag 2 并存路径：
         // 保证 RenderPearl 命令池深度不超限且未呈现积压不超过 1 帧，确保严格的 1:1 sleep <-> present 归因；
@@ -612,9 +665,11 @@ public final class FrameWarpController {
             long unpresented = mailbox.getLatestSubmittedFrameSeq() - AsyncWarpReceiver.INSTANCE.getLastPresentedFrameSeq();
             if (inFlightFrames >= 2 || unpresented >= 2L) {
                 if (earliestInFlightSub > 0L) {
-                    split.reflex$waitSubmitIndex(earliestInFlightSub, maxWaitSliceNs);
-                } else {
-                    java.util.concurrent.locks.LockSupport.parkNanos(Math.min(1_000_000L, Math.max(250_000L, maxWaitSliceNs)));
+                    if (maxWaitSliceNs > io.tythee.SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS) {
+                        split.reflex$waitSubmitIndex(earliestInFlightSub, maxWaitSliceNs);
+                    }
+                } else if (maxWaitSliceNs > io.tythee.SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS) {
+                    java.util.concurrent.locks.LockSupport.parkNanos(Math.min(1_000_000L, maxWaitSliceNs));
                 }
                 skipRenderThisIteration = true;
                 return true;
@@ -657,48 +712,88 @@ public final class FrameWarpController {
     }
 
     /**
-     * 按距下一次 20Hz 游戏 Tick、显示器半刷新周期以及异步接收器下一次重投影起跑时刻计算本轮最大等待切片：
+     * 纯物理截止点解耦切片计算（无半刷新周期魔法数与硬钳制）：
      * <ul>
-     *   <li>确保 20Hz Tick 零憋账；</li>
-     *   <li>在异步接收器下一次起跑前约 {@link #POSE_PRE_WARP_LEAD_NS} 唤醒主线程，先收键鼠再调用原版相机算出
-     *       当拍精确位姿，消除拍频抖动且完全无需任何超前外推。</li>
+     *   <li>下一次游戏 Tick 截止点（扣回 {@code DeltaTracker.Timer} 整毫秒截断余数，冻结/暂停时不触发）；</li>
+     *   <li>异步接收器下一次重投影起跑前的实时位姿采样截止点（自动叠加主线程实测睡眠过冲，同拍已采则步进下一拍）。</li>
      * </ul>
      */
-    private static long computeInputAndTickSliceNs(Minecraft mc, double refreshHz) {
-        long displayHalfNs = (refreshHz > 1.0 && Double.isFinite(refreshHz))
-                ? Math.round(500_000_000.0 / refreshHz)
-                : MAX_INPUT_SLICE_NS;
-        long sliceNs = Math.max(MIN_INPUT_SLICE_NS, Math.min(MAX_INPUT_SLICE_NS, displayHalfNs));
+    /**
+     * 计算距离下一次原版 {@code DeltaTracker.Timer#advanceGameTime} 触发 {@code >= 1 Tick} 的带符号纳秒偏移与 Tick 周期：
+     * <ul>
+     *   <li>{@code out[0] >= 0}：距下一次 Tick 边界的剩余纳秒；</li>
+     *   <li>{@code out[0] < 0}：Tick 边界已被阻塞拖过，绝对值为滞后纳秒（供只读 {@code align[tick->20hz]} 探针完整度量延迟）；</li>
+     *   <li>{@code out[1]}：当前 Tick 周期（纳秒，标准 20Hz 为 50ms）；</li>
+     *   <li>暂停、冻结或无世界时返回 {@code false}。</li>
+     * </ul>
+     */
+    private static boolean computeTickSchedule(Minecraft mc, long[] outSignedRemAndPeriodNs) {
         try {
             if (mc != null && mc.level != null && mc.getDeltaTracker() != null) {
-                float mspt = Math.max(1.0f, mc.level.tickRateManager().millisecondsPerTick());
-                float partial = Math.max(0.0f, Math.min(1.0f, mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)));
-                long toNextTickNs = Math.round((1.0 - partial) * mspt * 1_000_000.0);
-                if (toNextTickNs < sliceNs) {
-                    sliceNs = Math.max(250_000L, toNextTickNs);
+                net.minecraft.client.DeltaTracker dt = mc.getDeltaTracker();
+                boolean ticking = !mc.isPaused() && !mc.level.tickRateManager().isFrozen();
+                long elapsedSinceTimerMsNs = 0L;
+                if (dt instanceof DeltaTrackerTimerAccess timer) {
+                    ticking = ticking && !timer.reflex$isPaused() && !timer.reflex$isFrozen();
+                    if (ticking) {
+                        long nowUtil = net.minecraft.util.Util.getNanos();
+                        long timerClockUtilNs = FrameWarpMath.resolveTimerClockNs(nowUtil, timer.reflex$getLastMs());
+                        elapsedSinceTimerMsNs = Math.max(0L, nowUtil - timerClockUtilNs);
+                    }
+                }
+                if (ticking) {
+                    float mspt = Math.max(1.0f, mc.level.tickRateManager().millisecondsPerTick());
+                    float partial = Math.max(0.0f, Math.min(1.0f, dt.getGameTimeDeltaPartialTick(false)));
+                    // 对齐原版 DeltaTracker.Timer#advanceGameTime 的整毫秒阶跃：仅当 Util.getMillis() 跨过
+                    // lastMs + deltaMs 时才真正产出 >= 1 Tick，避免在最后亚毫秒内提前空转
+                    long deltaMs = (partial >= 1.0f) ? 0L : Math.max(1L, (long) Math.ceil((1.0 - (double) partial) * (double) mspt));
+                    if (deltaMs > 0L && (partial + ((float) deltaMs / mspt)) < 1.0f) {
+                        deltaMs++;
+                    }
+                    outSignedRemAndPeriodNs[0] = deltaMs * 1_000_000L - elapsedSinceTimerMsNs;
+                    outSignedRemAndPeriodNs[1] = Math.max(1_000_000L, Math.round((double) mspt * 1_000_000.0));
+                    return true;
                 }
             }
         } catch (Throwable ignored) {
         }
+        outSignedRemAndPeriodNs[0] = Long.MIN_VALUE;
+        outSignedRemAndPeriodNs[1] = 0L;
+        return false;
+    }
+
+    private long computeRemainingToNextTickNs(Minecraft mc) {
+        if (!computeTickSchedule(mc, tickScheduleScratch)) {
+            return -1L;
+        }
+        return Math.max(0L, tickScheduleScratch[0]);
+    }
+
+    private long computeInputAndTickSliceNs(Minecraft mc, ReflexScheduler sched) {
+        long nowNs = System.nanoTime();
+        long toNextTickNs = -1L;
+        if (computeTickSchedule(mc, tickScheduleScratch)) {
+            long signedRemNs = tickScheduleScratch[0];
+            toNextTickNs = Math.max(0L, signedRemNs);
+            if (sched != null) {
+                sched.armPendingTickDeadline(nowNs + signedRemNs, tickScheduleScratch[1]);
+            }
+        } else if (sched != null) {
+            sched.clearPendingTickDeadline();
+        }
+
+        long nextWarpStartNs = 0L;
+        long rxPeriodNs = 0L;
         if (AsyncWarpReceiver.INSTANCE.isEnabled()) {
-            long nextWarpStartNs = AsyncWarpReceiver.INSTANCE.getPublishedNextWarpStartNs();
-            if (nextWarpStartNs > 0L) {
-                long nowNs = System.nanoTime();
-                long targetSampleNs = nextWarpStartNs - POSE_PRE_WARP_LEAD_NS;
-                long toSampleNs = targetSampleNs - nowNs;
-                if (toSampleNs <= 250_000L) {
-                    io.tythee.FrameDeadlinePolicy.ConsumerSignal rxSig = AsyncWarpReceiver.INSTANCE.getPublishedConsumerSignal();
-                    long rxPeriodNs = (rxSig != null && rxSig.isFixedRate()) ? rxSig.periodNs : 0L;
-                    if (rxPeriodNs > 0L) {
-                        toSampleNs += rxPeriodNs;
-                    }
-                }
-                if (toSampleNs > 250_000L && toSampleNs < sliceNs) {
-                    sliceNs = toSampleNs;
-                }
+            nextWarpStartNs = AsyncWarpReceiver.INSTANCE.getPublishedNextWarpStartNs();
+            io.tythee.FrameDeadlinePolicy.ConsumerSignal rxSig = AsyncWarpReceiver.INSTANCE.getPublishedConsumerSignal();
+            if (rxSig != null && rxSig.isFixedRate()) {
+                rxPeriodNs = rxSig.periodNs;
             }
         }
-        return sliceNs;
+        long mainOvershootNs = (sched != null) ? sched.getEstimatedSliceOvershootNs() : 0L;
+        return FrameWarpPacing.computeDecoupledWaitSliceNs(
+                nowNs, toNextTickNs, nextWarpStartNs, rxPeriodNs, lastLivePosePublishNs, mainOvershootNs);
     }
 
     public void onClientEntityHardTeleport(Entity target) {
@@ -706,7 +801,133 @@ public final class FrameWarpController {
     }
 
     private FrameMailbox.LiveCameraPose sampleAndPublishLivePose(Minecraft mc, boolean notifyReceiverIfChanged) {
-        return livePoseSampler.sampleAndPublish(mc, mailbox, notifyReceiverIfChanged);
+        return sampleAndPublishLivePose(mc, notifyReceiverIfChanged, false, 0L);
+    }
+
+    private FrameMailbox.LiveCameraPose sampleAndPublishLivePose(
+            Minecraft mc,
+            boolean notifyReceiverIfChanged,
+            boolean recordCompletedTickNow,
+            long completedTickStartNs) {
+        FrameMailbox.LiveCameraPose pose = livePoseSampler.sampleAndPublish(
+                mc, mailbox, notifyReceiverIfChanged, recordCompletedTickNow, completedTickStartNs);
+        if (pose != null) {
+            long originNs = (pose.viewOriginNs > 0L) ? pose.viewOriginNs : System.nanoTime();
+            lastLivePosePublishNs = originNs;
+        }
+        return pose;
+    }
+
+    /** 在 {@code Minecraft#tick()} 入口记录本次 Tick 实际启动墙钟时刻。 */
+    public void onBeforeTick() {
+        currentTickStartNs = System.nanoTime();
+        if (decoupledAsyncActive) {
+            ranTickThisIteration = true;
+        }
+    }
+
+    /**
+     * 在 {@code Minecraft#tick()} 返回处即刻把刚算完的离散位移推入无死区自适应 {@link TickTrajectoryBuffer}
+     * 并原子发布至 {@link FrameMailbox}，消除 {@code tick() -> renderFrame()} 交接死区（兼容单轮追赶多 Tick）。
+     */
+    public void onAfterTick(Minecraft mc) {
+        if (!decoupledAsyncActive || !isGameplayEligibleForAsync(mc)) {
+            return;
+        }
+        try {
+            sampleAndPublishLivePose(mc, true, true, currentTickStartNs);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 在 {@code Minecraft#runTick} 准备调用 {@code renderFrame()} 前决定是否跳过本轮世界渲染：
+     * <ul>
+     *   <li>若帧首已决定本轮为解耦 Tick-Only 迭代（{@code skipRenderThisIteration}），直接跳过；</li>
+     *   <li>若本轮刚跑完 {@code tick()} 且按统一位姿拍点碰撞规则
+     *       （{@link FrameWarpPacing#shouldYieldRenderForPoseBeat}）判定此刻欠异步重投影一拍新鲜鼠标，
+     *       则撤回未提交的帧采集器并顺延到紧接着下一轮（跑完一次 {@code pollEvents()} 后）立即渲染，
+     *       且严格防饿死（顺延恢复轮次绝不再让位）。</li>
+     * </ul>
+     */
+    public boolean shouldSkipDecoupledRenderFrame(Minecraft mc) {
+        if (skipRenderThisIteration) {
+            return true;
+        }
+        if (!decoupledAsyncActive
+                || !asyncRenderFrameActive
+                || asyncNativeFrameActive
+                || !ranTickThisIteration
+                || resumedDeferredRenderThisIteration
+                || yieldedRenderThisIteration
+                || screenshotCapturePendingSubmit
+                || mailbox.getLatestSubmittedFrameSeq() <= 0L
+                || !VulkanFrameWarpEngine.INSTANCE.isReadyForAsync()
+                || !AsyncWarpReceiver.INSTANCE.isEnabled()) {
+            return false;
+        }
+        long nextWarpStartNs = AsyncWarpReceiver.INSTANCE.getPublishedNextWarpStartNs();
+        if (nextWarpStartNs <= 0L) {
+            return false;
+        }
+        io.tythee.FrameDeadlinePolicy.ConsumerSignal rxSig = AsyncWarpReceiver.INSTANCE.getPublishedConsumerSignal();
+        long rxPeriodNs = (rxSig != null && rxSig.isFixedRate()) ? rxSig.periodNs : 0L;
+        ReflexScheduler sched = ReflexClient.getScheduler();
+        Long estSub = sched.getEstimateSubmissionTimeNs();
+        long expectedRenderCpuNs = (estSub != null && estSub > 0L) ? estSub : 3_000_000L;
+        expectedRenderCpuNs += Math.max(1_000_000L, expectedRenderCpuNs >>> 1);
+        long nowNs = System.nanoTime();
+        if (!FrameWarpPacing.shouldYieldRenderForPoseBeat(
+                nowNs, sched.getLastInputPollNs(), expectedRenderCpuNs, nextWarpStartNs, rxPeriodNs)) {
+            return false;
+        }
+        if (!sched.deferCurrentDecoupledFrame()) {
+            return false;
+        }
+        asyncRenderFrameActive = false;
+        yieldedRenderThisIteration = true;
+        return true;
+    }
+
+    /**
+     * 按需撞车预发布（方案 A）：
+     * 在主线程刚完成 {@code RenderSystem#pollEvents} 后，仅当本轮即将进入阻塞区（到点的 {@code tick()}
+     * 或即将录制世界帧 {@code renderFrame()}）且异步接收器下一次重投影起跑点落在预计阻塞窗口内时，
+     * 才提前消费鼠标并发布最新视角位姿；非阻塞的常规唤醒轮次完全跳过，消除冗余重复采样。
+     */
+    public void onAfterInputPoll(Minecraft mc) {
+        if (!decoupledAsyncActive || !AsyncWarpReceiver.INSTANCE.isEnabled() || !isGameplayEligibleForAsync(mc)) {
+            return;
+        }
+        long toNextTickNs = computeRemainingToNextTickNs(mc);
+        boolean tickImminent = (toNextTickNs >= 0L && toNextTickNs <= 1_500_000L);
+        boolean renderThisIter = this.asyncRenderFrameActive;
+        if (!tickImminent && !renderThisIter) {
+            return;
+        }
+        ReflexScheduler sched = ReflexClient.getScheduler();
+        long expectedBlockNs = 0L;
+        if (tickImminent) {
+            Long estSim = sched.getEstimateSimTimeNs();
+            expectedBlockNs += (estSim != null && estSim > 0L) ? estSim : 1_500_000L;
+        }
+        if (renderThisIter) {
+            Long estSub = sched.getEstimateSubmissionTimeNs();
+            expectedBlockNs += (estSub != null && estSub > 0L) ? estSub : 3_000_000L;
+        }
+        expectedBlockNs += Math.max(1_000_000L, expectedBlockNs >>> 1);
+        long nextWarpStartNs = AsyncWarpReceiver.INSTANCE.getPublishedNextWarpStartNs();
+        io.tythee.FrameDeadlinePolicy.ConsumerSignal rxSig = AsyncWarpReceiver.INSTANCE.getPublishedConsumerSignal();
+        long rxPeriodNs = (rxSig != null && rxSig.isFixedRate()) ? rxSig.periodNs : 0L;
+        if (!FrameWarpPacing.shouldPrePublishPoseBeforeBlock(
+                System.nanoTime(), expectedBlockNs, nextWarpStartNs, rxPeriodNs)) {
+            return;
+        }
+        try {
+            mc.mouseHandler.handleAccumulatedMovement();
+            sampleAndPublishLivePose(mc, true);
+        } catch (Throwable ignored) {
+        }
     }
 
     /**
@@ -853,7 +1074,8 @@ public final class FrameWarpController {
             frameDstHeight = overscan.getDisplayH();
             frameMarginX = overscan.getMarginX();
             frameMarginY = overscan.getMarginY();
-            frameOverscanPercent = overscan.getPlannedPercent();
+            frameOverscanXPercent = overscan.getPlannedPercentX();
+            frameOverscanYPercent = overscan.getPlannedPercentY();
             frameExactCenterCrop = overscan.isExactCenterCrop();
         } else {
             oldNominalBaseProj.set(oldBaseProj);
@@ -861,7 +1083,8 @@ public final class FrameWarpController {
             frameDstHeight = curWinH;
             frameMarginX = 0;
             frameMarginY = 0;
-            frameOverscanPercent = 0;
+            frameOverscanXPercent = 0;
+            frameOverscanYPercent = 0;
             frameExactCenterCrop = true;
         }
         oldPoseFolded = false;
@@ -1002,7 +1225,8 @@ public final class FrameWarpController {
             frameDstHeight = h;
             frameMarginX = 0;
             frameMarginY = 0;
-            frameOverscanPercent = 0;
+            frameOverscanXPercent = 0;
+            frameOverscanYPercent = 0;
             frameExactCenterCrop = true;
         }
         if (!VulkanFrameWarpEngine.INSTANCE.ensureReady(vce, w, h, dstW, dstH)) {
@@ -1168,7 +1392,7 @@ public final class FrameWarpController {
      * 确保后续原版手部叠合、模糊 GUI 与 {@code VulkanGpuSurface#blitFromTexture} 保持严格 1:1 居中对齐。
      */
     private void restoreOverscanMainTargetForVanillaFallback(RenderTarget mainTarget) {
-        if (mainTarget == null || !colorCaptured || frameOverscanPercent <= 0
+        if (mainTarget == null || !colorCaptured || !hasFrameOverscan()
                 || frameDstWidth <= 0 || frameDstHeight <= 0
                 || (mainTarget.width == frameDstWidth && mainTarget.height == frameDstHeight)) {
             return;
@@ -1189,7 +1413,8 @@ public final class FrameWarpController {
             frameHeight = frameDstHeight;
             frameMarginX = 0;
             frameMarginY = 0;
-            frameOverscanPercent = 0;
+            frameOverscanXPercent = 0;
+            frameOverscanYPercent = 0;
             overscan.clear();
         } catch (Throwable ignored) {
         }
@@ -1280,7 +1505,7 @@ public final class FrameWarpController {
             Matrix4fc slotNominalProj;
             if (canUseLiveProjThisFrame) {
                 slotNominalProj = oldNominalBaseProj;
-            } else if (frameOverscanPercent > 0) {
+            } else if (hasFrameOverscan()) {
                 slotNominalProj = overscan.unscaleProjection(capturedProj, nominalProjScratch);
             } else {
                 slotNominalProj = capturedProj;
@@ -1294,7 +1519,7 @@ public final class FrameWarpController {
             boolean matOk = FrameWarpMath.computeWarpMatrices(
                     slotOldProj, slotViewRot, slotViewRot,
                     oldVP, invOldVP, newVP, invNewVP);
-            if (matOk && frameOverscanPercent > 0) {
+            if (matOk && hasFrameOverscan()) {
                 nominalVPScratch.set(slotNominalProj).mul(slotViewRot);
                 invNominalVPScratch.set(nominalVPScratch).invert();
                 matOk = Float.isFinite(invNominalVPScratch.m00()) && Float.isFinite(invNominalVPScratch.m33());
@@ -1318,7 +1543,8 @@ public final class FrameWarpController {
                         frameDstHeight,
                         frameMarginX,
                         frameMarginY,
-                        frameOverscanPercent,
+                        frameOverscanXPercent,
+                        frameOverscanYPercent,
                         frameExactCenterCrop,
                         mode6DoF,
                         hudDrawnThisFrame,
@@ -1355,7 +1581,9 @@ public final class FrameWarpController {
      */
     public void onAfterCommandSubmit(Minecraft mc) {
         boolean screenshotSubmitted = screenshotCapturePendingSubmit;
+        long screenshotSubIdx = screenshotPendingSubmitIndex;
         screenshotCapturePendingSubmit = false;
+        screenshotPendingSubmitIndex = 0L;
         if (!asyncRenderFrameActive) {
             endFrameCleanup();
             return;
@@ -1379,8 +1607,10 @@ public final class FrameWarpController {
             return;
         }
         if (committed || screenshotSubmitted) {
-            // 世界渲染帧提交完毕后（GameRenderer 已不再使用 mainCamera），经统一原版亚毫秒适配器刷新一次实时位姿，
-            // 保证 1:1 模式与高世界帧率下 livePose 同样保持亚毫秒精度与连续性。
+            if (screenshotSubmitted && screenshotSubIdx > 0L) {
+                AsyncWarpReceiver.INSTANCE.setMinSubmitIndexBeforeNextWrite(screenshotSubIdx);
+            }
+            // 世界渲染帧提交完毕后刷新实时运动段（lastLivePosePublishNs 锚定 pose.viewOriginNs，不会阻断下一拍鼠标轮询）。
             try {
                 sampleAndPublishLivePose(mc, false);
             } catch (Throwable ignored) {
@@ -1483,7 +1713,7 @@ public final class FrameWarpController {
             FrameWarpMath.buildViewRotationMatrix(newYRot, newXRot, newViewRot);
         }
 
-        Matrix4fc targetProj = (frameOverscanPercent > 0)
+        Matrix4fc targetProj = hasFrameOverscan()
                 ? overscan.unscaleProjection(capturedProj, nominalProjScratch)
                 : capturedProj;
         oldVP.set(capturedProj).mul(oldViewRot);
@@ -1585,7 +1815,8 @@ public final class FrameWarpController {
                 hasHud,
                 useHistory,
                 handLayeredThisFrame,
-                frameOverscanPercent,
+                frameOverscanXPercent,
+                frameOverscanYPercent,
                 dYawDeg,
                 appliedPitchDelta,
                 dPosBlocks,
@@ -1615,8 +1846,8 @@ public final class FrameWarpController {
         GpuTextureView targetView = originalView;
         // 超视场帧中途退回同步上屏：先将超视场画面中心裁切到名义显示分辨率，避免 VulkanGpuSurface#blitFromTexture 截取左上角偏位
         if (originalView != null && !originalView.isClosed()
-                && frameOverscanPercent > 0 && frameDstWidth > 0 && frameDstHeight > 0
-                && originalView.getWidth(0) > frameDstWidth) {
+                && hasFrameOverscan() && frameDstWidth > 0 && frameDstHeight > 0
+                && (originalView.getWidth(0) > frameDstWidth || originalView.getHeight(0) > frameDstHeight)) {
             VulkanCommandEncoder vce = currentVulkanEncoder();
             if (vce != null) {
                 GpuTextureView cropped = null;

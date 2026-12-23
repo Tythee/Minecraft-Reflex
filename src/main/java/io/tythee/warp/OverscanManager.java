@@ -26,8 +26,10 @@ import org.joml.Matrix4fc;
 final class OverscanManager {
     private final int[] layoutScratch = new int[4];
     private boolean cameraHookActive = false;
+    private boolean handProjectionOverrideActive = false;
     private boolean plannedThisFrame = false;
-    private int plannedPercent = 0;
+    private int plannedPercentX = 0;
+    private int plannedPercentY = 0;
     private int displayW = 0;
     private int displayH = 0;
     private int worldW = 0;
@@ -42,8 +44,10 @@ final class OverscanManager {
 
     void clear() {
         cameraHookActive = false;
+        handProjectionOverrideActive = false;
         plannedThisFrame = false;
-        plannedPercent = 0;
+        plannedPercentX = 0;
+        plannedPercentY = 0;
         displayW = 0;
         displayH = 0;
         worldW = 0;
@@ -59,8 +63,12 @@ final class OverscanManager {
         return plannedThisFrame;
     }
 
-    int getPlannedPercent() {
-        return plannedPercent;
+    int getPlannedPercentX() {
+        return plannedPercentX;
+    }
+
+    int getPlannedPercentY() {
+        return plannedPercentY;
     }
 
     int getDisplayW() {
@@ -116,8 +124,9 @@ final class OverscanManager {
         if (!gameplayEligible || ModConfig.INSTANCE.getFrameWarpMode() == ModConfig.FrameWarpMode.OFF) {
             return;
         }
-        int cfgPct = ModConfig.INSTANCE.getFrameWarpOverscanPercent();
-        if (cfgPct <= 0) {
+        int cfgPctX = ModConfig.INSTANCE.getFrameWarpOverscanXPercent();
+        int cfgPctY = ModConfig.INSTANCE.getFrameWarpOverscanYPercent();
+        if (cfgPctX <= 0 && cfgPctY <= 0) {
             VulkanFrameWarpEngine.INSTANCE.resetOverscanOomFlag();
             return;
         }
@@ -132,12 +141,12 @@ final class OverscanManager {
         if (dispW <= 0 || dispH <= 0) {
             return;
         }
-        FrameWarpMath.computeOverscanLayout(dispW, dispH, cfgPct, queryMaxTextureSize(), layoutScratch);
+        FrameWarpMath.computeOverscanLayout(dispW, dispH, cfgPctX, cfgPctY, queryMaxTextureSize(), layoutScratch);
         int wW = layoutScratch[0];
         int wH = layoutScratch[1];
         int mX = layoutScratch[2];
         int mY = layoutScratch[3];
-        if (wW <= dispW || wH <= dispH || mX <= 0 || mY <= 0) {
+        if ((wW <= dispW && wH <= dispH) || (mX <= 0 && mY <= 0)) {
             return;
         }
         if (VulkanFrameWarpEngine.INSTANCE.isOverscanSizeBlockedByOom(wW, wH)) {
@@ -145,7 +154,8 @@ final class OverscanManager {
             return;
         }
         plannedThisFrame = true;
-        plannedPercent = cfgPct;
+        plannedPercentX = (mX > 0) ? cfgPctX : 0;
+        plannedPercentY = (mY > 0) ? cfgPctY : 0;
         displayW = dispW;
         displayH = dispH;
         worldW = wW;
@@ -241,6 +251,29 @@ final class OverscanManager {
             return FrameWarpMath.computeOverscanFovDeg(nominalHudFovDeg, displayH, worldH);
         }
         return nominalHudFovDeg;
+    }
+
+    /**
+     * 在非独立分层手部绘制路径（Iris 光影或原版后处理链激活）进入 {@code GameRenderer#renderLevel} 时启用，
+     * 供 {@link io.tythee.mixin.ProjectionWarpMixin} 将手部透视投影的名义宽高同步为超视场宽高
+     * {@code (worldW, worldH)}，消除非等比水平/垂直超视场下的手部拉伸或偏移。
+     */
+    void beginLevelRenderHandProjection(boolean frameEligible, boolean hasPostEffects) {
+        handProjectionOverrideActive = frameEligible
+                && plannedThisFrame
+                && (worldW > displayW || worldH > displayH)
+                && (hasPostEffects || IrisDepthBridge.isIrisPipelineActive());
+    }
+
+    void endLevelRenderHandProjection() {
+        handProjectionOverrideActive = false;
+    }
+
+    boolean shouldOverrideHandProjectionSize(float width, float height) {
+        return handProjectionOverrideActive
+                && displayW > 0 && displayH > 0
+                && Math.abs(width - displayW) < 0.5f
+                && Math.abs(height - displayH) < 0.5f;
     }
 }
 //?}

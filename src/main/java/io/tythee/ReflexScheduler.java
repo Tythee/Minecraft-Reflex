@@ -204,7 +204,15 @@ public class ReflexScheduler {
     private double lastEffectiveFpsCap = 0.0;
     private long lastPresentWaitNs = 0L;
     private boolean dbgUsedSemWait = false;
-    private final VBlankPacer vblankPacer = new VBlankPacer();
+    private static final long TICK_LATE_THRESHOLD_MIN_NS = 1_000_000L;   // 1.0ms
+    private static final long TICK_LATE_THRESHOLD_MAX_NS = 5_000_000L;   // 5.0ms (标准 20Hz 的 10%)
+    private static final long TICK_ERR_SANITY_MAX_NS = 10_000_000_000L;  // 10s（排除暂停/断点毛刺）
+
+    private final DeadlinePacer deadlinePacer = DeadlinePacer.forWorldFrame();
+    private final AlignmentMonitor gpuQueueAlignMonitor = AlignmentMonitor.continuous("gpu-queue");
+    private final AlignmentMonitor tickAlignMonitor = AlignmentMonitor.deadline("tick->20hz", TICK_LATE_THRESHOLD_MAX_NS, false);
+    private long pendingTickDueNs = 0L;
+    private long pendingTickPeriodNs = 0L;
     private final long[] vblankClockScratch = new long[2];
     private final FrameDeadlinePolicy.ConsumerSignal syncConsumerSignal = new FrameDeadlinePolicy.ConsumerSignal();
     private final FrameDeadlinePolicy.ConsumerSignal nativeDisplaySignal = new FrameDeadlinePolicy.ConsumerSignal();
@@ -216,6 +224,13 @@ public class ReflexScheduler {
     private final WaitContext decoupledWaitCtx = new WaitContext();
     private long pendingTargetVBlankNs = 0L;
     private long pendingTargetVBlankPeriodNs = 0L;
+
+    // 解耦模式下因 tick() 后欠一拍鼠标而短暂让位给下一轮 pollEvents() 的待恢复世界帧状态
+    private boolean deferredDecoupledFramePending = false;
+    private long deferredDecoupledSleepNs = 0L;
+    private long deferredDecoupledTargetVBlankNs = 0L;
+    private long deferredDecoupledTargetVBlankPeriodNs = 0L;
+    private boolean deferredDecoupledAligned = false;
 
     private static final int WAIT_READY = 0;
     private static final int WAIT_SLICE_YIELD = 1;
@@ -359,6 +374,16 @@ public class ReflexScheduler {
         return Math.max(0L, estimateSimTime + estimateSubmissionTime);
     }
 
+    /** 返回当前估计的模拟阶段（Tick）耗时（纳秒）；无估计时返回 null。 */
+    public Long getEstimateSimTimeNs() {
+        return estimateSimTime;
+    }
+
+    /** 返回当前估计的渲染提交阶段（renderFrame CPU 录制）耗时（纳秒）；无估计时返回 null。 */
+    public Long getEstimateSubmissionTimeNs() {
+        return estimateSubmissionTime;
+    }
+
     /** 返回最近同步的显示器刷新率（Hz）。 */
     public double getLastRefreshRateHz() {
         return lastRefreshRateHz;
@@ -403,6 +428,22 @@ public class ReflexScheduler {
 
     long getSemSpinThresholdNs() {
         return semOvershootTracker.getSpinThresholdNs();
+    }
+
+    /**
+     * 返回主线程当前阻塞睡眠原语（Vulkan 信号量等待 / {@code parkNanos}）的自适应实测过冲估计（ns），
+     * 供解耦主循环在消费者重投影起跑前自动预留防过冲提前量，取代写死的切片上下限。
+     */
+    public long getEstimatedSliceOvershootNs() {
+        boolean semReady = VulkanSoftwareBridge.isSubmitSemaphoreWaitAvailable() && semOvershootTracker.isMeasured();
+        boolean parkReady = parkOvershootTracker.isMeasured();
+        if (semReady && parkReady) {
+            return Math.max(semOvershootTracker.getEstimatedOvershootNs(), parkOvershootTracker.getEstimatedOvershootNs());
+        }
+        if (semReady) {
+            return semOvershootTracker.getEstimatedOvershootNs();
+        }
+        return parkOvershootTracker.getEstimatedOvershootNs();
     }
 
     /**
@@ -489,7 +530,7 @@ public class ReflexScheduler {
 
     /** 返回最近一次并行 VBlank 对齐使用的周期（纳秒；未启用时为 0）。 */
     public long getLastVBlankPeriodNs() {
-        return vblankPacer.getLastPeriodNs();
+        return deadlinePacer.getLastPeriodNs();
     }
 
     /** 供原生后端同步驱动侧 FPS 上限时读取已解析的整数上限；环境尚未初始化时返回 -1 由调用方兜底。 */
@@ -532,7 +573,62 @@ public class ReflexScheduler {
 
     /** 当前是否正由并行 VBlank 精准对齐调度器控制固定 V-Sync 帧步调。 */
     public boolean isVBlankPacingActive() {
-        return !NativeLatencyBridge.isNativeSchedulingActive() && vblankPacer.isActiveLastFrame();
+        return !NativeLatencyBridge.isNativeSchedulingActive() && deadlinePacer.isActiveLastFrame();
+    }
+
+    /** 返回连续 GPU 队列对齐探针（只读观测，无错拍语义）。 */
+    public AlignmentMonitor getGpuQueueAlignMonitor() {
+        return gpuQueueAlignMonitor;
+    }
+
+    /** 返回解耦模式下 20Hz Tick 唤醒边界对齐探针（只读观测，记录实际 tick 起点相对理论到点的延迟）。 */
+    public AlignmentMonitor getTickAlignMonitor() {
+        return tickAlignMonitor;
+    }
+
+    /** 记录本轮解耦切片推导出的下一次游戏 Tick 理论触发截止点（纳秒，System.nanoTime 域）与 Tick 周期。 */
+    public void armPendingTickDeadline(long tickDueNs, long tickPeriodNs) {
+        if (tickDueNs > 0L && tickPeriodNs > 0L) {
+            this.pendingTickDueNs = tickDueNs;
+            this.pendingTickPeriodNs = tickPeriodNs;
+        } else {
+            clearPendingTickDeadline();
+        }
+    }
+
+    /** 清除待观测的解耦 Tick 截止点（同步模式、暂停/冻结或退出解耦时调用）。 */
+    public void clearPendingTickDeadline() {
+        this.pendingTickDueNs = 0L;
+        this.pendingTickPeriodNs = 0L;
+    }
+
+    private void recordPendingTickWake(long tickStartNs) {
+        long dueNs = this.pendingTickDueNs;
+        long periodNs = this.pendingTickPeriodNs;
+        if (dueNs <= 0L || periodNs <= 0L) {
+            return;
+        }
+        long errNs = tickStartNs - dueNs;
+        if (errNs < -periodNs || errNs > TICK_ERR_SANITY_MAX_NS) {
+            clearPendingTickDeadline();
+            return;
+        }
+        long lateThreshNs = Math.min(TICK_LATE_THRESHOLD_MAX_NS, Math.max(TICK_LATE_THRESHOLD_MIN_NS, periodNs / 10L));
+        tickAlignMonitor.recordDeadline(errNs, lateThreshNs);
+        // 若单轮主循环因阻塞连跑多个追赶 Tick，按 periodNs 递增以准确度量后续追赶 Tick 的延迟
+        this.pendingTickDueNs = dueNs + periodNs;
+    }
+
+    /** 返回世界侧离散截止点节拍内核。 */
+    public DeadlinePacer getDeadlinePacer() {
+        return deadlinePacer;
+    }
+
+    /** 由 1Hz 诊断日志轮转调用：清空本窗口内的对齐观测统计，保留平滑值与累计错拍计数。 */
+    public void resetAlignmentDiagWindows() {
+        gpuQueueAlignMonitor.resetWindow();
+        deadlinePacer.getMonitor().resetWindow();
+        tickAlignMonitor.resetWindow();
     }
 
     /** 手动微调(可选): 用户在配置里给的固定等待偏置, 默认 0。正=提交更晚, 负=更早。 */
@@ -577,7 +673,9 @@ public class ReflexScheduler {
     public String getInternalsString() {
         Long estGpu = getEstimateGpuTime();
         String vkSuffix = VulkanSoftwareBridge.getInternalsSuffix();
-        String vbSuffix = vblankPacer.formatInternals();
+        String vbSuffix = deadlinePacer.formatInternals();
+        String gpuAlignSuffix = gpuQueueAlignMonitor.formatWindow();
+        String tickAlignSuffix = tickAlignMonitor.formatWindow();
         String warpSuffix = io.tythee.warp.FrameWarpState.INSTANCE.getInternalsSuffix();
         String latSuffix = ReflexMetrics.getInstance().getLatencyBreakdown().formatInternals();
         StringBuilder extSuffix = new StringBuilder();
@@ -586,6 +684,12 @@ public class ReflexScheduler {
         }
         if (vbSuffix != null && !vbSuffix.isEmpty()) {
             extSuffix.append(" | ").append(vbSuffix);
+        }
+        if (gpuAlignSuffix != null && !gpuAlignSuffix.isEmpty()) {
+            extSuffix.append(" | ").append(gpuAlignSuffix);
+        }
+        if (tickAlignSuffix != null && !tickAlignSuffix.isEmpty()) {
+            extSuffix.append(" | ").append(tickAlignSuffix);
         }
         if (warpSuffix != null && !warpSuffix.isEmpty()) {
             extSuffix.append(" | ").append(warpSuffix);
@@ -740,7 +844,7 @@ public class ReflexScheduler {
         Iterator<GpuTimeCollector> iterator = gpuTimeCollectorDeque.iterator();
         long nowForSanity = System.nanoTime();
         Long estGpuForAge = getEstimateGpuTime();
-        long periodicStepNs = vblankPacer.isActiveLastFrame() ? vblankPacer.getLastPeriodNs() : 0L;
+        long periodicStepNs = deadlinePacer.isActiveLastFrame() ? deadlinePacer.getLastPeriodNs() : 0L;
         long framePeriodRefNs = Math.max(
                 Math.max(lastFrameCapIntervalNs, periodicStepNs),
                 estGpuForAge != null ? estGpuForAge : 0L);
@@ -988,10 +1092,12 @@ public class ReflexScheduler {
 
     /** SIMULATION_START: 游戏逻辑(tick)开始。该帧不 tick 时不会被调用, 下游按 0 兜底。 */
     public void beforeSimulation() {
+        long nowNs = System.nanoTime();
+        recordPendingTickWake(nowNs);
         if (currentCollector != null) {
             boolean firstTickThisFrame = (currentCollector.simulationStartTime == 0L);
             if (firstTickThisFrame) {
-                currentCollector.simulationStartTime = System.nanoTime();
+                currentCollector.simulationStartTime = nowNs;
                 NativeLatencyBridge.markSimulationStart(currentCollector.frameId);
             }
         }
@@ -1137,7 +1243,7 @@ public class ReflexScheduler {
                     && (lastFrameGpuEndTimeSystem == null || col.renderSubmitEndTime >= lastFrameGpuEndTimeSystem)) {
                 measuredSubmitGap = col.startTimeSystem - col.renderSubmitEndTime;
             }
-            vblankPacer.recordCompletedFrame(
+            deadlinePacer.recordCompletedFrame(
                     pureCpuDuration,
                     gpuDuration,
                     measuredSubmitGap,
@@ -1187,6 +1293,10 @@ public class ReflexScheduler {
                     ? Math.max(col.renderSubmitStartTime, col.renderSubmitEndTime - col.warpGpuWaitNs)
                     : col.renderSubmitEndTime;
             alignErrNs = effectiveSubmitEnd - lastFrameGpuEndTimeSystem;
+            // 原厂调度激活时，gpu-queue 对齐样本由 ReflexMetrics.recordNativeTimingReport 从同域驱动时间戳写入，避免双重计数与时钟域混用
+            if (!NativeLatencyBridge.isNativeSchedulingActive()) {
+                gpuQueueAlignMonitor.recordContinuous(alignErrNs);
+            }
         }
         dbgAlignErrNs = alignErrNs;
 
@@ -1376,6 +1486,8 @@ public class ReflexScheduler {
     }
 
     public long sleep() {
+        clearPendingTickDeadline();
+        deferredDecoupledFramePending = false;
         if (!ModConfig.INSTANCE.isReflexEnabled()) {
             checkCompletedQueries();
             // 注意: 此处提前 return, 不会走到 calculateSleepTime, 因此必须在这里把诊断量
@@ -1391,7 +1503,7 @@ public class ReflexScheduler {
             dbgUsedSemWait = false;
             pendingTargetVBlankNs = 0L;
             pendingTargetVBlankPeriodNs = 0L;
-            vblankPacer.resetTarget();
+            deadlinePacer.resetTarget();
             return 0L;
         }
 
@@ -1409,7 +1521,7 @@ public class ReflexScheduler {
                 pendingNativeSleep = true;
                 pendingTargetVBlankNs = 0L;
                 pendingTargetVBlankPeriodNs = 0L;
-                vblankPacer.resetTarget();
+                deadlinePacer.resetTarget();
                 frameFpsCapHandledAtStart = NativeLatencyBridge.isNativeFpsCapActive();
                 nextFrameCapTargetNs = 0L;
                 lastFrameCapIntervalNs = 0L;
@@ -1490,7 +1602,7 @@ public class ReflexScheduler {
             Long estLeadAfterPw = (estimateSimTime != null && estimateSubmissionTime != null)
                     ? (estimateSimTime + estimateSubmissionTime) : null;
             if (estGpuAfterPw != null && estLeadAfterPw != null) {
-                long targetVBlankNs = vblankPacer.selectTargetVBlank(
+                long targetVBlankNs = deadlinePacer.selectTarget(
                         pwEndNs, estLeadAfterPw, estGpuAfterPw,
                         syncDeadlinePlan.deadlineAnchorNs,
                         syncDeadlinePlan.baseLatticePeriodNs,
@@ -1500,13 +1612,13 @@ public class ReflexScheduler {
                     syncWaitCtx.periodicPeriodNs = syncDeadlinePlan.stepPeriodNs;
                     syncWaitCtx.periodicReason = syncDeadlinePlan.debugReason;
                 } else {
-                    vblankPacer.resetTarget();
+                    deadlinePacer.resetTarget();
                 }
             } else {
-                vblankPacer.resetTarget();
+                deadlinePacer.resetTarget();
             }
         } else {
-            vblankPacer.resetTarget();
+            deadlinePacer.resetTarget();
         }
 
         boolean usingConsumerAlign = (syncWaitCtx.targetPeriodicNs > 0L && syncWaitCtx.periodicPeriodNs > 0L);
@@ -1530,7 +1642,10 @@ public class ReflexScheduler {
             nextFrameCapTargetNs = advanceFrameCapTarget(nextFrameCapTargetNs, wakeTime, capIntervalNs);
         }
         if (usingConsumerAlign) {
-            vblankPacer.commitFrameWake(syncWaitCtx.targetPeriodicNs, syncWaitCtx.periodicPeriodNs);
+            deadlinePacer.commitTarget(
+                    syncWaitCtx.targetPeriodicNs,
+                    syncWaitCtx.periodicPeriodNs,
+                    formatWorldAlignLabel(syncWaitCtx.periodicReason));
             pendingTargetVBlankNs = syncWaitCtx.targetPeriodicNs;
             pendingTargetVBlankPeriodNs = syncWaitCtx.periodicPeriodNs;
         } else {
@@ -1563,7 +1678,7 @@ public class ReflexScheduler {
         pendingNativeSleep = true;
         pendingTargetVBlankNs = 0L;
         pendingTargetVBlankPeriodNs = 0L;
-        vblankPacer.resetTarget();
+        deadlinePacer.resetTarget();
         frameFpsCapHandledAtStart = NativeLatencyBridge.isNativeFpsCapActive();
         nextFrameCapTargetNs = 0L;
         lastFrameCapIntervalNs = 0L;
@@ -1608,6 +1723,61 @@ public class ReflexScheduler {
     /** 重置解耦模式跨迭代帧首等待累计态（退出解耦模式、切菜单或重建交换链时调用）。 */
     public void resetDecoupledWaitState() {
         decoupledWaitCtx.reset();
+        clearPendingTickDeadline();
+        deferredDecoupledFramePending = false;
+        deferredDecoupledSleepNs = 0L;
+        deferredDecoupledTargetVBlankNs = 0L;
+        deferredDecoupledTargetVBlankPeriodNs = 0L;
+        deferredDecoupledAligned = false;
+    }
+
+    /**
+     * 当本轮解耦迭代在 {@code tick()} 结束后、进入 {@code renderFrame()} 前因欠异步重投影一拍鼠标而让位时调用：
+     * 安全撤回尚未开始渲染提交的 {@code currentCollector}，保留本帧已算好的目标拍点与休眠统计，
+     * 供紧接着下一轮主循环（跑完一次 {@code pollEvents()} 后）通过 {@link #resumeDeferredDecoupledFrame} 零等待恢复。
+     */
+    public boolean deferCurrentDecoupledFrame() {
+        GpuTimeCollector col = currentCollector;
+        if (col == null || col.startQueryInserted || col.renderSubmitStartTime > 0L) {
+            return false;
+        }
+        deferredDecoupledFramePending = true;
+        deferredDecoupledSleepNs = col.sleepDurationNs;
+        deferredDecoupledTargetVBlankNs = col.targetVBlankNs;
+        deferredDecoupledTargetVBlankPeriodNs = col.targetVBlankPeriodNs;
+        deferredDecoupledAligned = col.alignmentPerformed;
+        if (gpuTimeCollectorDeque.peekLast() == col) {
+            gpuTimeCollectorDeque.pollLast();
+        } else {
+            gpuTimeCollectorDeque.remove(col);
+        }
+        collectorPool.returnObject(col);
+        currentCollector = null;
+        return true;
+    }
+
+    /** 当前是否存在因让位给鼠标轮询而被顺延到本轮立即渲染的解耦世界帧。 */
+    public boolean hasDeferredDecoupledFrame() {
+        return deferredDecoupledFramePending;
+    }
+
+    /** 紧接着让位轮次之后零等待恢复被顺延的解耦世界帧。 */
+    public boolean resumeDeferredDecoupledFrame(long wakeTimeNs) {
+        if (!deferredDecoupledFramePending) {
+            return false;
+        }
+        long sleepNs = deferredDecoupledSleepNs;
+        pendingTargetVBlankNs = deferredDecoupledTargetVBlankNs;
+        pendingTargetVBlankPeriodNs = deferredDecoupledTargetVBlankPeriodNs;
+        pendingAligned = deferredDecoupledAligned;
+        pendingNativeSleep = false;
+        deferredDecoupledFramePending = false;
+        deferredDecoupledSleepNs = 0L;
+        deferredDecoupledTargetVBlankNs = 0L;
+        deferredDecoupledTargetVBlankPeriodNs = 0L;
+        deferredDecoupledAligned = false;
+        startFrame(wakeTimeNs, sleepNs);
+        return true;
     }
 
     public boolean pollDecoupledFrameWake(
@@ -1685,7 +1855,7 @@ public class ReflexScheduler {
         if (!hasFreshPhase && decoupledWaitCtx.targetPeriodicNs > 0L) {
             decoupledWaitCtx.targetPeriodicNs = 0L;
             decoupledWaitCtx.periodicPeriodNs = 0L;
-            vblankPacer.resetTarget();
+            deadlinePacer.resetTarget();
         }
 
         boolean firstSliceOfFrame = (decoupledWaitCtx.waitOriginNs == 0L);
@@ -1707,7 +1877,7 @@ public class ReflexScheduler {
                     estGpuInit,
                     decoupledDeadlinePlan);
             if (decoupledDeadlinePlan.usesConsumerAlignment() && estGpuInit != null && estLeadInit != null) {
-                long deadlineTarget = vblankPacer.selectTargetVBlank(
+                long deadlineTarget = deadlinePacer.selectTarget(
                         sliceStartNs,
                         estLeadInit,
                         estGpuInit,
@@ -1719,10 +1889,10 @@ public class ReflexScheduler {
                     decoupledWaitCtx.periodicPeriodNs = decoupledDeadlinePlan.stepPeriodNs;
                     decoupledWaitCtx.periodicReason = decoupledDeadlinePlan.debugReason;
                 } else {
-                    vblankPacer.resetTarget();
+                    deadlinePacer.resetTarget();
                 }
             } else {
-                vblankPacer.resetTarget();
+                deadlinePacer.resetTarget();
             }
         }
 
@@ -1800,7 +1970,7 @@ public class ReflexScheduler {
         if (curGpu == null || curLead == null) {
             return 0L;
         }
-        return vblankPacer.computeRemainingWaitNs(nowNs, targetDeadlineNs, curLead, curGpu, periodNs);
+        return deadlinePacer.computeRemainingWaitNs(nowNs, targetDeadlineNs, curLead, curGpu, periodNs);
     }
 
     private boolean isWakeReadyNow(WaitContext ctx, long capTargetNs) {
@@ -1836,37 +2006,56 @@ public class ReflexScheduler {
             // 解耦队列深度硬门禁：RenderPearl commandPools 深度为 2，绝不在 >=2 帧未完工时进入 renderFrame()
             if (sliced && inFlightWorldFrames >= 2) {
                 long remainSlice = sliceDeadlineNs - now;
-                if (remainSlice <= 100_000L) {
+                if (remainSlice <= 0L) {
                     return WAIT_SLICE_YIELD;
                 }
+                long sliceSpinCap = io.tythee.warp.FrameWarpPacing.MAX_SLICE_SPIN_NS;
                 if (earliestInFlightSubmitIdx > 0L && VulkanSoftwareBridge.isSubmitSemaphoreWaitAvailable()) {
-                    long wStart = System.nanoTime();
-                    int semRes = VulkanSoftwareBridge.waitForSubmitCompletion(earliestInFlightSubmitIdx, remainSlice);
-                    long wElapsed = Math.max(0L, System.nanoTime() - wStart);
-                    ctx.waitAccumNs += wElapsed;
-                    if (semRes == VulkanSoftwareBridge.SEM_WAIT_SIGNALED) {
-                        ctx.usedSemWait = true;
-                        ctx.lastSignaledSubmitIndex = Math.max(ctx.lastSignaledSubmitIndex, earliestInFlightSubmitIdx);
-                        inFlightWorldFrames = Math.max(0, inFlightWorldFrames - 1);
-                        continue;
-                    } else if (semRes == VulkanSoftwareBridge.SEM_WAIT_TIMEOUT) {
-                        ctx.usedSemWait = true;
-                        recordSemWaitOvershootNs(wElapsed, remainSlice);
+                    long sliceSemSpin = Math.min(getSemSpinThresholdNs(), sliceSpinCap);
+                    if (remainSlice <= sliceSemSpin) {
+                        long spStart = System.nanoTime();
+                        spinUntil(sliceDeadlineNs);
+                        ctx.waitAccumNs += Math.max(0L, System.nanoTime() - spStart);
                         return WAIT_SLICE_YIELD;
                     }
+                    long waitBudget = remainSlice - sliceSemSpin;
+                    if (waitBudget >= SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS) {
+                        long wStart = System.nanoTime();
+                        int semRes = VulkanSoftwareBridge.waitForSubmitCompletion(earliestInFlightSubmitIdx, waitBudget);
+                        long wElapsed = Math.max(0L, System.nanoTime() - wStart);
+                        ctx.waitAccumNs += wElapsed;
+                        if (semRes == VulkanSoftwareBridge.SEM_WAIT_SIGNALED) {
+                            ctx.usedSemWait = true;
+                            ctx.lastSignaledSubmitIndex = Math.max(ctx.lastSignaledSubmitIndex, earliestInFlightSubmitIdx);
+                            inFlightWorldFrames = Math.max(0, inFlightWorldFrames - 1);
+                            continue;
+                        } else if (semRes == VulkanSoftwareBridge.SEM_WAIT_TIMEOUT) {
+                            ctx.usedSemWait = true;
+                            recordSemWaitOvershootNs(wElapsed, waitBudget);
+                            continue;
+                        }
+                    }
+                }
+                long sliceParkSpin = Math.min(getSpinThresholdNs(), sliceSpinCap);
+                if (remainSlice <= sliceParkSpin) {
+                    long spStart = System.nanoTime();
+                    spinUntil(sliceDeadlineNs);
+                    ctx.waitAccumNs += Math.max(0L, System.nanoTime() - spStart);
+                    return WAIT_SLICE_YIELD;
+                }
+                long pBudget = Math.min(remainSlice - sliceParkSpin, PARK_QUANTUM_NS);
+                if (pBudget < SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS) {
+                    long spStart = System.nanoTime();
+                    spinUntil(sliceDeadlineNs);
+                    ctx.waitAccumNs += Math.max(0L, System.nanoTime() - spStart);
+                    return WAIT_SLICE_YIELD;
                 }
                 long pStart = System.nanoTime();
-                LockSupport.parkNanos(remainSlice);
+                LockSupport.parkNanos(pBudget);
                 long pElapsed = Math.max(0L, System.nanoTime() - pStart);
                 ctx.waitAccumNs += pElapsed;
-                recordParkOvershootNs(pElapsed, remainSlice);
-                return WAIT_SLICE_YIELD;
-            }
-
-            if (now >= frameDeadlineNs) {
-                dbgSleepReason = "capped";
-                warnSleepCapped(maxSleepBudgetNs, maxSleepBudgetNs);
-                return WAIT_CAPPED;
+                recordParkOvershootNs(pElapsed, pBudget);
+                continue;
             }
 
             Long gpuAlignSleep = calculateSleepTime();
@@ -1893,14 +2082,18 @@ public class ReflexScheduler {
                 return WAIT_READY;
             }
 
-            long remainingFrameNs = frameDeadlineNs - now;
-            if (sleepTime > remainingFrameNs) {
-                warnSleepCapped(sleepTime, maxSleepBudgetNs);
-                sleepTime = remainingFrameNs;
-            }
-            if (sleepTime <= 0L) {
+            // 解耦切片模式下，切片间隙主线程在执行 tick()/pollEvents()，不可用挂钟 (now - waitOriginNs)
+            // 把慢 Tick 耗时误算成调度器等待超时，必须按本帧真实累计等待时间 ctx.waitAccumNs 结算预算。
+            long elapsedWaitNs = sliced ? ctx.waitAccumNs : Math.max(0L, now - ctx.waitOriginNs);
+            long remainingFrameNs = maxSleepBudgetNs - elapsedWaitNs;
+            if (remainingFrameNs <= 0L) {
                 dbgSleepReason = "capped";
+                warnSleepCapped(elapsedWaitNs + sleepTime, maxSleepBudgetNs);
                 return WAIT_CAPPED;
+            }
+            if (sleepTime > remainingFrameNs) {
+                warnSleepCapped(elapsedWaitNs + sleepTime, maxSleepBudgetNs);
+                sleepTime = remainingFrameNs;
             }
 
             // 仅当 GPU 对齐本身主导本帧节拍时才标记为“执行过对齐”（避免空闲锁帧/周期截止点空档污染 AlignErr）
@@ -1909,6 +2102,10 @@ public class ReflexScheduler {
             }
 
             long remainSlice = sliced ? (sliceDeadlineNs - now) : Long.MAX_VALUE;
+            if (sliced && remainSlice <= 0L) {
+                return WAIT_SLICE_YIELD;
+            }
+            long sliceSpinCap = io.tythee.warp.FrameWarpPacing.MAX_SLICE_SPIN_NS;
             long semTarget = (earliestInFlightSubmitIdx > ctx.lastSignaledSubmitIndex)
                     ? earliestInFlightSubmitIdx
                     : findEarliestPendingSubmitIndex(ctx.lastSignaledSubmitIndex);
@@ -1916,6 +2113,7 @@ public class ReflexScheduler {
 
             if (canSemWait) {
                 long semSpinMarginNs = getSemSpinThresholdNs();
+                long sliceSemSpinNs = Math.min(semSpinMarginNs, sliceSpinCap);
                 if (sleepTime <= semSpinMarginNs + (sliced ? 100_000L : 0L)) {
                     if (!sliced || sleepTime <= remainSlice) {
                         long spStart = System.nanoTime();
@@ -1923,16 +2121,38 @@ public class ReflexScheduler {
                         ctx.waitAccumNs += Math.max(0L, System.nanoTime() - spStart);
                         return WAIT_READY;
                     }
+                    if (remainSlice <= sliceSpinCap) {
+                        long spStart = System.nanoTime();
+                        spinUntil(sliceDeadlineNs);
+                        ctx.waitAccumNs += Math.max(0L, System.nanoTime() - spStart);
+                        return WAIT_SLICE_YIELD;
+                    }
                     if (now - sliceStartNs > 100_000L) {
                         return WAIT_SLICE_YIELD;
                     }
+                } else if (sliced && remainSlice <= sliceSemSpinNs) {
+                    long spStart = System.nanoTime();
+                    spinUntil(sliceDeadlineNs);
+                    ctx.waitAccumNs += Math.max(0L, System.nanoTime() - spStart);
+                    if (isWakeReadyNow(ctx, capTargetNs)) {
+                        return WAIT_READY;
+                    }
+                    return WAIT_SLICE_YIELD;
                 } else {
                     long maxSafeWait = sleepTime - semSpinMarginNs;
-                    long waitBudgetNs = sliced ? Math.min(remainSlice, maxSafeWait) : maxSafeWait;
-                    if (sliced && waitBudgetNs <= 100_000L) {
+                    long maxSafeSliceWait = sliced ? (remainSlice - sliceSemSpinNs) : Long.MAX_VALUE;
+                    long waitBudgetNs = sliced ? Math.min(maxSafeSliceWait, maxSafeWait) : maxSafeWait;
+                    if (sliced && waitBudgetNs < SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS) {
+                        if (remainSlice <= sliceSpinCap) {
+                            long spStart = System.nanoTime();
+                            spinUntil(sliceDeadlineNs);
+                            ctx.waitAccumNs += Math.max(0L, System.nanoTime() - spStart);
+                        }
+                        if (isWakeReadyNow(ctx, capTargetNs)) {
+                            return WAIT_READY;
+                        }
                         return WAIT_SLICE_YIELD;
                     }
-                    boolean stoppedBeforeSpin = (!sliced || maxSafeWait < remainSlice);
                     long wStart = System.nanoTime();
                     int semRes = VulkanSoftwareBridge.waitForSubmitCompletion(semTarget, waitBudgetNs);
                     long wElapsed = Math.max(0L, System.nanoTime() - wStart);
@@ -1944,18 +2164,13 @@ public class ReflexScheduler {
                     } else if (semRes == VulkanSoftwareBridge.SEM_WAIT_TIMEOUT) {
                         ctx.usedSemWait = true;
                         recordSemWaitOvershootNs(wElapsed, waitBudgetNs);
-                        if (stoppedBeforeSpin) {
-                            continue;
-                        }
-                        if (isWakeReadyNow(ctx, capTargetNs)) {
-                            return WAIT_READY;
-                        }
-                        return WAIT_SLICE_YIELD;
+                        continue;
                     }
                 }
             }
 
             long spinThresholdNs = getSpinThresholdNs();
+            long sliceParkSpinNs = Math.min(spinThresholdNs, sliceSpinCap);
             long maxSafePark = sleepTime - spinThresholdNs;
             if (maxSafePark < SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS) {
                 if (!sliced || sleepTime <= remainSlice) {
@@ -1964,33 +2179,42 @@ public class ReflexScheduler {
                     ctx.waitAccumNs += Math.max(0L, System.nanoTime() - spStart);
                     return WAIT_READY;
                 }
-                if (now - sliceStartNs <= 100_000L && remainSlice > 100_000L) {
+                if (remainSlice <= sliceSpinCap) {
                     long spStart = System.nanoTime();
                     spinUntil(sliceDeadlineNs);
                     ctx.waitAccumNs += Math.max(0L, System.nanoTime() - spStart);
                 }
                 return WAIT_SLICE_YIELD;
             }
-
-            long parkBudget = parkOvershootTracker.computeSleepBudgetNs(
-                    sleepTime,
-                    sliced ? Math.min(remainSlice, PARK_QUANTUM_NS) : PARK_QUANTUM_NS);
-            if (parkBudget <= 0L || (sliced && parkBudget < SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS)) {
+            if (sliced && remainSlice <= sliceParkSpinNs) {
+                long spStart = System.nanoTime();
+                spinUntil(sliceDeadlineNs);
+                ctx.waitAccumNs += Math.max(0L, System.nanoTime() - spStart);
+                if (isWakeReadyNow(ctx, capTargetNs)) {
+                    return WAIT_READY;
+                }
                 return WAIT_SLICE_YIELD;
             }
-            boolean stoppedBeforeSpin = (!sliced || maxSafePark < remainSlice);
+
+            long sliceParkChunk = sliced ? Math.min(remainSlice - sliceParkSpinNs, PARK_QUANTUM_NS) : PARK_QUANTUM_NS;
+            long parkBudget = parkOvershootTracker.computeSleepBudgetNs(sleepTime, sliceParkChunk);
+            if (parkBudget <= 0L || (sliced && parkBudget < SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS)) {
+                if (sliced && remainSlice <= sliceSpinCap) {
+                    long spStart = System.nanoTime();
+                    spinUntil(sliceDeadlineNs);
+                    ctx.waitAccumNs += Math.max(0L, System.nanoTime() - spStart);
+                    if (isWakeReadyNow(ctx, capTargetNs)) {
+                        return WAIT_READY;
+                    }
+                }
+                return WAIT_SLICE_YIELD;
+            }
             long pStart = System.nanoTime();
             LockSupport.parkNanos(parkBudget);
             long pElapsed = Math.max(0L, System.nanoTime() - pStart);
             ctx.waitAccumNs += pElapsed;
             recordParkOvershootNs(pElapsed, parkBudget);
-            if (!sliced || stoppedBeforeSpin || System.nanoTime() < sliceDeadlineNs - 100_000L) {
-                continue;
-            }
-            if (isWakeReadyNow(ctx, capTargetNs)) {
-                return WAIT_READY;
-            }
-            return WAIT_SLICE_YIELD;
+            continue;
         }
     }
 
@@ -1999,11 +2223,14 @@ public class ReflexScheduler {
             nextFrameCapTargetNs = advanceFrameCapTarget(nextFrameCapTargetNs, wakeTime, capIntervalNs);
         }
         if (decoupledWaitCtx.targetPeriodicNs > 0L && decoupledWaitCtx.periodicPeriodNs > 0L) {
-            vblankPacer.commitFrameWake(decoupledWaitCtx.targetPeriodicNs, decoupledWaitCtx.periodicPeriodNs);
+            deadlinePacer.commitTarget(
+                    decoupledWaitCtx.targetPeriodicNs,
+                    decoupledWaitCtx.periodicPeriodNs,
+                    formatWorldAlignLabel(decoupledWaitCtx.periodicReason));
             pendingTargetVBlankNs = decoupledWaitCtx.targetPeriodicNs;
             pendingTargetVBlankPeriodNs = decoupledWaitCtx.periodicPeriodNs;
         } else {
-            vblankPacer.resetTarget();
+            deadlinePacer.resetTarget();
             pendingTargetVBlankNs = 0L;
             pendingTargetVBlankPeriodNs = 0L;
         }
@@ -2015,5 +2242,12 @@ public class ReflexScheduler {
         resetDecoupledWaitState();
         startFrame(wakeTime, totalWaitNs);
         return true;
+    }
+
+    private static String formatWorldAlignLabel(String reason) {
+        if (reason == null || reason.isEmpty()) {
+            return "world->vblank";
+        }
+        return "world->" + reason;
     }
 }

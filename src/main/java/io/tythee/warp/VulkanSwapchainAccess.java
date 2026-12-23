@@ -29,6 +29,10 @@ public interface VulkanSwapchainAccess {
 
     int reflex$getPresentMode();
 
+    int reflex$getSwapchainImageFormat();
+
+    boolean reflex$isAsyncComputePresentSupported();
+
     void reflex$markSuboptimal();
 
     void reflex$markOutOfDate();

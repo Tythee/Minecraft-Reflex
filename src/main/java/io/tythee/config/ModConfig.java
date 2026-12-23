@@ -101,7 +101,8 @@ public class ModConfig {
     private LatencyBackendMode latencyBackendMode = LatencyBackendMode.AUTO;
     private FrameWarpMode frameWarpMode = FrameWarpMode.OFF;
     private int frameWarpTargetFps = 0;
-    private int frameWarpOverscanPercent = 0;
+    private int frameWarpOverscanXPercent = 0;
+    private int frameWarpOverscanYPercent = 0;
     private boolean lowLatencyBoost = false;
     private boolean syncNativeFpsLimit = true;
     private boolean frameStartFpsCap = true;
@@ -154,12 +155,26 @@ public class ModConfig {
         }
     }
 
-    public int getFrameWarpOverscanPercent() {
-        return frameWarpOverscanPercent;
+    public int getFrameWarpOverscanXPercent() {
+        return frameWarpOverscanXPercent;
     }
 
-    public void setFrameWarpOverscanPercent(int percent) {
-        this.frameWarpOverscanPercent = Math.max(0, Math.min(40, percent));
+    public void setFrameWarpOverscanXPercent(int percent) {
+        this.frameWarpOverscanXPercent = Math.max(0, Math.min(40, percent));
+    }
+
+    public int getFrameWarpOverscanYPercent() {
+        return frameWarpOverscanYPercent;
+    }
+
+    public void setFrameWarpOverscanYPercent(int percent) {
+        this.frameWarpOverscanYPercent = Math.max(0, Math.min(40, percent));
+    }
+
+    public static String formatOverscanPercent(int xPercent, int yPercent) {
+        int x = Math.max(0, xPercent);
+        int y = Math.max(0, yPercent);
+        return (x == y) ? (x + "%") : (x + "x" + y + "%");
     }
 
     public boolean isLowLatencyBoost() {
@@ -280,19 +295,32 @@ public class ModConfig {
             if (config == null) {
                 return null;
             }
-            // 键名迁移: 历史顺序为 manualWaitOffsetNs(纳秒) → manualWaitOffsetMs(毫秒)
-            // → manualSleepOffsetMs(随控制面词汇统一)。Gson 按字段名读写, 若不回退读旧键,
-            // 老配置里的偏移量会被静默当作 0, 表现为"升级后手动偏移丢失"。
-            if (config.manualSleepOffsetMs == 0.0) {
+            // 键名迁移:
+            // 1) manualWaitOffsetNs(纳秒) → manualWaitOffsetMs(毫秒) → manualSleepOffsetMs
+            // 2) frameWarpOverscanPercent(旧统一百分比) → frameWarpOverscanXPercent / frameWarpOverscanYPercent
+            // 用已建好的 Gson 实例反序列化, 而不是 JsonParser.parseString ——
+            // 后者是 Gson 2.8.6+ 才有的静态方法, 1.17.x 自带的 Gson 2.8.0 上没有。
+            if (config.manualSleepOffsetMs == 0.0
+                    || config.frameWarpOverscanXPercent == 0
+                    || config.frameWarpOverscanYPercent == 0) {
                 try {
-                    // 用已建好的 Gson 实例反序列化, 而不是 JsonParser.parseString ——
-                    // 后者是 Gson 2.8.6+ 才有的静态方法, 1.17.x 自带的 Gson 2.8.0 上没有。
                     com.google.gson.JsonObject obj = gson.fromJson(trimmed, com.google.gson.JsonObject.class);
-                    if (obj != null && !obj.has("manualSleepOffsetMs")) {
-                        if (obj.has("manualWaitOffsetMs")) {
-                            config.manualSleepOffsetMs = obj.get("manualWaitOffsetMs").getAsDouble();
-                        } else if (obj.has("manualWaitOffsetNs")) {
-                            config.manualSleepOffsetMs = obj.get("manualWaitOffsetNs").getAsLong() / 1_000_000.0;
+                    if (obj != null) {
+                        if (config.manualSleepOffsetMs == 0.0 && !obj.has("manualSleepOffsetMs")) {
+                            if (obj.has("manualWaitOffsetMs")) {
+                                config.manualSleepOffsetMs = obj.get("manualWaitOffsetMs").getAsDouble();
+                            } else if (obj.has("manualWaitOffsetNs")) {
+                                config.manualSleepOffsetMs = obj.get("manualWaitOffsetNs").getAsLong() / 1_000_000.0;
+                            }
+                        }
+                        if (obj.has("frameWarpOverscanPercent")) {
+                            int legacyOs = obj.get("frameWarpOverscanPercent").getAsInt();
+                            if (!obj.has("frameWarpOverscanXPercent")) {
+                                config.frameWarpOverscanXPercent = legacyOs;
+                            }
+                            if (!obj.has("frameWarpOverscanYPercent")) {
+                                config.frameWarpOverscanYPercent = legacyOs;
+                            }
                         }
                     }
                 } catch (Throwable ignored) {
@@ -305,7 +333,8 @@ public class ModConfig {
                 config.frameWarpMode = FrameWarpMode.OFF;
             }
             config.setFrameWarpTargetFps(config.frameWarpTargetFps);
-            config.setFrameWarpOverscanPercent(config.frameWarpOverscanPercent);
+            config.setFrameWarpOverscanXPercent(config.frameWarpOverscanXPercent);
+            config.setFrameWarpOverscanYPercent(config.frameWarpOverscanYPercent);
             config.setCustomFpsLimit(config.customFpsLimit);
             return config;
         } catch (Exception e) {
@@ -343,8 +372,9 @@ public class ModConfig {
     /** 全部配置项的一行摘要: 启动时与每次改动后写入日志, 便于事后确认"当时是什么设置"。 */
     public String toLogString() {
         return String.format(Locale.ROOT,
-                "[Reflex Config] reflexEnabled=%s | backendMode=%s | frameWarpMode=%s | frameWarpTargetFps=%d | frameWarpOverscan=%d%% | boost=%s | syncFpsLimit=%s | frameStartFpsCap=%s | vrrAutoFpsCap=%s | customFpsLimit=%d | vulkanPresentWait=%s | vulkanSemaphoreWait=%s | manualSleepOffsetMs=%.3f | timelineDiagram=%s | showLatencyMetrics=%s | enableDiagnosticLogging=%s",
-                reflexEnabled, getLatencyBackendMode(), getFrameWarpMode(), frameWarpTargetFps, frameWarpOverscanPercent,
+                "[Reflex Config] reflexEnabled=%s | backendMode=%s | frameWarpMode=%s | frameWarpTargetFps=%d | frameWarpOverscan=%s | boost=%s | syncFpsLimit=%s | frameStartFpsCap=%s | vrrAutoFpsCap=%s | customFpsLimit=%d | vulkanPresentWait=%s | vulkanSemaphoreWait=%s | manualSleepOffsetMs=%.3f | timelineDiagram=%s | showLatencyMetrics=%s | enableDiagnosticLogging=%s",
+                reflexEnabled, getLatencyBackendMode(), getFrameWarpMode(), frameWarpTargetFps,
+                formatOverscanPercent(frameWarpOverscanXPercent, frameWarpOverscanYPercent),
                 lowLatencyBoost, syncNativeFpsLimit,
                 frameStartFpsCap, vrrAutoFpsCap, customFpsLimit, vulkanPresentWait, vulkanSemaphoreWait,
                 manualSleepOffsetMs, timelineDiagram, showLatencyMetrics, enableDiagnosticLogging);
@@ -353,12 +383,12 @@ public class ModConfig {
     /** 精简开关摘要: 只含影响调度行为的项, 随逐秒诊断日志输出。 */
     public String toShortLogString() {
         return String.format(Locale.ROOT,
-                "reflex:%s mode:%s warp:%s(fps:%d,os:%d%%) boost:%s cap:%s(vrr:%s,custom:%d) pw:%s sem:%s manualOffset:%+.3fms",
+                "reflex:%s mode:%s warp:%s(fps:%d,os:%s) boost:%s cap:%s(vrr:%s,custom:%d) pw:%s sem:%s manualOffset:%+.3fms",
                 reflexEnabled ? "on" : "off",
                 getLatencyBackendMode().name().toLowerCase(Locale.ROOT),
                 getFrameWarpMode().name().toLowerCase(Locale.ROOT),
                 frameWarpTargetFps,
-                frameWarpOverscanPercent,
+                formatOverscanPercent(frameWarpOverscanXPercent, frameWarpOverscanYPercent),
                 lowLatencyBoost ? "on" : "off",
                 frameStartFpsCap ? "on" : "off",
                 vrrAutoFpsCap ? "on" : "off",

@@ -122,6 +122,10 @@ public class ReflexMetrics {
         boolean alignOk = prevGpuEnd > 0L && report.renderSubmitEndNs > 0L && report.gpuRenderEndNs > prevGpuEnd;
         double alignErrMs = alignOk ? ((report.renderSubmitEndNs - prevGpuEnd) / 1_000_000.0) : 0.0;
         this.nativeAlignErrValid = alignOk;
+        if (alignOk && NativeLatencyBridge.isNativeSchedulingActive()) {
+            ReflexClient.getScheduler().getGpuQueueAlignMonitor()
+                    .recordContinuous(report.renderSubmitEndNs - prevGpuEnd);
+        }
 
         if (nativeReportCount == 0) {
             smoothNativePcMs = pcMs;
@@ -182,6 +186,7 @@ public class ReflexMetrics {
                 LOGGER.info(formatNativeTimingsLog(report, lastNativeSleepNs, prevGpuEnd));
                 LOGGER.info(ReflexClient.getScheduler().getInternalsString());
             }
+            ReflexClient.getScheduler().resetAlignmentDiagWindows();
             lastLogTimeNs = now;
         }
     }
@@ -482,6 +487,7 @@ public class ReflexMetrics {
                 // 诊断: 等待计算的内部量与全部估计量, 用于还原"本次为什么等 0ms 还是 4ms"
                 LOGGER.info(ReflexClient.getScheduler().getInternalsString());
             }
+            ReflexClient.getScheduler().resetAlignmentDiagWindows();
             lastLogTimeNs = now;
             framesSinceLastLog = 0;
             starveCount = 0;
@@ -713,7 +719,9 @@ public class ReflexMetrics {
                 vsText = vsText + "+VBlank";
             }
             String vsShort = (vsBadge != null) ? vsBadge : "Off";
-            String queueText = warp.isDedicatedQueueActive() ? "独立队列" : "共享队列";
+            String queueText = warp.isAsyncComputeQueueActive()
+                    ? "异步计算队列"
+                    : (warp.isDedicatedQueueActive() ? "独立队列" : "共享队列");
 
             list.add(pickHeader(maxWidthPx, widthMeasurer,
                     String.format(Locale.ROOT,

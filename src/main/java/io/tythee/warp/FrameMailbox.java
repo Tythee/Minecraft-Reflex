@@ -53,6 +53,16 @@ public final class FrameMailbox {
         public final boolean valid;
         public final WeakReference<Object> levelRef;
         public final long continuityEpoch;
+        /** 异步位置现算运动段（当前 Tick 内严格钳制在 [moveSegBasePartial, 1.0]，绝不跨 Tick 外推）。 */
+        public final boolean hasMoveSegment;
+        public final long moveSegAnchorNs;
+        public final float moveSegBasePartial;
+        public final double moveSegMsptNs;
+        public final double moveVelX;
+        public final double moveVelY;
+        public final double moveVelZ;
+        /** 异步 6DoF 专用无死区自适应 Tick 轨迹快照（零外推，覆盖任意时刻的慢 Tick 与抖动插值）。 */
+        public final TickTrajectoryBuffer.Snapshot tickTrajectory;
 
         public LiveCameraPose(
                 long sequence,
@@ -112,6 +122,76 @@ public final class FrameMailbox {
                 Matrix4fc projMatrix,
                 Object levelObj,
                 long continuityEpoch) {
+            this(sequence, timestampNs, viewOriginNs, moveOriginNs,
+                    camPosX, camPosY, camPosZ,
+                    rawCamPosX, rawCamPosY, rawCamPosZ,
+                    yRot, xRot,
+                    viewRotMatrix, rawViewRotMatrix, projMatrix,
+                    levelObj, continuityEpoch,
+                    false, 0L, 1.0f, 0.0, 0.0, 0.0, 0.0);
+        }
+
+        public LiveCameraPose(
+                long sequence,
+                long timestampNs,
+                long viewOriginNs,
+                long moveOriginNs,
+                double camPosX,
+                double camPosY,
+                double camPosZ,
+                double rawCamPosX,
+                double rawCamPosY,
+                double rawCamPosZ,
+                float yRot,
+                float xRot,
+                Matrix4fc viewRotMatrix,
+                Matrix4fc rawViewRotMatrix,
+                Matrix4fc projMatrix,
+                Object levelObj,
+                long continuityEpoch,
+                boolean hasMoveSegment,
+                long moveSegAnchorNs,
+                float moveSegBasePartial,
+                double moveSegMsptNs,
+                double moveVelX,
+                double moveVelY,
+                double moveVelZ) {
+            this(sequence, timestampNs, viewOriginNs, moveOriginNs,
+                    camPosX, camPosY, camPosZ,
+                    rawCamPosX, rawCamPosY, rawCamPosZ,
+                    yRot, xRot,
+                    viewRotMatrix, rawViewRotMatrix, projMatrix,
+                    levelObj, continuityEpoch,
+                    hasMoveSegment, moveSegAnchorNs, moveSegBasePartial, moveSegMsptNs,
+                    moveVelX, moveVelY, moveVelZ, null);
+        }
+
+        public LiveCameraPose(
+                long sequence,
+                long timestampNs,
+                long viewOriginNs,
+                long moveOriginNs,
+                double camPosX,
+                double camPosY,
+                double camPosZ,
+                double rawCamPosX,
+                double rawCamPosY,
+                double rawCamPosZ,
+                float yRot,
+                float xRot,
+                Matrix4fc viewRotMatrix,
+                Matrix4fc rawViewRotMatrix,
+                Matrix4fc projMatrix,
+                Object levelObj,
+                long continuityEpoch,
+                boolean hasMoveSegment,
+                long moveSegAnchorNs,
+                float moveSegBasePartial,
+                double moveSegMsptNs,
+                double moveVelX,
+                double moveVelY,
+                double moveVelZ,
+                TickTrajectoryBuffer.Snapshot tickTrajectory) {
             this.sequence = sequence;
             this.timestampNs = timestampNs;
             this.viewOriginNs = (viewOriginNs > 0L) ? viewOriginNs : timestampNs;
@@ -142,9 +222,87 @@ public final class FrameMailbox {
                     && Double.isFinite(camPosX) && Double.isFinite(camPosY) && Double.isFinite(camPosZ);
             this.levelRef = (levelObj != null) ? new WeakReference<>(levelObj) : null;
             this.continuityEpoch = continuityEpoch;
+            boolean segValid = hasMoveSegment
+                    && moveSegAnchorNs > 0L
+                    && Float.isFinite(moveSegBasePartial)
+                    && Double.isFinite(moveSegMsptNs) && moveSegMsptNs >= 1_000_000.0
+                    && Double.isFinite(moveVelX) && Double.isFinite(moveVelY) && Double.isFinite(moveVelZ);
+            this.hasMoveSegment = segValid;
+            this.moveSegAnchorNs = segValid ? moveSegAnchorNs : 0L;
+            this.moveSegBasePartial = segValid ? Math.max(0.0f, Math.min(1.0f, moveSegBasePartial)) : 1.0f;
+            this.moveSegMsptNs = segValid ? moveSegMsptNs : 0.0;
+            this.moveVelX = segValid ? moveVelX : 0.0;
+            this.moveVelY = segValid ? moveVelY : 0.0;
+            this.moveVelZ = segValid ? moveVelZ : 0.0;
+            this.tickTrajectory = (tickTrajectory != null && tickTrajectory.isUsable()
+                    && tickTrajectory.continuityEpoch == continuityEpoch)
+                    ? tickTrajectory : null;
         }
 
-        /** 完整比对世界归属、连续性纪元、双精度坐标、3x3 视图旋转矩阵与投影内参。 */
+        /**
+         * 优先使用无死区自适应 Tick 轨迹缓冲与平滑播放头在任意时刻 {@code evalTimeNs} 无锁现算精确 6DoF 相机坐标；
+         * 当尚未积累首批 Tick 轨迹或自定义相机 Mod 接管位置时，自动无缝回退至单段现算或静态坐标。
+         */
+        public long evaluatePositionAt(
+                long evalTimeNs,
+                boolean useFoldedSpace,
+                TickTrajectoryBuffer.Playhead playhead,
+                double[] outPos) {
+            if (this.tickTrajectory != null && playhead != null) {
+                double offX = useFoldedSpace ? (this.camPosX - this.rawCamPosX) : 0.0;
+                double offY = useFoldedSpace ? (this.camPosY - this.rawCamPosY) : 0.0;
+                double offZ = useFoldedSpace ? (this.camPosZ - this.rawCamPosZ) : 0.0;
+                long clk = playhead.evaluate(this.tickTrajectory, evalTimeNs, offX, offY, offZ, outPos);
+                if (clk > 0L) {
+                    return clk;
+                }
+            }
+            return evaluatePositionAt(evalTimeNs, useFoldedSpace, outPos);
+        }
+
+        /**
+         * 在异步接收器线程按当前单调时钟 {@code evalTimeNs} 无锁现算精确亚毫秒相机坐标与有效移动出厂时刻：
+         * 严格限制在当前已模拟完成的 Tick 区间 {@code [moveSegBasePartial, 1.0]} 内，绝不跨 Tick 外推。
+         *
+         * @param evalTimeNs     评估时刻（System.nanoTime 域）
+         * @param useFoldedSpace true 取刚体归一坐标 {@code camPos}，false 取原始坐标 {@code rawCamPos}
+         * @param outPos         长度 >= 3 的输出数组 {@code [x, y, z]}
+         * @return 对应的有效移动出厂时刻（System.nanoTime 域）
+         */
+        public long evaluatePositionAt(long evalTimeNs, boolean useFoldedSpace, double[] outPos) {
+            double bx = useFoldedSpace ? this.camPosX : this.rawCamPosX;
+            double by = useFoldedSpace ? this.camPosY : this.rawCamPosY;
+            double bz = useFoldedSpace ? this.camPosZ : this.rawCamPosZ;
+            if (!this.hasMoveSegment || this.moveSegMsptNs < 1_000_000.0 || evalTimeNs <= this.moveSegAnchorNs) {
+                outPos[0] = bx;
+                outPos[1] = by;
+                outPos[2] = bz;
+                return this.moveOriginNs;
+            }
+            double remTicks = Math.max(0.0, 1.0 - (double) this.moveSegBasePartial);
+            if (remTicks <= 0.0) {
+                outPos[0] = bx;
+                outPos[1] = by;
+                outPos[2] = bz;
+                return this.moveOriginNs;
+            }
+            double dtNs = (double) (evalTimeNs - this.moveSegAnchorNs);
+            double advTicks = Math.min(remTicks, dtNs / this.moveSegMsptNs);
+            if (advTicks <= 0.0) {
+                outPos[0] = bx;
+                outPos[1] = by;
+                outPos[2] = bz;
+                return this.moveOriginNs;
+            }
+            outPos[0] = bx + this.moveVelX * advTicks;
+            outPos[1] = by + this.moveVelY * advTicks;
+            outPos[2] = bz + this.moveVelZ * advTicks;
+            long advNs = Math.round(advTicks * this.moveSegMsptNs);
+            long baseMoveClock = (this.moveOriginNs > 0L) ? this.moveOriginNs : this.moveSegAnchorNs;
+            return Math.min(evalTimeNs, baseMoveClock + advNs);
+        }
+
+        /** 完整比对世界归属、连续性纪元、双精度坐标、运动段速度、3x3 视图旋转矩阵与投影内参。 */
         public boolean isEquivalentTo(LiveCameraPose other) {
             if (other == null || !this.valid || !other.valid) {
                 return false;
@@ -160,6 +318,18 @@ public final class FrameMailbox {
             if (Math.abs(this.camPosX - other.camPosX) >= 1e-6
                     || Math.abs(this.camPosY - other.camPosY) >= 1e-6
                     || Math.abs(this.camPosZ - other.camPosZ) >= 1e-6) {
+                return false;
+            }
+            if (this.hasMoveSegment != other.hasMoveSegment) {
+                return false;
+            }
+            if (this.tickTrajectory != other.tickTrajectory) {
+                return false;
+            }
+            if (this.hasMoveSegment
+                    && (Math.abs(this.moveVelX - other.moveVelX) >= 1e-6
+                        || Math.abs(this.moveVelY - other.moveVelY) >= 1e-6
+                        || Math.abs(this.moveVelZ - other.moveVelZ) >= 1e-6)) {
                 return false;
             }
             if (!matricesClose(this.viewRot, other.viewRot)) {
@@ -234,7 +404,8 @@ public final class FrameMailbox {
         public int dstHeight = 0;
         public int marginX = 0;
         public int marginY = 0;
-        public int overscanPercent = 0;
+        public int overscanXPercent = 0;
+        public int overscanYPercent = 0;
         public boolean exactCenterCrop = true;
         public boolean mode6DoF = false;
         public boolean hasHud = false;
@@ -278,7 +449,8 @@ public final class FrameMailbox {
             dstHeight = 0;
             marginX = 0;
             marginY = 0;
-            overscanPercent = 0;
+            overscanXPercent = 0;
+            overscanYPercent = 0;
             exactCenterCrop = true;
             mode6DoF = false;
             hasHud = false;
@@ -369,6 +541,74 @@ public final class FrameMailbox {
             Matrix4fc projMatrix,
             Object levelObj,
             long continuityEpoch) {
+        return publishLivePose(
+                viewOriginNs, moveOriginNs,
+                camPosX, camPosY, camPosZ,
+                rawCamPosX, rawCamPosY, rawCamPosZ,
+                yRot, xRot,
+                viewRotMatrix, rawViewRotMatrix, projMatrix,
+                levelObj, continuityEpoch,
+                false, 0L, 1.0f, 0.0, 0.0, 0.0, 0.0);
+    }
+
+    public LiveCameraPose publishLivePose(
+            long viewOriginNs,
+            long moveOriginNs,
+            double camPosX,
+            double camPosY,
+            double camPosZ,
+            double rawCamPosX,
+            double rawCamPosY,
+            double rawCamPosZ,
+            float yRot,
+            float xRot,
+            Matrix4fc viewRotMatrix,
+            Matrix4fc rawViewRotMatrix,
+            Matrix4fc projMatrix,
+            Object levelObj,
+            long continuityEpoch,
+            boolean hasMoveSegment,
+            long moveSegAnchorNs,
+            float moveSegBasePartial,
+            double moveSegMsptNs,
+            double moveVelX,
+            double moveVelY,
+            double moveVelZ) {
+        return publishLivePose(
+                viewOriginNs, moveOriginNs,
+                camPosX, camPosY, camPosZ,
+                rawCamPosX, rawCamPosY, rawCamPosZ,
+                yRot, xRot,
+                viewRotMatrix, rawViewRotMatrix, projMatrix,
+                levelObj, continuityEpoch,
+                hasMoveSegment, moveSegAnchorNs, moveSegBasePartial, moveSegMsptNs,
+                moveVelX, moveVelY, moveVelZ, null);
+    }
+
+    public LiveCameraPose publishLivePose(
+            long viewOriginNs,
+            long moveOriginNs,
+            double camPosX,
+            double camPosY,
+            double camPosZ,
+            double rawCamPosX,
+            double rawCamPosY,
+            double rawCamPosZ,
+            float yRot,
+            float xRot,
+            Matrix4fc viewRotMatrix,
+            Matrix4fc rawViewRotMatrix,
+            Matrix4fc projMatrix,
+            Object levelObj,
+            long continuityEpoch,
+            boolean hasMoveSegment,
+            long moveSegAnchorNs,
+            float moveSegBasePartial,
+            double moveSegMsptNs,
+            double moveVelX,
+            double moveVelY,
+            double moveVelZ,
+            TickTrajectoryBuffer.Snapshot tickTrajectory) {
         long nowNs = System.nanoTime();
         LiveCameraPose pose = new LiveCameraPose(
                 nextPoseSeq++,
@@ -382,7 +622,15 @@ public final class FrameMailbox {
                 rawViewRotMatrix,
                 projMatrix,
                 levelObj,
-                continuityEpoch);
+                continuityEpoch,
+                hasMoveSegment,
+                moveSegAnchorNs,
+                moveSegBasePartial,
+                moveSegMsptNs,
+                moveVelX,
+                moveVelY,
+                moveVelZ,
+                tickTrajectory);
         this.livePose = pose;
         return pose;
     }
@@ -612,7 +860,7 @@ public final class FrameMailbox {
                 reflexFrameId, submitIndex, extractTimestampNs,
                 extractTimestampNs, extractTimestampNs, continuityEpoch,
                 srcWidth, srcHeight, dstWidth, dstHeight, marginX, marginY,
-                overscanPercent, exactCenterCrop, mode6DoF, hasHud, hasHandMask,
+                overscanPercent, overscanPercent, exactCenterCrop, mode6DoF, hasHud, hasHandMask,
                 handLayered, irisActive, canUseLiveProj,
                 camPosX, camPosY, camPosZ, oldYRot, oldXRot,
                 nominalProjMatrix, oldViewRot, oldVP, invOldVP, nominalVP, invNominalVP, levelObj);
@@ -631,7 +879,8 @@ public final class FrameMailbox {
             int dstHeight,
             int marginX,
             int marginY,
-            int overscanPercent,
+            int overscanXPercent,
+            int overscanYPercent,
             boolean exactCenterCrop,
             boolean mode6DoF,
             boolean hasHud,
@@ -669,7 +918,8 @@ public final class FrameMailbox {
         s.dstHeight = dstHeight;
         s.marginX = marginX;
         s.marginY = marginY;
-        s.overscanPercent = Math.max(0, overscanPercent);
+        s.overscanXPercent = Math.max(0, overscanXPercent);
+        s.overscanYPercent = Math.max(0, overscanYPercent);
         s.exactCenterCrop = exactCenterCrop;
         s.mode6DoF = mode6DoF;
         s.hasHud = hasHud;

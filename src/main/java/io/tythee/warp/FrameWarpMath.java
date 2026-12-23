@@ -38,15 +38,7 @@ public final class FrameWarpMath {
     }
 
     /**
-     * 计算超视场渲染（Overscan）的像素保真整数布局：
-     * 保证 {@code worldW = displayW + 2 * marginX}、{@code worldH = displayH + 2 * marginY}，
-     * 使静止/恒等中心裁切偏移 {@code (marginX, marginY)} 为严格整数像素，零亚像素重采样模糊。
-     *
-     * @param displayW        显示窗口宽（像素）
-     * @param displayH        显示窗口高（像素）
-     * @param overscanPercent 超视场百分比（0 = 关闭，1~40）
-     * @param maxTextureSize  GPU 最大 2D 纹理边长上限（<= 0 时按 8192 兜底）
-     * @param outLayout       长度 >= 4 的输出数组：{@code [worldW, worldH, marginX, marginY]}
+     * 计算等比超视场渲染（Overscan）的像素保真整数布局（兼容单百分比入口，等价于横纵同值）。
      */
     public static void computeOverscanLayout(
             int displayW,
@@ -54,71 +46,59 @@ public final class FrameWarpMath {
             int overscanPercent,
             int maxTextureSize,
             int[] outLayout) {
+        computeOverscanLayout(displayW, displayH, overscanPercent, overscanPercent, maxTextureSize, outLayout);
+    }
+
+    /**
+     * 计算支持横纵独立配置的超视场渲染（Overscan）像素保真整数布局：
+     * 保证 {@code worldW = displayW + 2 * marginX}、{@code worldH = displayH + 2 * marginY}，
+     * 两轴各自独立外扩并各自受 {@code maxTextureSize} 钳制（允许单轴为 0%），
+     * 使静止/恒等中心裁切偏移 {@code (marginX, marginY)} 为严格整数像素，零亚像素重采样模糊。
+     *
+     * @param displayW         显示窗口宽（像素）
+     * @param displayH         显示窗口高（像素）
+     * @param overscanXPercent 水平超视场百分比（0 = 关闭，1~40）
+     * @param overscanYPercent 垂直超视场百分比（0 = 关闭，1~40）
+     * @param maxTextureSize   GPU 最大 2D 纹理边长上限（<= 0 时按 8192 兜底）
+     * @param outLayout        长度 >= 4 的输出数组：{@code [worldW, worldH, marginX, marginY]}
+     */
+    public static void computeOverscanLayout(
+            int displayW,
+            int displayH,
+            int overscanXPercent,
+            int overscanYPercent,
+            int maxTextureSize,
+            int[] outLayout) {
         if (outLayout == null || outLayout.length < 4) {
             return;
         }
-        if (displayW <= 0 || displayH <= 0 || overscanPercent <= 0) {
+        if (displayW <= 0 || displayH <= 0) {
             outLayout[0] = Math.max(0, displayW);
             outLayout[1] = Math.max(0, displayH);
             outLayout[2] = 0;
             outLayout[3] = 0;
             return;
         }
-        int pct = Math.max(0, Math.min(MAX_OVERSCAN_PERCENT, overscanPercent));
+        int pctX = Math.max(0, Math.min(MAX_OVERSCAN_PERCENT, overscanXPercent));
+        int pctY = Math.max(0, Math.min(MAX_OVERSCAN_PERCENT, overscanYPercent));
+        if (pctX <= 0 && pctY <= 0) {
+            outLayout[0] = displayW;
+            outLayout[1] = displayH;
+            outLayout[2] = 0;
+            outLayout[3] = 0;
+            return;
+        }
         int limit = (maxTextureSize > 0) ? maxTextureSize : 8192;
-        if (displayW >= limit || displayH >= limit) {
-            outLayout[0] = displayW;
-            outLayout[1] = displayH;
-            outLayout[2] = 0;
-            outLayout[3] = 0;
-            return;
-        }
-        int maxMarginX = Math.max(0, (limit - displayW) / 2);
-        int maxMarginY = Math.max(0, (limit - displayH) / 2);
-        if (maxMarginX <= 0 || maxMarginY <= 0) {
-            outLayout[0] = displayW;
-            outLayout[1] = displayH;
-            outLayout[2] = 0;
-            outLayout[3] = 0;
-            return;
-        }
-        double reqScale = 1.0 + pct / 100.0;
-        double maxScaleX = (displayW + 2.0 * maxMarginX) / (double) displayW;
-        double maxScaleY = (displayH + 2.0 * maxMarginY) / (double) displayH;
-        double maxUniformScale = Math.min(maxScaleX, maxScaleY);
-        double effScale = Math.min(reqScale, maxUniformScale);
-        if (effScale <= 1.0001) {
-            outLayout[0] = displayW;
-            outLayout[1] = displayH;
-            outLayout[2] = 0;
-            outLayout[3] = 0;
-            return;
-        }
-        int marginY = (int) Math.round(displayH * (effScale - 1.0) * 0.5);
-        marginY = Math.min(marginY, maxMarginY);
-        // 防止贴近 maxTextureSize 上限时 marginY 向上取整导致横向 marginX 被单独钳制，破坏等比缩放
-        if ((displayH + 2.0 * marginY) / (double) displayH > maxScaleX + 1e-9) {
-            marginY = (int) Math.floor(displayH * (maxScaleX - 1.0) * 0.5);
-        }
-        if (marginY <= 0) {
-            outLayout[0] = displayW;
-            outLayout[1] = displayH;
-            outLayout[2] = 0;
-            outLayout[3] = 0;
-            return;
-        }
+        int maxMarginX = (displayW < limit) ? Math.max(0, (limit - displayW) / 2) : 0;
+        int maxMarginY = (displayH < limit) ? Math.max(0, (limit - displayH) / 2) : 0;
 
-        double actualScaleY = (displayH + 2.0 * marginY) / (double) displayH;
-        int marginX = (int) Math.round(displayW * (actualScaleY - 1.0) * 0.5);
-        marginX = Math.min(marginX, maxMarginX);
+        int marginX = (pctX > 0 && maxMarginX > 0)
+                ? Math.min(maxMarginX, (int) Math.round(displayW * (pctX / 100.0) * 0.5))
+                : 0;
+        int marginY = (pctY > 0 && maxMarginY > 0)
+                ? Math.min(maxMarginY, (int) Math.round(displayH * (pctY / 100.0) * 0.5))
+                : 0;
 
-        if (marginX <= 0 || marginY <= 0) {
-            outLayout[0] = displayW;
-            outLayout[1] = displayH;
-            outLayout[2] = 0;
-            outLayout[3] = 0;
-            return;
-        }
         outLayout[0] = displayW + 2 * marginX;
         outLayout[1] = displayH + 2 * marginY;
         outLayout[2] = marginX;

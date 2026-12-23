@@ -23,9 +23,11 @@
   "reflex.config.frameWarpTargetFps": "Frame Warp Output FPS (0 = 1:1 Latency Only)",
   "reflex.config.frameWarpTargetFps.tooltip": "Set to 0 for 1:1 latency-only reprojection (output FPS strictly equals world FPS, no extra generated frames). Set 1-1000 (e.g. 120/144/240) to enable async frame reprojection at that rate (capped by refresh rate / VRR safe cap when V-Sync is on). Minecraft's / Exact FPS Limit controls world render FPS.",
 
-  "reflex.config.frameWarpOverscanPercent": "Frame Warp Overscan Rendering",
+  "reflex.config.frameWarpOverscanXPercent": "Frame Warp Horizontal Overscan (X)",
+  "reflex.config.frameWarpOverscanXPercent.tooltip": "Renders extra horizontal FOV and pixel width on the left and right edges (preserving 1:1 central sharpness and nominal FOV) and crops cleanly during reprojection to eliminate side border artifacts on fast horizontal turns or strafing. Independent from vertical overscan; 15%-30% recommended.",
+  "reflex.config.frameWarpOverscanYPercent": "Frame Warp Vertical Overscan (Y)",
+  "reflex.config.frameWarpOverscanYPercent.tooltip": "Renders extra vertical FOV and pixel height on the top and bottom edges (preserving 1:1 central sharpness and nominal FOV) to reduce vertical edge artifacts when pitching or jumping. Can be left at 0% to save GPU fill-rate and VRAM when only horizontal margin is needed; 0%-15% recommended.",
   "reflex.config.frameWarpOverscanPercent.off": "Off (0%)",
-  "reflex.config.frameWarpOverscanPercent.tooltip": "Renders an extra peripheral FOV margin at proportional resolution (preserving 1:1 central pixel sharpness and nominal FOV) and crops cleanly during reprojection to eliminate border-stretch / disocclusion artifacts during fast turns or movement. 10%-20% recommended; higher values add quadratic world fill-rate cost.",
 
   "reflex.config.syncNativeFpsLimit": "Sync FPS Limit to Native Driver",
   "reflex.config.syncNativeFpsLimit.tooltip": "Forward the framerate limit to the native driver (minimumIntervalUs / maxFPS) and skip vanilla's end-of-frame limiter to prevent double-capping jitter.",

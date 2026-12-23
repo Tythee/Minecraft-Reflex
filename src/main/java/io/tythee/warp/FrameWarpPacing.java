@@ -1,8 +1,9 @@
 package io.tythee.warp;
 
+import io.tythee.AlignmentMonitor;
+import io.tythee.DeadlinePacer;
 import io.tythee.FrameDeadlinePolicy;
 import io.tythee.SleepOvershootTracker;
-import io.tythee.VBlankPacer;
 import io.tythee.config.ModConfig;
 
 /**
@@ -20,58 +21,60 @@ public final class FrameWarpPacing {
     public static final long VBLANK_SAFETY_CUSHION_NS = 800_000L;
     /** 接收器 GPU Warp 耗时冷启动默认估计（0.50ms）。 */
     public static final long DEFAULT_RX_GPU_WORK_NS = 500_000L;
+    /** 解耦主线程收键鼠、走完 runTick 非渲染杂务并发布最新相机位姿的 CPU 预留窗口（0.70ms）：宁可提前 0.4ms 也不晚于拍点 0.1ms 掉整拍（+8.33ms）。 */
+    public static final long POSE_SAMPLE_CPU_NS = 700_000L;
+    /** 解耦主线程切片末段精准自旋上限（3.0ms）：覆盖 Windows 常见 2~2.5ms parkNanos 尾部过冲，避免提前采位姿垫高视角延迟；仅超粗定时器把溢出部分前移。 */
+    public static final long MAX_SLICE_SPIN_NS = 3_000_000L;
+    /** 既无 Tick 计时器又无消费者节拍时的兜底切片（1 个标准 20Hz Tick = 50ms）。 */
+    public static final long FALLBACK_DECOUPLED_SLICE_NS = 50_000_000L;
 
     private FrameWarpPacing() {
     }
 
     /**
      * 异步重投影接收器的闭环自适应节拍器（纯 Java 8，可无头单测）：
-     * <ol>
-     *   <li><b>实测 {@code LockSupport.parkNanos} 过冲自适应自旋门槛</b>：
-     *       采用快升慢降非对称 EMA 追踪当前操作系统定时器的真实唤醒过冲，自动收敛出精确的
-     *       {@code spinThresholdNs} 与 {@code parkBudgetNs}，取代写死的 2.0ms 自旋常量；</li>
-     *   <li><b>闭环单边 VBlank 提前量校准</b>：
-     *       以真实 GPU 时间戳耗时（{@code VkQueryPool}）+ 基础录制开销为基线，
-     *       结合错拍/迟交反馈单边抬升安全余量，并在持续准点命中后缓慢回调至紧贴扫描边沿，
-     *       取代开环写死的 0.80ms 安全余量与 0.30ms 过冲容差。</li>
-     * </ol>
+     * 组合统一的 {@link SleepOvershootTracker}（睡眠过冲 P99.2 自旋门槛）与
+     * {@link DeadlinePacer}（{@link DeadlinePacer.Config#asyncWarp()} 离散截止点内核 + 内嵌 {@link AlignmentMonitor}），
+     * 消除与世界侧节拍器的双份算法重复。
      */
     public static final class AdaptivePacer {
         public static final long MIN_SPIN_THRESHOLD_NS = SleepOvershootTracker.DEFAULT_MIN_SPIN_THRESHOLD_NS;
         public static final long MIN_PARK_BUDGET_NS = SleepOvershootTracker.DEFAULT_MIN_SLEEP_BUDGET_NS;
 
-        public static final long BASE_CPU_RECORD_NS = 250_000L;
-        public static final long MIN_EXTRA_LEAD_NS = 150_000L;
-        public static final long INITIAL_EXTRA_LEAD_NS = 350_000L;
-        private static final int DECAY_STREAK_REQUIRED = 48;
-        private static final long DECAY_STEP_NS = 20_000L;
-        private static final long MIN_LATE_BUMP_NS = 150_000L;
-        private static final long MAX_LATE_BUMP_NS = 600_000L;
+        public static final long BASE_CPU_RECORD_NS = DeadlinePacer.RX_BASE_CPU_RECORD_NS;
+        public static final long MIN_EXTRA_LEAD_NS = DeadlinePacer.RX_MIN_EXTRA_LEAD_NS;
+        public static final long INITIAL_EXTRA_LEAD_NS = DeadlinePacer.RX_INITIAL_EXTRA_LEAD_NS;
 
         private final SleepOvershootTracker parkTracker = new SleepOvershootTracker();
+        private final DeadlinePacer deadlinePacer = DeadlinePacer.forAsyncWarp();
 
-        private double smoothedGpuWorkNs = DEFAULT_RX_GPU_WORK_NS;
-        private boolean gpuMeasured = false;
-        private long extraVBlankLeadNs = INITIAL_EXTRA_LEAD_NS;
-        private int onTimeVBlankStreak = 0;
+        public DeadlinePacer getDeadlinePacer() {
+            return deadlinePacer;
+        }
+
+        public AlignmentMonitor getMonitor() {
+            return deadlinePacer.getMonitor();
+        }
 
         /** 重置 VBlank 提前量与 GPU 耗时状态（交换链重建或模式切换时调用），保留已测得的 OS 定时器特性。 */
         public void resetSession() {
-            smoothedGpuWorkNs = DEFAULT_RX_GPU_WORK_NS;
-            gpuMeasured = false;
-            extraVBlankLeadNs = INITIAL_EXTRA_LEAD_NS;
-            onTimeVBlankStreak = 0;
+            deadlinePacer.resetSession();
         }
 
-        /** 完全重置（含 OS 定时器过冲估计，主要用于单元测试）。 */
+        /** 仅清零下一拍锁定目标（例如 1:1 空闲或切换 VSync 模式时）。 */
+        public void resetTarget() {
+            deadlinePacer.resetTarget();
+        }
+
+        /** 完全重置（含 OS 定时器过冲估计与观测累计，主要用于单元测试）。 */
         public void resetAll() {
-            resetSession();
+            deadlinePacer.resetAll();
             parkTracker.reset();
         }
 
         /**
          * 记录一次节拍 {@code LockSupport.parkNanos(budgetNs)} 的实测耗时。
-         * 委托统一 {@link SleepOvershootTracker} 自动过滤外部 {@code unpark()} 提前唤醒并执行快升慢降追踪。
+         * 委托统一 {@link SleepOvershootTracker} 自动过滤外部 {@code unpark()} 提前唤醒并执行 P99.2 尾部追踪。
          */
         public void recordParkElapsedNs(long elapsedNs, long budgetNs) {
             parkTracker.recordElapsedNs(elapsedNs, budgetNs);
@@ -94,41 +97,28 @@ public final class FrameWarpPacing {
             return parkTracker.computeSleepBudgetNs(remainNs, maxChunkNs);
         }
 
-        /** 记录一次真实硬件 GPU 时间戳（Warp + Blit）耗时（ns）。 */
+        /** 记录一次真实硬件 GPU 时间戳（Warp + Blit 或 Submit->Fence 周转）耗时（ns）。 */
         public void recordMeasuredGpuWorkNs(long gpuDurationNs) {
-            if (gpuDurationNs <= 0L || gpuDurationNs > 20_000_000L) {
-                return;
-            }
-            if (!gpuMeasured) {
-                smoothedGpuWorkNs = gpuDurationNs;
-                gpuMeasured = true;
-            } else if (gpuDurationNs > smoothedGpuWorkNs) {
-                smoothedGpuWorkNs = smoothedGpuWorkNs * 0.70 + gpuDurationNs * 0.30;
-            } else {
-                smoothedGpuWorkNs = smoothedGpuWorkNs * 0.88 + gpuDurationNs * 0.12;
-            }
+            deadlinePacer.recordMeasuredWorkNs(gpuDurationNs);
         }
 
         public long getSmoothedGpuWorkNs() {
-            return Math.round(smoothedGpuWorkNs);
+            return deadlinePacer.getSmoothedWorkNs();
+        }
+
+        public long getTailGpuWorkNs() {
+            return deadlinePacer.getTailWorkNs();
         }
 
         public long getExtraVBlankLeadNs() {
-            return extraVBlankLeadNs;
+            return deadlinePacer.getAdaptiveExtraNs();
         }
 
         /**
-         * 基于实测 GPU Warp+Blit 耗时与闭环自适应余量计算当前 Just-in-Time VBlank 唤醒提前量。
+         * 基于实测 32 帧尾部 GPU Warp+Blit 耗时（覆盖周期性重光影并发尖峰）与闭环自适应余量计算当前 Just-in-Time VBlank 唤醒提前量。
          */
         public long computeVBlankLeadNs(long vblankPeriodNs) {
-            long gpuWork = Math.max(150_000L, Math.round(smoothedGpuWorkNs));
-            long raw = gpuWork + BASE_CPU_RECORD_NS + extraVBlankLeadNs;
-            if (vblankPeriodNs <= 0L) {
-                return raw;
-            }
-            long minLead = Math.min(400_000L, vblankPeriodNs / 2L);
-            long maxLead = Math.max(minLead, Math.round(vblankPeriodNs * 0.70));
-            return Math.max(minLead, Math.min(maxLead, raw));
+            return deadlinePacer.computeLeadNs(vblankPeriodNs);
         }
 
         /**
@@ -136,34 +126,39 @@ public final class FrameWarpPacing {
          * 避免既浪费掉还能赶上的拍子，又避免把必迟到的提交塞进 FIFO 队列。
          */
         public long computeMinCommitWindowNs(long rxLeadNs) {
-            long physMin = Math.max(180_000L, Math.round(smoothedGpuWorkNs) + 100_000L);
-            return Math.min(Math.max(0L, rxLeadNs), physMin);
+            return deadlinePacer.computeMinCommitWindowNs(rxLeadNs);
         }
 
-        /**
-         * 闭环 VBlank 反馈：
-         * <ul>
-         *   <li>若发生跳拍（{@code missedBeat}）或预计/实测 GPU 完成晚于目标 VBlank（{@code lateByNs > 0}），
-         *       立刻单边抬高 {@code extraVBlankLeadNs} 并清零准点连击；</li>
-         *   <li>若持续准点命中达到 {@link #DECAY_STREAK_REQUIRED} 拍，缓慢回调 {@code extraVBlankLeadNs} 逼近最低延迟。</li>
-         * </ul>
-         */
+        /** 在硬件 VBlank 网格上选取本拍目标 VBlank（同时完成跳拍判定）。 */
+        public long selectVBlankTarget(
+                long nowNs,
+                long vblankAnchorNs,
+                long vblankPeriodNs,
+                int stepMultiple,
+                long rxLeadNs,
+                long minCommitWindowNs,
+                boolean expectContinuousBeats) {
+            return deadlinePacer.selectJustInTimeTarget(
+                    nowNs, vblankAnchorNs, vblankPeriodNs, stepMultiple,
+                    rxLeadNs, minCommitWindowNs, expectContinuousBeats);
+        }
+
+        public boolean wasLastSelectionSkipped() {
+            return deadlinePacer.wasLastSelectionSkipped();
+        }
+
+        public void commitVBlankTarget(long targetVBlankNs, long stepPeriodNs) {
+            deadlinePacer.commitTarget(targetVBlankNs, stepPeriodNs);
+        }
+
+        /** 闭环 VBlank 反馈（同时写入内嵌 {@link AlignmentMonitor} 与单边余量校准）。 */
         public void recordVBlankOutcome(boolean missedBeat, long lateByNs, long vblankPeriodNs) {
-            long maxExtra = (vblankPeriodNs > 0L)
-                    ? Math.max(INITIAL_EXTRA_LEAD_NS, Math.round(vblankPeriodNs * 0.45))
-                    : 2_500_000L;
-            if (missedBeat || lateByNs > 0L) {
-                long bump = Math.max(MIN_LATE_BUMP_NS, Math.min(MAX_LATE_BUMP_NS,
-                        lateByNs > 0L ? (lateByNs / 2L + 100_000L) : 250_000L));
-                extraVBlankLeadNs = Math.min(maxExtra, extraVBlankLeadNs + bump);
-                onTimeVBlankStreak = 0;
-            } else {
-                onTimeVBlankStreak++;
-                if (onTimeVBlankStreak >= DECAY_STREAK_REQUIRED) {
-                    extraVBlankLeadNs = Math.max(MIN_EXTRA_LEAD_NS, extraVBlankLeadNs - DECAY_STEP_NS);
-                    onTimeVBlankStreak = DECAY_STREAK_REQUIRED - 8;
-                }
-            }
+            deadlinePacer.recordOutcome(missedBeat, lateByNs, vblankPeriodNs);
+        }
+
+        /** 事后硬件围栏证实晚于目标 VBlank 时补记迟到并抬升余量（不重复增加样本数）。 */
+        public void recordFenceLateCorrection(long actualLateNs, long vblankPeriodNs) {
+            deadlinePacer.recordLateCorrection(actualLateNs, vblankPeriodNs);
         }
     }
 
@@ -331,11 +326,11 @@ public final class FrameWarpPacing {
         }
         int step = Math.max(1, stepMultiple);
         long stepNs = vblankPeriodNs * step;
-        long earliestReachable = VBlankPacer.ceilToLattice(nowNs + Math.max(0L, rxLeadNs), vblankAnchorNs, vblankPeriodNs);
+        long earliestReachable = DeadlinePacer.ceilToLattice(nowNs + Math.max(0L, rxLeadNs), vblankAnchorNs, vblankPeriodNs);
         if (prevTargetVBlankNs <= 0L) {
             return earliestReachable;
         }
-        long next = VBlankPacer.snapToLattice(prevTargetVBlankNs + stepNs, vblankAnchorNs, vblankPeriodNs);
+        long next = DeadlinePacer.snapToLattice(prevTargetVBlankNs + stepNs, vblankAnchorNs, vblankPeriodNs);
         long commitWindow = Math.max(0L, Math.min(minCommitWindowNs, Math.max(0L, rxLeadNs)));
         if (next < nowNs + commitWindow || (next - nowNs) > stepNs * 2L) {
             return earliestReachable;
@@ -359,6 +354,145 @@ public final class FrameWarpPacing {
             return nowNs + intervalNs;
         }
         return prevTargetNs + intervalNs;
+    }
+
+    /**
+     * 纯物理截止点解耦切片计算（无半刷新周期魔法数、无写死 {@code [1ms, 4ms]} 钳制，纯 Java 8 可无头单测）：
+     * <ol>
+     *   <li><b>下一次游戏 Tick 截止点</b>（{@code toNextTickNs >= 0}）：直接取距下次原版 {@code advanceGameTime} 触发的剩余纳秒；</li>
+     *   <li><b>下一次消费者重投影采样截止点</b>（{@code nextWarpStartNs > 0}）：在接收器起跑时刻前预留
+     *       {@code POSE_SAMPLE_CPU_NS + mainSleepOvershootNs}（当已知周期 {@code rxPeriodNs > 0} 时不超过半周期），
+     *       使主线程在 OS 定时器实测过冲下仍能准点于重投影开工前完成键鼠轮询与位姿发布；
+     *       若本拍采样窗口内已发布过最新位姿（{@code lastPosePublishNs >= targetSampleNs}），自动步进至下一拍（{@code +rxPeriodNs}），
+     *       避免同拍重复空转。</li>
+     * </ol>
+     * 返回所有有效物理截止点中的最小值（{@code >= 0}，{@code 0} 表示已有截止点到期应立即让出睡眠）。
+     */
+    public static long computeDecoupledWaitSliceNs(
+            long nowNs,
+            long toNextTickNs,
+            long nextWarpStartNs,
+            long rxPeriodNs,
+            long lastPosePublishNs,
+            long mainSleepOvershootNs) {
+        long sliceNs = Long.MAX_VALUE;
+        if (toNextTickNs >= 0L) {
+            sliceNs = toNextTickNs;
+        }
+        if (nextWarpStartNs > 0L) {
+            long safeOvershoot = Math.max(0L, mainSleepOvershootNs);
+            // 常规 OS 过冲（含基础安全余量 <= MAX_SLICE_SPIN_NS）由主线程切片末段短自旋精准吃平，
+            // 目标采样点紧贴 beatStartNs - POSE_SAMPLE_CPU_NS (0.25ms)，把位姿龄压至亚毫秒；
+            // 仅当超粗定时器（如 15.6ms）过冲超过末段自旋上限时，才把超出部分提前到目标采样点前（封顶半拍）。
+            long maxSpinCoverableOvershoot = Math.max(0L, MAX_SLICE_SPIN_NS - SleepOvershootTracker.DEFAULT_BASE_SAFETY_NS);
+            long excessOvershoot = Math.max(0L, safeOvershoot - maxSpinCoverableOvershoot);
+            long poseLeadNs = POSE_SAMPLE_CPU_NS + excessOvershoot;
+            if (rxPeriodNs > 0L) {
+                poseLeadNs = Math.min(poseLeadNs, rxPeriodNs >>> 1);
+            }
+            long beatStartNs = nextWarpStartNs;
+            if (nowNs >= beatStartNs) {
+                if (rxPeriodNs > 0L) {
+                    long steps = (nowNs - beatStartNs) / rxPeriodNs + 1L;
+                    beatStartNs += steps * rxPeriodNs;
+                } else {
+                    beatStartNs = 0L;
+                }
+            }
+            if (beatStartNs > 0L) {
+                long targetSampleNs = beatStartNs - poseLeadNs;
+                boolean alreadySampledForBeat = (lastPosePublishNs > 0L
+                        && lastPosePublishNs >= targetSampleNs - 50_000L
+                        && lastPosePublishNs <= nowNs);
+                if (alreadySampledForBeat) {
+                    if (rxPeriodNs > 0L) {
+                        targetSampleNs += rxPeriodNs;
+                        long toSampleNs = Math.max(0L, targetSampleNs - nowNs);
+                        if (toSampleNs < sliceNs) {
+                            sliceNs = toSampleNs;
+                        }
+                    }
+                } else {
+                    long toSampleNs = Math.max(0L, targetSampleNs - nowNs);
+                    if (toSampleNs < sliceNs) {
+                        sliceNs = toSampleNs;
+                    }
+                }
+            }
+        }
+        return (sliceNs == Long.MAX_VALUE) ? FALLBACK_DECOUPLED_SLICE_NS : sliceNs;
+    }
+
+    /**
+     * 判断主线程在 {@code pollEvents()} 之后、进入即将发生的阻塞区（{@code tick()} 或 {@code renderFrame()}）之前，
+     * 是否有必要提前消费鼠标并发布一次最新视角位姿（纯 Java 8，可无头单测）：
+     * <ul>
+     *   <li>若本轮既不跑 {@code tick()} 也不跑 {@code renderFrame()}（{@code expectedBlockNs <= 0}），
+     *       几十微秒后便会进入常规 {@code onDecoupledTickOnlyIteration} 发布位姿，返回 {@code false} 避免无意义双发；</li>
+     *   <li>若即将进入阻塞区且消费者下一次重投影起跑点落在 {@code [nowNs - POSE_SAMPLE_CPU_NS, nowNs + expectedBlockNs + POSE_SAMPLE_CPU_NS]}
+     *       内（或消费者无固定拍点 {@code nextWarpStartNs <= 0}），返回 {@code true} 指示在阻塞前先抢发最新视角。</li>
+     * </ul>
+     */
+    public static boolean shouldPrePublishPoseBeforeBlock(
+            long nowNs,
+            long expectedBlockNs,
+            long nextWarpStartNs,
+            long rxPeriodNs) {
+        if (expectedBlockNs <= 0L) {
+            return false;
+        }
+        if (nextWarpStartNs <= 0L) {
+            return true;
+        }
+        long beatStartNs = nextWarpStartNs;
+        if (nowNs - beatStartNs > POSE_SAMPLE_CPU_NS) {
+            if (rxPeriodNs > 0L) {
+                long steps = (nowNs - beatStartNs - POSE_SAMPLE_CPU_NS) / rxPeriodNs + 1L;
+                beatStartNs += steps * rxPeriodNs;
+            } else {
+                return false;
+            }
+        }
+        return beatStartNs <= nowNs + expectedBlockNs + POSE_SAMPLE_CPU_NS;
+    }
+
+    /**
+     * 统一位姿拍点碰撞判断（供 {@code tick()} 结束后、进入 {@code renderFrame()} 前决定是否先让位读一次最新鼠标，纯 Java 8 可单测）：
+     * 不设任何“Tick 算多久算慢”的硬阈值，直接与 {@link #shouldPrePublishPoseBeforeBlock} 共用同一把拍点尺子——
+     * 仅当同时满足以下条件时返回 {@code true}：
+     * <ol>
+     *   <li>异步接收器存在独立的重投影起跑拍点（{@code nextWarpStartNs > 0}，排除 1:1 透传模式）；</li>
+     *   <li>即将进入的 {@code renderFrame()} 录制耗时（{@code expectedRenderCpuNs}）会覆盖下一拍重投影起跑点；</li>
+     *   <li>主线程上一次 {@code pollEvents()} 已早于本拍采样窗口（且距今超过 {@link #POSE_SAMPLE_CPU_NS}），
+     *       说明本轮确实欠异步重投影一拍新的鼠标输入。</li>
+     * </ol>
+     */
+    public static boolean shouldYieldRenderForPoseBeat(
+            long nowNs,
+            long lastInputPollNs,
+            long expectedRenderCpuNs,
+            long nextWarpStartNs,
+            long rxPeriodNs) {
+        if (nextWarpStartNs <= 0L || expectedRenderCpuNs <= 0L) {
+            return false;
+        }
+        if (lastInputPollNs > 0L && nowNs - lastInputPollNs <= POSE_SAMPLE_CPU_NS) {
+            return false;
+        }
+        long beatStartNs = nextWarpStartNs;
+        if (nowNs - beatStartNs > POSE_SAMPLE_CPU_NS) {
+            if (rxPeriodNs > 0L) {
+                long steps = (nowNs - beatStartNs - POSE_SAMPLE_CPU_NS) / rxPeriodNs + 1L;
+                beatStartNs += steps * rxPeriodNs;
+            } else {
+                return false;
+            }
+        }
+        if (beatStartNs > nowNs + expectedRenderCpuNs + POSE_SAMPLE_CPU_NS) {
+            return false;
+        }
+        long targetSampleNs = beatStartNs - POSE_SAMPLE_CPU_NS;
+        return lastInputPollNs <= 0L || lastInputPollNs < targetSampleNs - 50_000L;
     }
 
     /**

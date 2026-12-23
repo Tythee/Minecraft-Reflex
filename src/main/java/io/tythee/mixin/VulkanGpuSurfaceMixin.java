@@ -8,7 +8,9 @@ import com.mojang.renderpearl.backend.vulkan.VulkanGpuSurface;
 *///?}
 //? if gte_26_3 {
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
+import io.tythee.ReflexClient;
 import io.tythee.warp.AsyncWarpReceiver;
+import io.tythee.warp.VulkanDedicatedQueueRegistry;
 import io.tythee.warp.VulkanQueueLock;
 import io.tythee.warp.VulkanSwapchainAccess;
 import it.unimi.dsi.fastutil.longs.LongList;
@@ -32,6 +34,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 
 /**
@@ -49,6 +52,14 @@ public abstract class VulkanGpuSurfaceMixin implements VulkanSwapchainAccess {
     @Shadow
     @Final
     private VkQueue presentQueue;
+
+    @Shadow
+    @Final
+    private long surface;
+
+    @Shadow
+    @Final
+    private int swapchainImageFormat;
 
     @Shadow
     private long swapchain;
@@ -71,6 +82,9 @@ public abstract class VulkanGpuSurfaceMixin implements VulkanSwapchainAccess {
 
     @org.spongepowered.asm.mixin.Unique
     private volatile int reflex$presentMode = -1;
+
+    @org.spongepowered.asm.mixin.Unique
+    private volatile boolean reflex$asyncComputePresentSupported = false;
 
     @Override
     public VulkanDevice reflex$getDevice() {
@@ -121,6 +135,16 @@ public abstract class VulkanGpuSurfaceMixin implements VulkanSwapchainAccess {
     @Override
     public int reflex$getPresentMode() {
         return this.reflex$presentMode;
+    }
+
+    @Override
+    public int reflex$getSwapchainImageFormat() {
+        return this.swapchainImageFormat;
+    }
+
+    @Override
+    public boolean reflex$isAsyncComputePresentSupported() {
+        return this.reflex$asyncComputePresentSupported;
     }
 
     @Override
@@ -186,12 +210,41 @@ public abstract class VulkanGpuSurfaceMixin {
             Operation<Integer> original) {
         long savedPNext = createInfo.pNext();
         int savedFlags = createInfo.flags();
+        int savedSharingMode = createInfo.imageSharingMode();
+        int savedQueueFamilyCount = createInfo.queueFamilyIndexCount();
+        IntBuffer savedQueueFamilies = createInfo.pQueueFamilyIndices();
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VulkanLatencyManager.INSTANCE.prepareSwapchainCreateInfo(createInfo, stack);
+            boolean useConcurrentAsyncCompute = false;
+            //? if gte_26_3 {
+            VulkanDedicatedQueueRegistry.QueueInfo qInfo = VulkanDedicatedQueueRegistry.get(vkDevice);
+            if (qInfo != null && qInfo.isAsyncComputeFamily() && this.surface != 0L) {
+                IntBuffer pSupported = stack.mallocInt(1);
+                int suppRes = KHRSurface.vkGetPhysicalDeviceSurfaceSupportKHR(
+                        vkDevice.getPhysicalDevice(), qInfo.warpFamilyIndex, this.surface, pSupported);
+                if (suppRes == VK10.VK_SUCCESS && pSupported.get(0) == VK10.VK_TRUE) {
+                    createInfo.imageSharingMode(VK10.VK_SHARING_MODE_CONCURRENT);
+                    createInfo.pQueueFamilyIndices(stack.ints(qInfo.graphicsFamilyIndex, qInfo.warpFamilyIndex));
+                    useConcurrentAsyncCompute = true;
+                }
+            }
+            //?}
             int res = original.call(vkDevice, createInfo, allocator, pSwapchain);
+            //? if gte_26_3 {
+            if (useConcurrentAsyncCompute && res != VK10.VK_SUCCESS) {
+                ReflexClient.LOGGER.warn(
+                        "[Reflex FrameWarp] 交换链 CONCURRENT 跨队列族创建失败 (VkResult={})，回退 EXCLUSIVE", res);
+                createInfo.imageSharingMode(savedSharingMode);
+                createInfo.pQueueFamilyIndices(savedQueueFamilies);
+                createInfo.queueFamilyIndexCount(savedQueueFamilyCount);
+                useConcurrentAsyncCompute = false;
+                res = original.call(vkDevice, createInfo, allocator, pSwapchain);
+            }
+            //?}
             if (res == VK10.VK_SUCCESS && pSwapchain != null && pSwapchain.remaining() > 0) {
                 //? if gte_26_3 {
                 this.reflex$presentMode = createInfo.presentMode();
+                this.reflex$asyncComputePresentSupported = useConcurrentAsyncCompute;
                 //?}
                 VulkanLatencyManager.INSTANCE.onSwapchainCreated(
                         vkDevice, pSwapchain.get(pSwapchain.position()), createInfo.presentMode());
@@ -200,6 +253,9 @@ public abstract class VulkanGpuSurfaceMixin {
         } finally {
             createInfo.pNext(savedPNext);
             createInfo.flags(savedFlags);
+            createInfo.imageSharingMode(savedSharingMode);
+            createInfo.pQueueFamilyIndices(savedQueueFamilies);
+            createInfo.queueFamilyIndexCount(savedQueueFamilyCount);
         }
     }
 

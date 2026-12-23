@@ -1,3 +1,5 @@
+import io.tythee.AlignmentMonitor;
+import io.tythee.DeadlinePacer;
 import io.tythee.FrameDeadlinePolicy;
 import io.tythee.GpuClockCalibrator;
 import io.tythee.GpuTimeCollector;
@@ -442,11 +444,15 @@ public class NativeAndLayoutTest {
             trk.recordElapsedNs(16_600_000L, 1_000_000L); // 15.6ms 粗定时器过冲
         }
         long coarseThreshold = trk.getSpinThresholdNs();
+        long negChunkBudget = trk.computeSleepBudgetNs(80_000_000L, -500_000L);
+        long posChunkBudget = trk.computeSleepBudgetNs(80_000_000L, 1_000_000L);
         check(String.format(Locale.ROOT,
-                        "N5g 统一 SleepOvershootTracker: 高精度=%.2fms 提前唤醒免疫=%s 15.6ms粗定时器=%.2fms",
-                        fineThreshold / 1e6, earlyIgnored, coarseThreshold / 1e6),
+                        "N5g 统一 SleepOvershootTracker: 高精度=%.2fms 提前唤醒免疫=%s 15.6ms粗定时器=%.2fms 负切片归零=%s",
+                        fineThreshold / 1e6, earlyIgnored, coarseThreshold / 1e6,
+                        negChunkBudget == 0L && posChunkBudget == 1_000_000L),
                 fineThreshold == 300_000L && earlyIgnored
-                        && coarseThreshold >= 15_600_000L && coarseThreshold <= 16_200_000L);
+                        && coarseThreshold >= 15_600_000L && coarseThreshold <= 16_200_000L
+                        && negChunkBudget == 0L && posChunkBudget == 1_000_000L);
 
         // N5h: GpuClockCalibrator 最小括号宽度择优 + 抢占污染门控 + 物理因果律（放行 4s 长帧、拦截 -gpuNow 原版 Bug）
         long[] tBef = {1_000_000_000L, 1_005_000_000L, 1_006_000_000L, 1_007_000_000L};
@@ -938,7 +944,7 @@ public class NativeAndLayoutTest {
         check(String.format(Locale.ROOT, "N9c 6DoF Reversed-Z 正反重投影闭环误差=%.6f (<1e-4)", roundTripErr),
                 matsOk && nz > 0.0f && nz < 1.0f && roundTripErr < 1e-4f);
 
-        // N9d: Shaderc 编译全部 6 个 Vulkan Compute Shader 并校验 SPIR-V 魔数 (0x07230203)
+        // N9d: Shaderc 编译全部 7 个 Vulkan Compute Shader 并校验 SPIR-V 魔数 (0x07230203)
         Method mCompile = shaderCls.getMethod("compileComputeToSpirv", String.class, String.class);
         String[] names = {
                 "CAPTURE_MASK_GLSL",
@@ -946,7 +952,8 @@ public class NativeAndLayoutTest {
                 "WARP_INIT_GLSL",
                 "WARP_PYRAMID_PULL_GLSL",
                 "WARP_PYRAMID_PUSH_GLSL",
-                "WARP_COMPOSITE_GLSL"
+                "WARP_COMPOSITE_GLSL",
+                "WARP_UNFLIP_INPLACE_GLSL"
         };
         Class<?> memUtilCls = Class.forName("org.lwjgl.system.MemoryUtil");
         Method mFree = memUtilCls.getMethod("memFree", java.nio.Buffer.class);
@@ -967,7 +974,7 @@ public class NativeAndLayoutTest {
                 mFree.invoke(null, spv);
             }
         }
-        check("N9d LWJGL Shaderc 编译 6 个 Vulkan Compute Shader (含深度感知 Push-Pull 金字塔) 为合法 SPIR-V (总计 " + totalSpirvBytes + " bytes)",
+        check("N9d LWJGL Shaderc 编译 7 个 Vulkan Compute Shader (含深度感知 Push-Pull 金字塔与截图正向还原) 为合法 SPIR-V (总计 " + totalSpirvBytes + " bytes)",
                 allSpirvOk && totalSpirvBytes > 2000);
 
         // N9e: FrameWarpState 诊断输出与 F3 徽章格式（含两阶段 GPU 等待时长、历史帧缓存与手部分层标记）
@@ -1392,8 +1399,8 @@ public class NativeAndLayoutTest {
         long spinHigh = pacer.getSpinThresholdNs();
         pacer.recordParkElapsedNs(200_000L, 1_000_000L); // 外部提前 unpark，应忽略
         long spinAfterUnpark = pacer.getSpinThresholdNs();
-        for (int i = 0; i < 40; i++) {
-            pacer.recordParkElapsedNs(1_100_000L, 1_000_000L); // 100us overshoot (高精度定时器)
+        for (int i = 0; i < SleepOvershootTracker.TAIL_WINDOW_SIZE + 24; i++) {
+            pacer.recordParkElapsedNs(1_100_000L, 1_000_000L); // 100us overshoot (高精度定时器，滚出尾部滑窗后平滑收敛)
         }
         long spinLow = pacer.getSpinThresholdNs();
         long parkBudgetTooShort = pacer.computeParkBudgetNs(spinLow + 50_000L, 4_000_000L);
@@ -1700,10 +1707,13 @@ public class NativeAndLayoutTest {
         ModConfig.INSTANCE.setVrrAutoFpsCap(false);
 
         // 6) 同步帧尾 6DoF 触顶钳制数学验证：partial=0.7, mspt=50ms, elapsed=35ms -> 移动最多推进 15ms (≠ 视角 35ms)
-        long clampedMoveAdvNs = io.tythee.warp.FrameWarpMath.computeEffectiveMoveAdvanceNs(0.7f, 35.0, 50.0f);
-        long unclampedMoveAdvNs = io.tythee.warp.FrameWarpMath.computeEffectiveMoveAdvanceNs(0.2f, 20.0, 50.0f);
-        long posTimerClk = io.tythee.warp.FrameWarpMath.resolveTimerClockNs(10_500_650_000L, 10_500L);
-        long negTimerClk = io.tythee.warp.FrameWarpMath.resolveTimerClockNs(-10_500_350_000L, -10_500L);
+        //    通过反射调用 FrameWarpMath（//? if gte_26_3），确保 1.14.4~26.2 等旧版本 compileToolsJava 正常编译
+        Method mEffMoveAdv = mathCls.getMethod("computeEffectiveMoveAdvanceNs", float.class, double.class, float.class);
+        Method mResolveTimerClk = mathCls.getMethod("resolveTimerClockNs", long.class, long.class);
+        long clampedMoveAdvNs = (Long) mEffMoveAdv.invoke(null, 0.7f, 35.0, 50.0f);
+        long unclampedMoveAdvNs = (Long) mEffMoveAdv.invoke(null, 0.2f, 20.0, 50.0f);
+        long posTimerClk = (Long) mResolveTimerClk.invoke(null, 10_500_650_000L, 10_500L);
+        long negTimerClk = (Long) mResolveTimerClk.invoke(null, -10_500_350_000L, -10_500L);
         boolean mathOriginOk = Math.abs(clampedMoveAdvNs - 15_000_000L) <= 1_000L
                 && Math.abs(unclampedMoveAdvNs - 20_000_000L) <= 1_000L
                 && posTimerClk == 10_500_000_000L
@@ -2106,9 +2116,11 @@ public class NativeAndLayoutTest {
                         slicedNativeOk),
                 n9mOk);
 
-        // N9n: 超视场渲染（Overscan）全链路单测 —— 整数边距布局/纹理上限钳制 + 像素保真 FOV/投影还原 + 8°甩镜零离屏 + 信箱/诊断/配置
+        // N9n: 超视场渲染（Overscan）全链路单测 —— 横纵独立/单轴整数边距布局 + 像素保真 FOV/投影还原 + 甩镜零离屏 + 信箱/诊断/配置迁移
         Method mOsLayout = mathCls.getMethod("computeOverscanLayout",
                 int.class, int.class, int.class, int.class, int[].class);
+        Method mOsLayoutXY = mathCls.getMethod("computeOverscanLayout",
+                int.class, int.class, int.class, int.class, int.class, int[].class);
         Method mOsFov = mathCls.getMethod("computeOverscanFovDeg", float.class, int.class, int.class);
         Method mOsExact = mathCls.getMethod("isOverscanFovExact", float.class, int.class, int.class);
         Method mOsUnscale = mathCls.getMethod("unscaleOverscanProjection",
@@ -2118,16 +2130,24 @@ public class NativeAndLayoutTest {
         mOsLayout.invoke(null, 2560, 1440, 0, 16384, layOff);
         int[] lay20 = new int[4];
         mOsLayout.invoke(null, 2560, 1440, 20, 16384, lay20);
+        int[] layHorizOnly = new int[4];
+        mOsLayoutXY.invoke(null, 2560, 1440, 30, 0, 16384, layHorizOnly);
+        int[] layVertOnly = new int[4];
+        mOsLayoutXY.invoke(null, 2560, 1440, 0, 20, 16384, layVertOnly);
+        int[] layAsym = new int[4];
+        mOsLayoutXY.invoke(null, 2560, 1440, 30, 10, 16384, layAsym);
         int[] layClamp = new int[4];
         mOsLayout.invoke(null, 2560, 1440, 40, 3000, layClamp);
-        int[] layAtLimit = new int[4];
-        mOsLayout.invoke(null, 2560, 1440, 20, 2560, layAtLimit);
+        int[] layAtLimitX = new int[4];
+        mOsLayout.invoke(null, 2560, 1440, 20, 2560, layAtLimitX);
         boolean osLayoutOk = layOff[0] == 2560 && layOff[1] == 1440 && layOff[2] == 0 && layOff[3] == 0
                 && lay20[0] == 3072 && lay20[1] == 1728 && lay20[2] == 256 && lay20[3] == 144
                 && lay20[0] == 2560 + 2 * lay20[2] && lay20[1] == 1440 + 2 * lay20[3]
-                && layClamp[0] <= 3000 && layClamp[1] <= 3000 && layClamp[2] > 0 && layClamp[3] > 0
-                && layClamp[0] == 2560 + 2 * layClamp[2] && layClamp[1] == 1440 + 2 * layClamp[3]
-                && layAtLimit[0] == 2560 && layAtLimit[1] == 1440 && layAtLimit[2] == 0 && layAtLimit[3] == 0;
+                && layHorizOnly[0] == 3328 && layHorizOnly[1] == 1440 && layHorizOnly[2] == 384 && layHorizOnly[3] == 0
+                && layVertOnly[0] == 2560 && layVertOnly[1] == 1728 && layVertOnly[2] == 0 && layVertOnly[3] == 144
+                && layAsym[0] == 3328 && layAsym[1] == 1584 && layAsym[2] == 384 && layAsym[3] == 72
+                && layClamp[0] == 3000 && layClamp[1] == 2016 && layClamp[2] == 220 && layClamp[3] == 288
+                && layAtLimitX[0] == 2560 && layAtLimitX[1] == 1728 && layAtLimitX[2] == 0 && layAtLimitX[3] == 144;
 
         float fov70Os = (Float) mOsFov.invoke(null, 70.0f, 1440, 1728);
         boolean fov70Exact = (Boolean) mOsExact.invoke(null, 70.0f, 1440, 1728);
@@ -2135,12 +2155,13 @@ public class NativeAndLayoutTest {
         double actualTan = Math.tan(Math.toRadians(fov70Os * 0.5));
         float fov168Os = (Float) mOsFov.invoke(null, 168.0f, 1440, 2016);
         boolean fov168Exact = (Boolean) mOsExact.invoke(null, 168.0f, 1440, 2016);
+        float fov70Asym = (Float) mOsFov.invoke(null, 70.0f, 1440, 1584);
         boolean osFovOk = Math.abs(actualTan - expectedTan) < 1e-4
                 && fov70Exact
                 && Math.abs(fov168Os - 170.0f) < 1e-4f
                 && !fov168Exact;
 
-        // 投影矩阵精确还原 + 静止帧中心裁切映射到整数像素边距 + 8° 甩镜左边缘仍留在超视场画幅内（零离屏）
+        // 投影矩阵精确还原（含对称 20%、非对称 30x10%、纯水平 30x0% 与纯垂直 0x20%）+ 4° 甩镜左边缘留在超视场画幅内（零离屏）
         Object pNom = mat4fCls.getConstructor().newInstance();
         mat4fCls.getMethod("setPerspective", float.class, float.class, float.class, float.class, boolean.class)
                 .invoke(pNom, (float) Math.toRadians(70.0), 2560.0f / 1440.0f, 512.0f, 0.05f, true);
@@ -2149,7 +2170,25 @@ public class NativeAndLayoutTest {
                 .invoke(pOs, (float) Math.toRadians(fov70Os), 3072.0f / 1728.0f, 512.0f, 0.05f, true);
         Object pRestored = mat4fCls.getConstructor().newInstance();
         mOsUnscale.invoke(null, pOs, 3072.0f / 2560.0f, 1728.0f / 1440.0f, pRestored);
-        boolean osUnscaleOk = (Boolean) mMatchCombinedVp.invoke(null, pNom, pRestored, identMat, vpScratch, 1e-4f);
+        Object pAsym = mat4fCls.getConstructor().newInstance();
+        mat4fCls.getMethod("setPerspective", float.class, float.class, float.class, float.class, boolean.class)
+                .invoke(pAsym, (float) Math.toRadians(fov70Asym), 3328.0f / 1584.0f, 512.0f, 0.05f, true);
+        Object pAsymRestored = mat4fCls.getConstructor().newInstance();
+        mOsUnscale.invoke(null, pAsym, 3328.0f / 2560.0f, 1584.0f / 1440.0f, pAsymRestored);
+        Object pHoriz = mat4fCls.getConstructor().newInstance();
+        mat4fCls.getMethod("setPerspective", float.class, float.class, float.class, float.class, boolean.class)
+                .invoke(pHoriz, (float) Math.toRadians(70.0), 3328.0f / 1440.0f, 512.0f, 0.05f, true);
+        Object pHorizRestored = mat4fCls.getConstructor().newInstance();
+        mOsUnscale.invoke(null, pHoriz, 3328.0f / 2560.0f, 1.0f, pHorizRestored);
+        Object pVert = mat4fCls.getConstructor().newInstance();
+        mat4fCls.getMethod("setPerspective", float.class, float.class, float.class, float.class, boolean.class)
+                .invoke(pVert, (float) Math.toRadians(fov70Os), 2560.0f / 1728.0f, 512.0f, 0.05f, true);
+        Object pVertRestored = mat4fCls.getConstructor().newInstance();
+        mOsUnscale.invoke(null, pVert, 1.0f, 1728.0f / 1440.0f, pVertRestored);
+        boolean osUnscaleOk = (Boolean) mMatchCombinedVp.invoke(null, pNom, pRestored, identMat, vpScratch, 1e-4f)
+                && (Boolean) mMatchCombinedVp.invoke(null, pNom, pAsymRestored, identMat, vpScratch, 1e-4f)
+                && (Boolean) mMatchCombinedVp.invoke(null, pNom, pHorizRestored, identMat, vpScratch, 1e-4f)
+                && (Boolean) mMatchCombinedVp.invoke(null, pNom, pVertRestored, identMat, vpScratch, 1e-4f);
 
         // 70° 16:9 水平半视场 51.22°，+20% 超视场扩至 56.20°（单侧余量 ~4.98°）：
         // 验证同一 4° 左转：无超视场时左边缘离屏 (u < 0)，开启 +20% 超视场时完整落在外圈边距内 (0 < u < marginU)
@@ -2189,18 +2228,18 @@ public class NativeAndLayoutTest {
                 && noOsEdgeU < 0.0f
                 && turnEdgeU > 0.0f && turnEdgeU < expMarginU;
 
-        // FrameMailbox 超视场槽位元数据往返 + FrameWarpState 徽章/Internals + ModConfig 钳制/严格解析
-        Method mCommitFull = mailboxCls.getMethod("commitWriteSlot",
-                long.class, long.class, long.class, long.class,
-                int.class, int.class, int.class, int.class, int.class, int.class, int.class, boolean.class,
+        // FrameMailbox 横纵独立超视场槽位元数据往返 + FrameWarpState 徽章/Internals + ModConfig 钳制/旧键迁移
+        Method mCommitFullXY = mailboxCls.getMethod("commitWriteSlot",
+                long.class, long.class, long.class, long.class, long.class, long.class,
+                int.class, int.class, int.class, int.class, int.class, int.class, int.class, int.class, boolean.class,
                 boolean.class, boolean.class, boolean.class, boolean.class, boolean.class, boolean.class,
                 double.class, double.class, double.class, float.class, float.class,
                 mat4fcCls, mat4fcCls, mat4fcCls, mat4fcCls, mat4fcCls, mat4fcCls, Object.class);
         Object mbOs = mailboxCls.getConstructor().newInstance();
         int osW0 = (Integer) mAcqWrite.invoke(mbOs, 0L);
-        mCommitFull.invoke(mbOs,
-                1L, 100L, ts0, 3L,
-                3072, 1728, 2560, 1440, 256, 144, 20, true,
+        mCommitFullXY.invoke(mbOs,
+                1L, 100L, ts0, ts0, ts0, 3L,
+                3328, 1584, 2560, 1440, 384, 72, 30, 10, true,
                 true, true, false, true, false, true,
                 0.0, 64.0, 0.0, 0.0f, 0.0f,
                 pNom, osView0, osOldVP, osInvNomVP, osNomVP, osInvNomVP, worldToken);
@@ -2208,40 +2247,63 @@ public class NativeAndLayoutTest {
         boolean osPairOk = (Boolean) mAcqPair.invoke(mbOs, 100L, osPair);
         Object osSlot = pairCls.getField("current").get(osPair);
         boolean osMailboxOk = osW0 >= 0 && osPairOk && osSlot != null
-                && osSlot.getClass().getField("width").getInt(osSlot) == 3072
-                && osSlot.getClass().getField("height").getInt(osSlot) == 1728
+                && osSlot.getClass().getField("width").getInt(osSlot) == 3328
+                && osSlot.getClass().getField("height").getInt(osSlot) == 1584
                 && osSlot.getClass().getField("dstWidth").getInt(osSlot) == 2560
                 && osSlot.getClass().getField("dstHeight").getInt(osSlot) == 1440
-                && osSlot.getClass().getField("marginX").getInt(osSlot) == 256
-                && osSlot.getClass().getField("marginY").getInt(osSlot) == 144
-                && osSlot.getClass().getField("overscanPercent").getInt(osSlot) == 20
+                && osSlot.getClass().getField("marginX").getInt(osSlot) == 384
+                && osSlot.getClass().getField("marginY").getInt(osSlot) == 72
+                && osSlot.getClass().getField("overscanXPercent").getInt(osSlot) == 30
+                && osSlot.getClass().getField("overscanYPercent").getInt(osSlot) == 10
                 && osSlot.getClass().getField("exactCenterCrop").getBoolean(osSlot);
         mRelPair.invoke(mbOs);
 
         st.clearFault();
         st.recordAsyncPresent(true, true, true, true, false,
-                120, io.tythee.warp.FrameWarpPacing.MODE_MAILBOX, true, true, true, 20,
+                120, io.tythee.warp.FrameWarpPacing.MODE_MAILBOX, true, true, true, 20, 20,
                 0.5f, 0.0f, 0.02f, 0.12, 10.0, 120.0);
         String osBadge = st.getBadgeForF3();
         String osSuffix = st.getInternalsSuffix();
+        st.recordAsyncPresent(true, true, true, true, false,
+                120, io.tythee.warp.FrameWarpPacing.MODE_MAILBOX, true, true, true, 30, 10,
+                0.5f, 0.0f, 0.02f, 0.12, 10.0, 120.0);
+        String osAsymBadge = st.getBadgeForF3();
+        String osAsymSuffix = st.getInternalsSuffix();
+        st.recordAsyncPresent(true, true, true, true, false,
+                120, io.tythee.warp.FrameWarpPacing.MODE_MAILBOX, true, true, true, 25, 0,
+                0.5f, 0.0f, 0.02f, 0.12, 10.0, 120.0);
+        String osSingleBadge = st.getBadgeForF3();
         st.recordBypass("off");
 
         ModConfig cfgOs = new ModConfig();
-        cfgOs.setFrameWarpOverscanPercent(-5);
-        int osClampLow = cfgOs.getFrameWarpOverscanPercent();
-        cfgOs.setFrameWarpOverscanPercent(99);
-        int osClampHigh = cfgOs.getFrameWarpOverscanPercent();
-        ModConfig parsedOs = ModConfig.parseJsonStrict("{\"frameWarpOverscanPercent\":15}");
+        cfgOs.setFrameWarpOverscanXPercent(-5);
+        cfgOs.setFrameWarpOverscanYPercent(99);
+        int osClampLow = cfgOs.getFrameWarpOverscanXPercent();
+        int osClampHigh = cfgOs.getFrameWarpOverscanYPercent();
+        ModConfig parsedLegacy = ModConfig.parseJsonStrict("{\"frameWarpOverscanPercent\":15}");
+        ModConfig parsedPartial = ModConfig.parseJsonStrict("{\"frameWarpOverscanPercent\":15,\"frameWarpOverscanYPercent\":0}");
+        ModConfig parsedAsym = ModConfig.parseJsonStrict("{\"frameWarpOverscanXPercent\":30,\"frameWarpOverscanYPercent\":10}");
         boolean osConfigAndStateOk = osClampLow == 0 && osClampHigh == 40
-                && parsedOs != null && parsedOs.getFrameWarpOverscanPercent() == 15
-                && parsedOs.toLogString().contains("frameWarpOverscan=15%")
-                && parsedOs.toShortLogString().contains("os:15%")
+                && parsedLegacy != null && parsedLegacy.getFrameWarpOverscanXPercent() == 15
+                && parsedLegacy.getFrameWarpOverscanYPercent() == 15
+                && parsedLegacy.toLogString().contains("frameWarpOverscan=15%")
+                && parsedLegacy.toShortLogString().contains("os:15%")
+                && parsedPartial != null && parsedPartial.getFrameWarpOverscanXPercent() == 15
+                && parsedPartial.getFrameWarpOverscanYPercent() == 0
+                && parsedAsym != null && parsedAsym.getFrameWarpOverscanXPercent() == 30
+                && parsedAsym.getFrameWarpOverscanYPercent() == 10
+                && parsedAsym.toLogString().contains("frameWarpOverscan=30x10%")
+                && parsedAsym.toShortLogString().contains("os:30x10%")
                 && "Async Warp 6DoF+Iris+OS20% @120 VSync".equals(osBadge)
-                && osSuffix != null && osSuffix.contains("os:20%");
+                && osSuffix != null && osSuffix.contains("os:20%")
+                && "Async Warp 6DoF+Iris+OS30x10% @120 VSync".equals(osAsymBadge)
+                && osAsymSuffix != null && osAsymSuffix.contains("os:30x10%")
+                && "Async Warp 6DoF+Iris+OS25x0% @120 VSync".equals(osSingleBadge);
 
         check(String.format(Locale.ROOT,
-                        "N9n 超视场渲染(layout=%dx%d+%d/%d fov=%.1f° unscale=%s turnEdgeU=%.3f mb=%s badge=%s)",
-                        lay20[0], lay20[1], lay20[2], lay20[3], fov70Os, osUnscaleOk, turnEdgeU, osMailboxOk, osBadge),
+                        "N9n 超视场渲染(layout=%dx%d+%d/%d asym=%dx%d fov=%.1f° unscale=%s turnEdgeU=%.3f mb=%s badge=%s/%s)",
+                        lay20[0], lay20[1], lay20[2], lay20[3], layAsym[0], layAsym[1],
+                        fov70Os, osUnscaleOk, turnEdgeU, osMailboxOk, osBadge, osAsymBadge),
                 osLayoutOk && osFovOk && osUnscaleOk && osGeomOk && osMailboxOk && osConfigAndStateOk);
 
         // N9o: 模块化重构验证 —— WarpComputeRecorder std140 UBO 448B 精确偏移编码 + 标志位打包 + OverscanManager 帧尾清理隔离
@@ -2318,16 +2380,34 @@ public class NativeAndLayoutTest {
                         uboLayoutOk, flagsAll, flagsNoHistMask, wEligible, wNotEligible, wAfterClear),
                 uboLayoutOk && flagsAll == (1 | 2 | 8 | 16 | 32) && flagsNoHistMask == (2 | 4) && osMgrOk);
 
-        // N9p: 超视场贴近 maxTextureSize 上限时的横纵等比保护 + FrameWarpState OOM 自动降级 F3/Internals 反馈
+        // N9p: 超视场各轴独立 maxTextureSize 钳制 + 手部投影宽高比门控 + FrameWarpState OOM 自动降级 F3/Internals 反馈
         int[] limitLayout = new int[4];
-        mOsLayout.invoke(null, 7680, 2160, 20, 8192, limitLayout);
-        double limScaleX = (double) limitLayout[0] / 7680.0;
-        double limScaleY = (double) limitLayout[1] / 2160.0;
-        double limEdgeErrPx = Math.abs(limitLayout[0] - 7680.0 * limScaleY) / (2.0 * Math.max(1.0, limScaleY));
-        boolean limitUniformOk = limitLayout[0] <= 8192 && limitLayout[1] <= 8192
-                && limitLayout[2] > 0 && limitLayout[3] > 0
-                && Math.abs(limScaleX - limScaleY) < 0.002
-                && limEdgeErrPx < 0.55;
+        mOsLayoutXY.invoke(null, 7680, 2160, 20, 20, 8192, limitLayout);
+        boolean limitIndepOk = limitLayout[0] == 8192 && limitLayout[1] == 2592
+                && limitLayout[2] == 256 && limitLayout[3] == 216;
+
+        Object osMgrHand = osMgrCtor.newInstance();
+        Field fDispH = osMgrCls.getDeclaredField("displayH");
+        Field fWorldH = osMgrCls.getDeclaredField("worldH");
+        fDispH.setAccessible(true);
+        fWorldH.setAccessible(true);
+        fPlanned.setBoolean(osMgrHand, true);
+        fDispW.setInt(osMgrHand, 2560);
+        fDispH.setInt(osMgrHand, 1440);
+        fWorldW.setInt(osMgrHand, 3328);
+        fWorldH.setInt(osMgrHand, 1440);
+        Method mBeginHandProj = osMgrCls.getDeclaredMethod("beginLevelRenderHandProjection", boolean.class, boolean.class);
+        Method mEndHandProj = osMgrCls.getDeclaredMethod("endLevelRenderHandProjection");
+        Method mShouldOverrideHand = osMgrCls.getDeclaredMethod("shouldOverrideHandProjectionSize", float.class, float.class);
+        mBeginHandProj.setAccessible(true);
+        mEndHandProj.setAccessible(true);
+        mShouldOverrideHand.setAccessible(true);
+        mBeginHandProj.invoke(osMgrHand, true, true);
+        boolean handMatchNominal = (Boolean) mShouldOverrideHand.invoke(osMgrHand, 2560.0f, 1440.0f);
+        boolean handSkipOtherSize = !(Boolean) mShouldOverrideHand.invoke(osMgrHand, 1024.0f, 1024.0f);
+        mEndHandProj.invoke(osMgrHand);
+        boolean handOffAfterEnd = !(Boolean) mShouldOverrideHand.invoke(osMgrHand, 2560.0f, 1440.0f);
+        boolean handGateOk = handMatchNominal && handSkipOtherSize && handOffAfterEnd;
 
         st.clearFault();
         st.setOverscanOomDegraded(3584, 2016);
@@ -2345,9 +2425,557 @@ public class NativeAndLayoutTest {
                 && clearedInternals != null && !clearedInternals.contains("os:oom-off");
 
         check(String.format(Locale.ROOT,
-                        "N9p 超视场上限等比保护(%dx%d edgeErr=%.2fpx) + OOM降级F3反馈(ok=%s)",
-                        limitLayout[0], limitLayout[1], limEdgeErrPx, oomStateOk),
-                limitUniformOk && oomStateOk);
+                        "N9p 超视场独立上限钳制(%dx%d) + 手部投影门控(ok=%s) + OOM降级F3反馈(ok=%s)",
+                        limitLayout[0], limitLayout[1], handGateOk, oomStateOk),
+                limitIndepOk && handGateOk && oomStateOk);
+
+        // N9q: 纯物理截止点解耦切片（无 [1ms,4ms] 硬钳制，常规过冲由切片末段短自旋吃平压低位姿龄）+ 异步计算队列注册表/状态标志/Compute直出标志位
+        long t0Slice = 10_000_000_000L;
+        long p120 = 8_333_333L;
+        // 1) 无消费者节拍、仅剩 25ms 到下次 Tick：不再被 4ms 硬钳制截断，直接返回 25ms
+        long sTickOnly = io.tythee.warp.FrameWarpPacing.computeDecoupledWaitSliceNs(
+                t0Slice, 25_000_000L, 0L, 0L, 0L, 500_000L);
+        // 2) 有 120Hz 消费者拍点（8ms 后起跑）、常规主线程过冲 0.50ms（可由末段短自旋吃平）-> 紧贴 beatStart - POSE_SAMPLE_CPU_NS
+        long poseCpu = io.tythee.warp.FrameWarpPacing.POSE_SAMPLE_CPU_NS;
+        long sBeatFresh = io.tythee.warp.FrameWarpPacing.computeDecoupledWaitSliceNs(
+                t0Slice, 25_000_000L, t0Slice + 8_000_000L, p120, 0L, 500_000L);
+        // 2b) 超出自旋上限的较大过冲（maxSpinCoverable + 1.20ms -> 溢出 1.20ms）才自动前移目标采样点（poseCpu + 1.20ms）
+        long maxSpinCoverable = io.tythee.warp.FrameWarpPacing.MAX_SLICE_SPIN_NS
+                - SleepOvershootTracker.DEFAULT_BASE_SAFETY_NS;
+        long sBeatHighOvershoot = io.tythee.warp.FrameWarpPacing.computeDecoupledWaitSliceNs(
+                t0Slice, 25_000_000L, t0Slice + 8_000_000L, p120, 0L, maxSpinCoverable + 1_200_000L);
+        // 3) 极高过冲（15.6ms 粗定时器）时提前量封顶在半拍（p120 / 2），避免跨入上一拍
+        long sBeatCoarse = io.tythee.warp.FrameWarpPacing.computeDecoupledWaitSliceNs(
+                t0Slice, 40_000_000L, t0Slice + 8_000_000L, p120, 0L, 15_600_000L);
+        // 4) 已在本拍采样窗内发布位姿（beatStart = t0+poseCpu-0.05ms -> targetSample = t0-0.05ms, lastPub = t0-0.05ms）：自动步进至下一拍，杜绝同拍空转
+        long sBeatDedup = io.tythee.warp.FrameWarpPacing.computeDecoupledWaitSliceNs(
+                t0Slice, 40_000_000L, t0Slice + poseCpu - 50_000L, p120, t0Slice - 50_000L, 500_000L);
+        // 5) Tick 截止点（0.60ms）早于消费者采样时，不被 1ms 下限抬高，精确按 0.60ms 唤醒跑 Tick
+        long sTickWins = io.tythee.warp.FrameWarpPacing.computeDecoupledWaitSliceNs(
+                t0Slice, 600_000L, t0Slice + 8_000_000L, p120, 0L, 500_000L);
+        // 6) 既无 Tick 又无消费者节拍时返回 50ms 兜底
+        long sFallback = io.tythee.warp.FrameWarpPacing.computeDecoupledWaitSliceNs(
+                t0Slice, -1L, 0L, 0L, 0L, 0L);
+
+        boolean sliceModelOk = sTickOnly == 25_000_000L
+                && sBeatFresh == (8_000_000L - poseCpu)
+                && sBeatHighOvershoot == (8_000_000L - poseCpu - 1_200_000L)
+                && sBeatCoarse == (8_000_000L - (p120 >>> 1))
+                && sBeatDedup == (p120 - 50_000L)
+                && sTickWins == 600_000L
+                && sFallback == io.tythee.warp.FrameWarpPacing.FALLBACK_DECOUPLED_SLICE_NS;
+
+        // 7) 异步计算队列注册表（Tier 1 独立 asyncFamily=2 + 全局队列优先级）
+        dedRegCls.getMethod("register", long.class, int.class, int.class, int.class, int.class, boolean.class, int.class)
+                .invoke(null, 0x5678L, 0, 2, 1, 8, true, 512);
+        Object acInfo = dedRegCls.getMethod("getByHandle", long.class).invoke(null, 0x5678L);
+        boolean acRegOk = acInfo != null
+                && acInfo.getClass().getField("graphicsFamilyIndex").getInt(acInfo) == 0
+                && acInfo.getClass().getField("warpFamilyIndex").getInt(acInfo) == 2
+                && acInfo.getClass().getField("dedicatedQueueIndex").getInt(acInfo) == 1
+                && acInfo.getClass().getField("globalPriority").getInt(acInfo) == 512
+                && "HIGH".equals(acInfo.getClass().getMethod("globalPriorityName").invoke(acInfo))
+                && (Boolean) acInfo.getClass().getMethod("isAsyncComputeFamily").invoke(acInfo);
+        dedRegCls.getMethod("unregisterByHandle", long.class).invoke(null, 0x5678L);
+
+        // 8) WarpComputeRecorder 异步计算直出 Y-Flip / BGRA 标志位编码 + FrameWarpState q:acmp 诊断
+        Method mPackFlags8 = recCls.getDeclaredMethod("packFlags",
+                boolean.class, boolean.class, boolean.class, boolean.class,
+                boolean.class, boolean.class, boolean.class, boolean.class);
+        mPackFlags8.setAccessible(true);
+        int flagsAsyncBgra = (Integer) mPackFlags8.invoke(null, true, true, false, false, false, false, true, true);
+        int flagsAsyncRgba = (Integer) mPackFlags8.invoke(null, false, false, true, false, false, false, true, false);
+        st.clearFault();
+        st.recordAsyncPresent(true, true, true, true, false,
+                120, io.tythee.warp.FrameWarpPacing.MODE_MAILBOX, true, true, true, true,
+                20, 10, 0.4f, -0.1f, 0.03f, 0.11, 8.5, 120.0);
+        String acSuffix = st.getInternalsSuffix();
+        boolean acFlagStateOk = flagsAsyncBgra == (1 | 2 | 64 | 128)
+                && flagsAsyncRgba == (4 | 64)
+                && st.isAsyncComputeQueueActive()
+                && acSuffix != null && acSuffix.contains("q:acmp") && acSuffix.contains("os:20x10%");
+        st.recordBypass("off");
+
+        check(String.format(Locale.ROOT,
+                        "N9q 纯物理截止点解耦切片(tick=%.1fms beat=%.2fms dedup=%.2fms) + 异步计算队列(reg=%s state=%s)",
+                        sTickOnly / 1e6, sBeatFresh / 1e6, sBeatDedup / 1e6, acRegOk, acFlagStateOk),
+                sliceModelOk && acRegOk && acFlagStateOk);
+
+        // N9r: 方案 A —— 异步接收器时钟现算 6DoF 位置（严格零外推）+ 阻塞撞车按需预发布门控
+        Method mPubPoseSeg = mailboxCls.getMethod("publishLivePose",
+                long.class, long.class,
+                double.class, double.class, double.class,
+                double.class, double.class, double.class,
+                float.class, float.class,
+                mat4fcCls, mat4fcCls, mat4fcCls,
+                Object.class, long.class,
+                boolean.class, long.class, float.class, double.class,
+                double.class, double.class, double.class);
+        Method mEvalPos = poseCls.getMethod("evaluatePositionAt", long.class, boolean.class, double[].class);
+
+        long segAnchor = 50_000_000_000L;
+        // 当前 Tick 已走 0.20 (10ms)，单 Tick 50ms，速度 (+1.0, +0.5, -2.0) 格/Tick，bob 偏移 folded=(10.1, 64.0, 20.0) vs raw=(10.0, 64.0, 20.0)
+        Object segPose = mPubPoseSeg.invoke(mb,
+                segAnchor, segAnchor,
+                10.1, 64.0, 20.0,
+                10.0, 64.0, 20.0,
+                0.0f, 0.0f,
+                identMat, identMat, identMat,
+                worldToken, 7L,
+                true, segAnchor, 0.20f, 50_000_000.0,
+                1.0, 0.5, -2.0);
+        double[] evalOut = new double[3];
+        // 1) +10ms (+0.20 tick -> partial=0.40): folded 推进 (+0.20, +0.10, -0.40)，moveOrigin 精确跟到 segAnchor + 10ms
+        long mOrigMid = (Long) mEvalPos.invoke(segPose, segAnchor + 10_000_000L, true, evalOut);
+        boolean midFoldedOk = Math.abs(evalOut[0] - 10.3) < 1e-6
+                && Math.abs(evalOut[1] - 64.1) < 1e-6
+                && Math.abs(evalOut[2] - 19.6) < 1e-6
+                && mOrigMid == segAnchor + 10_000_000L;
+        // 2) +10ms raw 空间推进同样精确
+        long mOrigRaw = (Long) mEvalPos.invoke(segPose, segAnchor + 10_000_000L, false, evalOut);
+        boolean midRawOk = Math.abs(evalOut[0] - 10.2) < 1e-6
+                && Math.abs(evalOut[1] - 64.1) < 1e-6
+                && Math.abs(evalOut[2] - 19.6) < 1e-6
+                && mOrigRaw == segAnchor + 10_000_000L;
+        // 3) +60ms（超出 Tick 剩余 40ms）：严格钳制在 partial=1.0（最多推进 +0.80 tick），moveOrigin 钉在 segAnchor + 40ms，绝不外推
+        long mOrigClamp = (Long) mEvalPos.invoke(segPose, segAnchor + 60_000_000L, false, evalOut);
+        boolean clampOk = Math.abs(evalOut[0] - 10.8) < 1e-6
+                && Math.abs(evalOut[1] - 64.4) < 1e-6
+                && Math.abs(evalOut[2] - 18.4) < 1e-6
+                && mOrigClamp == segAnchor + 40_000_000L;
+        // 4) 无运动段（hasMoveSegment=false）或时间未推进：原样返回基准坐标与 moveOrigin
+        Object staticSegPose = mPubPoseSeg.invoke(mb,
+                segAnchor, segAnchor,
+                10.1, 64.0, 20.0,
+                10.0, 64.0, 20.0,
+                0.0f, 0.0f,
+                identMat, identMat, identMat,
+                worldToken, 7L,
+                false, segAnchor, 0.20f, 50_000_000.0,
+                1.0, 0.5, -2.0);
+        long mOrigStatic = (Long) mEvalPos.invoke(staticSegPose, segAnchor + 20_000_000L, true, evalOut);
+        boolean staticOk = Math.abs(evalOut[0] - 10.1) < 1e-6
+                && Math.abs(evalOut[1] - 64.0) < 1e-6
+                && Math.abs(evalOut[2] - 20.0) < 1e-6
+                && mOrigStatic == segAnchor
+                && !(Boolean) mPoseEq.invoke(segPose, staticSegPose);
+
+        // 5) 阻塞撞车预发布门控：非阻塞常规轮次不重复发；撞上阻塞窗口才发；离下一拍还远不发；过期拍点自动步进
+        boolean preNoBlock = !io.tythee.warp.FrameWarpPacing.shouldPrePublishPoseBeforeBlock(
+                t0Slice, 0L, t0Slice + 500_000L, p120);
+        boolean preCollide = io.tythee.warp.FrameWarpPacing.shouldPrePublishPoseBeforeBlock(
+                t0Slice, 1_500_000L, t0Slice + 1_000_000L, p120);
+        boolean preFar = !io.tythee.warp.FrameWarpPacing.shouldPrePublishPoseBeforeBlock(
+                t0Slice, 1_500_000L, t0Slice + 6_000_000L, p120);
+        boolean preWrappedCollide = io.tythee.warp.FrameWarpPacing.shouldPrePublishPoseBeforeBlock(
+                t0Slice, 2_000_000L, t0Slice - p120 + 1_200_000L, p120);
+        boolean preUnpaced = io.tythee.warp.FrameWarpPacing.shouldPrePublishPoseBeforeBlock(
+                t0Slice, 1_500_000L, 0L, 0L);
+        boolean preGateOk = preNoBlock && preCollide && preFar && preWrappedCollide && preUnpaced;
+
+        check(String.format(Locale.ROOT,
+                        "N9r 方案A异步位置现算(mid=%s/%s clamp=%s static=%s) + 撞车预发布门控(ok=%s)",
+                        midFoldedOk, midRawOk, clampOk, staticOk, preGateOk),
+                midFoldedOk && midRawOk && clampOk && staticOk && preGateOk);
+
+        // N9s: 尾部过冲滑窗(P99.2) + 32 帧 GPU 尾部提前量 + VBlankPacer 周期切档清窗与冷启动单峰排除
+        // 1) SleepOvershootTracker P99.2 尾部滑窗：2 次 2.0ms 过冲后即使夹杂 30 次 0.2ms 常规样本仍稳住自旋门槛防反复错拍
+        SleepOvershootTracker tailTrk = new SleepOvershootTracker();
+        for (int i = 0; i < 10; i++) tailTrk.recordElapsedNs(1_200_000L, 1_000_000L);
+        tailTrk.recordElapsedNs(3_000_000L, 1_000_000L);
+        tailTrk.recordElapsedNs(3_000_000L, 1_000_000L);
+        for (int i = 0; i < 30; i++) tailTrk.recordElapsedNs(1_200_000L, 1_000_000L);
+        boolean tailHoldOk = tailTrk.getSpinThresholdNs() >= 1_800_000L;
+        // 2) AdaptivePacer 32 帧 GPU 尾部提前量：每 12 帧出现 1.4ms 重光影并发尖峰时，tailGpu 保持在 ~1.4ms 而非衰减回 0.4ms
+        io.tythee.warp.FrameWarpPacing.AdaptivePacer tailPacer = new io.tythee.warp.FrameWarpPacing.AdaptivePacer();
+        tailPacer.resetAll();
+        for (int i = 0; i < 32; i++) {
+            tailPacer.recordMeasuredGpuWorkNs((i % 12 == 0) ? 1_400_000L : 450_000L);
+        }
+        boolean gpuTailOk = tailPacer.getTailGpuWorkNs() >= 1_300_000L
+                && tailPacer.getSmoothedGpuWorkNs() < 900_000L
+                && tailPacer.computeVBlankLeadNs(period240) >= 1_900_000L;
+        // 3) VBlankPacer 周期切档（240Hz -> 10Hz pre-warp）：旧阶段残留抖动清零
+        VBlankPacer scaleVb = new VBlankPacer();
+        scaleVb.selectTargetVBlank(10_000_000_000L, 1_000_000L, 1_000_000L, 10_000_000_000L, period240, 1);
+        for (int i = 0; i < 10; i++) {
+            scaleVb.recordCompletedFrame(4_000_000L, 1_000_000L, 0L, 0L, 0L, 1_000_000L, 1_000_000L);
+        }
+        long jitterBeforeSwitch = scaleVb.getSmoothedPosJitterNs();
+        scaleVb.selectTargetVBlank(10_100_000_000L, 1_000_000L, 1_000_000L, 10_100_000_000L, 8_333_333L, 12);
+        boolean scaleResetOk = jitterBeforeSwitch > 1_000_000L && scaleVb.getSmoothedPosJitterNs() == 0L;
+
+        check(String.format(Locale.ROOT,
+                        "N9s 尾部过冲滑窗(ok=%s) + 32帧GPU尾部(tail=%.2fms) + 切档清窗(ok=%s)",
+                        tailHoldOk, tailPacer.getTailGpuWorkNs() / 1e6, scaleResetOk),
+                tailHoldOk && gpuTailOk && scaleResetOk);
+
+        // N9t: 统一对齐观测探针 AlignmentMonitor (CONTINUOUS vs DEADLINE) + 统一离散截止点内核 DeadlinePacer 收口验证
+        // 1) CONTINUOUS 探针：记录带符号误差（无 skip/late 错拍概念），resetWindow 清窗口保累计
+        AlignmentMonitor contMon = AlignmentMonitor.continuous("gpu-queue");
+        contMon.recordContinuous(-400_000L);
+        contMon.recordContinuous(200_000L);
+        contMon.recordSkip(); // 连续对齐无跳拍语义，必须静默忽略
+        String contFmt = contMon.formatWindow();
+        boolean contOk = contMon.getKind() == AlignmentMonitor.Kind.CONTINUOUS
+                && !contMon.tracksSkips()
+                && contMon.getWindowSampleCount() == 2
+                && contMon.getWindowMeanErrNs() == -100_000L
+                && contMon.getWindowMinErrNs() == -400_000L
+                && contMon.getWindowMaxErrNs() == 200_000L
+                && contMon.getWindowSkipCount() == 0
+                && contMon.getWindowLateCount() == 0
+                && contFmt != null && contFmt.startsWith("align[gpu-queue]{n:2 ")
+                && !contFmt.contains("skip:") && !contFmt.contains("late:");
+        contMon.resetWindow();
+        boolean contResetOk = contMon.getWindowSampleCount() == 0
+                && contMon.getTotalSamples() == 2L
+                && contMon.formatWindow() == null;
+
+        // 2) DEADLINE 探针（含阈值与无 skip 语义 vs 完整 skip/late + 事后围栏晚到修正）
+        AlignmentMonitor poseMon = AlignmentMonitor.deadline("pose->warp", 3_000_000L, false);
+        boolean poseNotLate = !poseMon.recordDeadline(750_000L);
+        boolean poseIsLate = poseMon.recordDeadline(4_200_000L);
+        poseMon.recordSkip(); // trackSkips=false，不得出现 skip 字段
+        String poseFmt = poseMon.formatWindow();
+        boolean poseMonOk = poseNotLate && poseIsLate
+                && poseMon.getWindowLateCount() == 1
+                && poseMon.getWindowSkipCount() == 0
+                && poseFmt != null && poseFmt.contains("align[pose->warp]{n:2")
+                && !poseFmt.contains("skip:") && poseFmt.contains("late:1");
+
+        // 3) DeadlinePacer 异步重投影预设：网格选拍 + 跳拍检测 + 事后围栏晚到修正（不重复增 n）
+        DeadlinePacer rxDp = DeadlinePacer.forAsyncWarp();
+        long dpAnchor = 50_000_000_000L;
+        long dpLead = rxDp.computeLeadNs(period240);
+        long dpMinWin = rxDp.computeMinCommitWindowNs(dpLead);
+        long dpT1 = rxDp.selectJustInTimeTarget(dpAnchor, dpAnchor, period240, 2, dpLead, dpMinWin, true);
+        boolean dpFirstNoSkip = !rxDp.wasLastSelectionSkipped();
+        rxDp.commitTarget(dpT1, period240 * 2L);
+        rxDp.recordOutcome(false, -800_000L, period240);
+        // 模拟错过下一拍（迟到一整拍进入选拍）：必须检出 skip=1 并在 commitTarget 时记入 monitor
+        long dpT2Skipped = rxDp.selectJustInTimeTarget(
+                dpT1 + period240 * 2L + 200_000L, dpAnchor, period240, 2, dpLead, dpMinWin, true);
+        boolean dpDetectedSkip = rxDp.wasLastSelectionSkipped() && dpT2Skipped > dpT1 + period240 * 2L;
+        rxDp.commitTarget(dpT2Skipped, period240 * 2L);
+        rxDp.recordOutcome(true, -500_000L, period240);
+        // 事后围栏晚到修正：不增加 n（仍为 2），但 late 增至 1 且抬升 adaptiveExtraNs
+        long extraBeforeFenceCorr = rxDp.getAdaptiveExtraNs();
+        rxDp.recordLateCorrection(400_000L, period240);
+        String rxDpFmt = rxDp.getMonitor().formatWindow();
+        boolean rxDpOk = dpFirstNoSkip && dpDetectedSkip
+                && rxDp.getMonitor().getWindowSampleCount() == 2
+                && rxDp.getMonitor().getWindowSkipCount() == 1
+                && rxDp.getMonitor().getWindowLateCount() == 1
+                && rxDp.getAdaptiveExtraNs() > extraBeforeFenceCorr
+                && rxDpFmt != null && rxDpFmt.contains("align[warp->vblank]{n:2")
+                && rxDpFmt.contains("skip:1") && rxDpFmt.contains("late:1");
+
+        // 4) DeadlinePacer 世界侧预设：统一 formatInternals 输出 align[world->pre-warp]
+        DeadlinePacer worldDp = DeadlinePacer.forWorldFrame();
+        long wT1 = worldDp.selectTarget(dpAnchor, 1_000_000L, 1_000_000L, dpAnchor, 8_333_333L, 12);
+        worldDp.commitTarget(wT1, 8_333_333L * 12L, "world->pre-warp");
+        worldDp.recordCompletedFrame(1_000_000L, 1_000_000L, 400_000L, wT1, wT1 - 1_500_000L, 1_000_000L, 1_000_000L);
+        String worldFmt = worldDp.formatInternals();
+        boolean worldDpOk = worldFmt != null
+                && worldFmt.startsWith("align[world->pre-warp]{n:1 ")
+                && worldFmt.contains("skip:0 late:0")
+                && worldFmt.contains("margin:")
+                && worldFmt.contains("gap:");
+
+        // 5) 20Hz Tick 解耦唤醒只读观测探针（align[tick->20hz]：准点 + 迟到 + 连跑追赶 Tick + 诊断输出）
+        ReflexScheduler tickSched = new ReflexScheduler();
+        long tickNow = System.nanoTime();
+        // 样本 1：准点（+0.4ms，小于 5ms 阈值 -> late=0）
+        tickSched.armPendingTickDeadline(tickNow - 400_000L, 50_000_000L);
+        tickSched.beforeSimulation();
+        // 样本 2 & 3：阻塞拖晚 +65ms，主循环单轮连跑 2 个追赶 Tick（分别迟到 ~65ms 与 ~15ms -> 均计入 late）
+        tickSched.armPendingTickDeadline(System.nanoTime() - 65_000_000L, 50_000_000L);
+        tickSched.beforeSimulation();
+        tickSched.beforeSimulation();
+        AlignmentMonitor tickMon = tickSched.getTickAlignMonitor();
+        String tickFmt = tickMon.formatWindow();
+        String internalsWithTick = tickSched.getInternalsString();
+        boolean tickMonOk = tickMon.getKind() == AlignmentMonitor.Kind.DEADLINE
+                && !tickMon.tracksSkips()
+                && tickMon.getWindowSampleCount() == 3
+                && tickMon.getWindowLateCount() == 2
+                && tickMon.getWindowSkipCount() == 0
+                && tickFmt != null && tickFmt.contains("align[tick->20hz]{n:3 ")
+                && !tickFmt.contains("skip:") && tickFmt.contains("late:2")
+                && internalsWithTick.contains("align[tick->20hz]{n:3 ");
+        // 切回同步模式或清空窗口后不得残留
+        tickSched.clearPendingTickDeadline();
+        tickSched.resetAlignmentDiagWindows();
+        tickSched.beforeSimulation();
+        boolean tickClearOk = tickMon.getWindowSampleCount() == 0 && tickMon.formatWindow() == null;
+
+        check(String.format(Locale.ROOT,
+                        "N9t 统一对齐架构(cont=%s/%s pose=%s rxDp=%s worldDp=%s tick=%s/%s)",
+                        contOk, contResetOk, poseMonOk, rxDpOk, worldDpOk, tickMonOk, tickClearOk),
+                contOk && contResetOk && poseMonOk && rxDpOk && worldDpOk && tickMonOk && tickClearOk);
+
+        // N9u: 异步 6DoF 无死区自适应 Tick 轨迹缓冲 + 纯连续时间缓冲观测 + 统一位姿拍点让位 + 解耦等待上限防慢Tick误报
+        // 1) 轻载 20Hz（每次 tick 耗时 1ms）：跨过 20Hz 边界进入 tick() 中途（50.5ms）仍可拿到连续插值（零撞墙）
+        io.tythee.warp.TickTrajectoryBuffer tbuf = new io.tythee.warp.TickTrajectoryBuffer();
+        io.tythee.warp.TickTrajectoryBuffer.Playhead ph = new io.tythee.warp.TickTrajectoryBuffer.Playhead();
+        double[] evalPos = new double[3];
+        long baseT = 100_000_000_000L;
+        long mspt50 = 50_000_000L;
+        io.tythee.warp.TickTrajectoryBuffer.Snapshot snap = tbuf.recordCompletedTick(
+                0.0, 64.0, 0.0, 1.0, 64.0, 0.0,
+                baseT, baseT + 1_000_000L, baseT, (double) mspt50, 1L);
+        ph.evaluate(snap, baseT + 26_000_000L, 0.0, 0.0, 0.0, evalPos);
+        double midXLight = evalPos[0];
+        // 在 50.5ms（第 2 个 tick 正在运算中，尚未到达）采样：由于无死区 1ms 安全垫，u 仍 < 1.0 且不撞墙
+        ph.evaluate(snap, baseT + 50_500_000L, 0.0, 0.0, 0.0, evalPos);
+        boolean lightBoundaryOk = (midXLight > 0.40 && midXLight < 0.60)
+                && (evalPos[0] > midXLight && evalPos[0] < 1.0)
+                && !ph.wasLastUnderrun();
+
+        // 1b) 单次孤立毛刺过滤（如截屏/偶发 GC 导致单拍 +30ms）+ 同帧快速追赶批抗假抖动：
+        //     孤立单峰绝不把持续缓冲拉高并钉死，但连续时间探针仍如实记下这次断档；
+        //     同帧 6 拍快速追赶（batchBoundary 不变且间隔 ~1ms）不得把缓冲顶爆到 150ms
+        io.tythee.warp.TickTrajectoryBuffer spikeBuf = new io.tythee.warp.TickTrajectoryBuffer();
+        long spikeT = 150_000_000_000L;
+        // 模拟进世界首帧同帧连跑 6 个快速追赶 Tick（带 ~10us 时钟读取噪声）
+        for (int c = 0; c < 6; c++) {
+            long ct = spikeT + c * 1_200_000L;
+            spikeBuf.recordCompletedTick(
+                    (double) c, 64.0, 0.0, (double) (c + 1), 64.0, 0.0,
+                    ct - 800_000L, ct, spikeT + (c % 2) * 10_000L, (double) mspt50, 9L);
+        }
+        long delayAfterBurst = spikeBuf.getTargetDelayNs();
+        // 随后进入平稳 20Hz，并在第 10 拍注入一次孤立 +30ms 毛刺
+        long steadyOrigin = spikeT + 6 * 1_200_000L;
+        for (int s = 1; s <= 18; s++) {
+            long ts = steadyOrigin + s * mspt50;
+            long work = (s == 10) ? 31_000_000L : 1_000_000L;
+            if (s == 10) {
+                spikeBuf.resetDiagWindow();
+            }
+            spikeBuf.recordCompletedTick(
+                    (double) (5 + s), 64.0, 0.0, (double) (6 + s), 64.0, 0.0,
+                    ts, ts + work, ts, (double) mspt50, 9L);
+        }
+        long delayAfterIsolatedSpike = spikeBuf.getTargetDelayNs();
+        long isolatedSpikeDryNs = spikeBuf.getWindowDryTotalNs();
+        // 再模拟一次游戏途中单次 120ms GC 顿卡触发同帧 2 拍追赶：次拍不重复污染相位滑窗，
+        // 也不重复累加断档时长，回归常规 20Hz 后缓冲仍保持在基础安全垫附近
+        io.tythee.warp.TickTrajectoryBuffer gcBuf = new io.tythee.warp.TickTrajectoryBuffer();
+        long gcT = 160_000_000_000L;
+        for (int g = 0; g < 16; g++) {
+            long ts = gcT + g * mspt50;
+            gcBuf.recordCompletedTick(
+                    (double) g, 64.0, 0.0, (double) (g + 1), 64.0, 0.0,
+                    ts, ts + 1_000_000L, ts, (double) mspt50, 10L);
+        }
+        gcBuf.resetDiagWindow();
+        long gcBatchBoundary = gcT + 17 * mspt50; // 120ms 顿卡覆盖 g=16(+50ms) 与 g=17(+100ms)，统一在 +120ms 追赶
+        gcBuf.recordCompletedTick(16.0, 64.0, 0.0, 17.0, 64.0, 0.0,
+                gcT + 15 * mspt50 + 120_000_000L, gcT + 15 * mspt50 + 121_000_000L, gcBatchBoundary, (double) mspt50, 10L);
+        gcBuf.recordCompletedTick(17.0, 64.0, 0.0, 18.0, 64.0, 0.0,
+                gcT + 15 * mspt50 + 121_000_000L, gcT + 15 * mspt50 + 122_000_000L, gcBatchBoundary, (double) mspt50, 10L);
+        // 回归正常 20Hz 网格（g=18..22）
+        for (int g = 18; g <= 22; g++) {
+            long ts = gcT + g * mspt50;
+            gcBuf.recordCompletedTick(
+                    (double) g, 64.0, 0.0, (double) (g + 1), 64.0, 0.0,
+                    ts, ts + 1_000_000L, ts, (double) mspt50, 10L);
+        }
+        long delayAfterGc = gcBuf.getTargetDelayNs();
+        long gcDryTotalNs = gcBuf.getWindowDryTotalNs();
+        boolean isolatedSpikeOk = delayAfterBurst <= 3_000_000L
+                && delayAfterIsolatedSpike <= 3_000_000L
+                && isolatedSpikeDryNs >= 25_000_000L
+                && spikeBuf.getArrivalMonitor().getWindowLateCount() == 1
+                && delayAfterGc <= 3_000_000L
+                && gcDryTotalNs >= 65_000_000L && gcDryTotalNs <= 75_000_000L;
+
+        // 2) CPU 重载抖动（3ms ~ 25ms 间交替抖动）：首拍突发尖峰能被纯连续时间探针精确量出 dry > 0，
+        //    第 2 次重抖动（k=8）确认后次大值立即锁定全振幅，稳态区间（k>=9）连续时间 dry=0 / late=0 且严格单调不倒退
+        double prevMonoX = evalPos[0];
+        boolean jitterMonotonic = true;
+        int steadyJitterUnderruns = 0;
+        long[] jitterDelaysNs = {22_000_000L, 4_000_000L, 25_000_000L, 8_000_000L, 19_000_000L, 3_000_000L};
+        long firstSpikeDryNs = 0L;
+        for (int k = 1; k <= 20; k++) {
+            long tickStart = baseT + k * mspt50;
+            long workNs = jitterDelaysNs[k % jitterDelaysNs.length];
+            long arrival = tickStart + workNs;
+            // 在本 tick 正在运算中途（到达前 2ms）以异步接收器身份高频评估
+            long midWorkEval = arrival - 2_000_000L;
+            ph.evaluate(snap, midWorkEval, 0.0, 0.0, 0.0, evalPos);
+            if (evalPos[0] < prevMonoX - 1e-9) {
+                jitterMonotonic = false;
+            }
+            if (k >= 9 && ph.wasLastUnderrun()) {
+                steadyJitterUnderruns++;
+            }
+            prevMonoX = evalPos[0];
+            if (k == 9) {
+                // 清空学习期窗口统计，只检验双峰确认后的稳态区间是否零断档
+                firstSpikeDryNs = tbuf.getWindowDryTotalNs();
+                tbuf.resetDiagWindow();
+            }
+            snap = tbuf.recordCompletedTick(
+                    (double) k, 64.0, 0.0, (double) (k + 1), 64.0, 0.0,
+                    tickStart, arrival, tickStart, (double) mspt50, 1L);
+            ph.evaluate(snap, arrival + 1_000_000L, 0.0, 0.0, 0.0, evalPos);
+            if (evalPos[0] < prevMonoX - 1e-9) {
+                jitterMonotonic = false;
+            }
+            prevMonoX = evalPos[0];
+        }
+        long steadyMeanLagNs = tbuf.getWindowMeanLagNs();
+        long steadyDryNs = tbuf.getWindowDryTotalNs();
+        int steadyLateCount = tbuf.getArrivalMonitor().getWindowLateCount();
+        String steadyTbufDiag = tbuf.consumeDiagWindow(true);
+        boolean continuousStatsOk = firstSpikeDryNs > 15_000_000L
+                && steadyDryNs == 0L
+                && steadyLateCount == 0
+                && steadyMeanLagNs >= 24_000_000L && steadyMeanLagNs <= 35_000_000L
+                && steadyTbufDiag != null
+                && steadyTbufDiag.startsWith("align[tick->tbuf]{n:12 ")
+                && steadyTbufDiag.contains("late:0 dry:0.00ms lag:")
+                && steadyTbufDiag.contains("d:") && steadyTbufDiag.contains("p:50.0ms")
+                && !steadyTbufDiag.contains("ur:")
+                && tbuf.getArrivalMonitor().getWindowSampleCount() == 0;
+        boolean jitterBufOk = jitterMonotonic
+                && steadyJitterUnderruns == 0
+                && tbuf.getTargetDelayNs() >= 20_000_000L
+                && continuousStatsOk;
+
+        // 3) 跌破 20 TPS（单 Tick 持续耗时 70ms，每 10 拍附带一次 10ms 批间渲染空档）：
+        //    effPeriodNs 须覆盖批间渲染空档（~71ms），稳态整段连续插值零撞墙、零连续时间断档
+        io.tythee.warp.TickTrajectoryBuffer slowBuf = new io.tythee.warp.TickTrajectoryBuffer();
+        io.tythee.warp.TickTrajectoryBuffer.Playhead slowPh = new io.tythee.warp.TickTrajectoryBuffer.Playhead();
+        long slowT = 200_000_000_000L;
+        long slowStep = 70_000_000L;
+        io.tythee.warp.TickTrajectoryBuffer.Snapshot slowSnap = slowBuf.recordCompletedTick(
+                0.0, 64.0, 0.0, 1.0, 64.0, 0.0,
+                slowT, slowT + slowStep, slowT, (double) mspt50, 2L);
+        int slowSteadyUnderruns = 0;
+        double slowPrevX = 0.0;
+        boolean slowMonotonic = true;
+        long slowCursorNs = slowT + slowStep;
+        for (int k = 1; k <= 36; k++) {
+            long interBatchRenderGap = (k % 10 == 0) ? 10_000_000L : 0L;
+            long slowTickStart = slowCursorNs + interBatchRenderGap;
+            long slowTickArr = slowTickStart + slowStep;
+            // 在长达 70ms 的 tick 运算中间多次采样（+20ms / +45ms / +65ms）
+            for (long off : new long[]{20_000_000L, 45_000_000L, 65_000_000L}) {
+                slowPh.evaluate(slowSnap, slowTickStart + off, 0.0, 0.0, 0.0, evalPos);
+                if (evalPos[0] < slowPrevX - 1e-9) {
+                    slowMonotonic = false;
+                }
+                if (k >= 22 && slowPh.wasLastUnderrun()) {
+                    slowSteadyUnderruns++;
+                }
+                slowPrevX = evalPos[0];
+            }
+            if (k == 22) {
+                slowBuf.resetDiagWindow();
+            }
+            slowSnap = slowBuf.recordCompletedTick(
+                    (double) k, 64.0, 0.0, (double) (k + 1), 64.0, 0.0,
+                    slowTickStart, slowTickArr, slowTickStart, (double) mspt50, 2L);
+            slowCursorNs = slowTickArr;
+        }
+        boolean slowTpsOk = slowMonotonic
+                && slowSteadyUnderruns == 0
+                && slowBuf.getWindowDryTotalNs() == 0L
+                && slowBuf.getArrivalMonitor().getWindowLateCount() == 0
+                && slowBuf.getEffectivePeriodNs() >= 70_500_000.0
+                && slowBuf.getEffectivePeriodNs() <= 75_000_000.0;
+
+        // 4) 负载恢复后缓冲平滑回落（含一次 1-tick 相位跳变后也能自然消化，不卡死在高延迟、也不倒退）
+        long peakDelayBeforeRec = tbuf.getTargetDelayNs();
+        long recBase = baseT + 21 * mspt50 + 18_000_000L; // 故意带 +18ms 永久相位偏移测试下包络平滑吸收
+        for (int k = 0; k < 48; k++) {
+            long ts = recBase + k * mspt50;
+            snap = tbuf.recordCompletedTick(
+                    (double) (21 + k), 64.0, 0.0, (double) (22 + k), 64.0, 0.0,
+                    ts, ts + 1_000_000L, ts, (double) mspt50, 1L);
+            ph.evaluate(snap, ts + 25_000_000L, 0.0, 0.0, 0.0, evalPos);
+            if (evalPos[0] < prevMonoX - 1e-9) {
+                jitterMonotonic = false;
+            }
+            prevMonoX = evalPos[0];
+        }
+        boolean recoverOk = jitterMonotonic
+                && tbuf.getTargetDelayNs() < peakDelayBeforeRec / 2L
+                && tbuf.getTargetDelayNs() >= io.tythee.warp.TickTrajectoryBuffer.BASE_SAFETY_CUSHION_NS;
+
+        // 5) 统一位姿拍点让位判断（shouldYieldRenderForPoseBeat）与调度器顺延/恢复闭环
+        long yNow = 300_000_000_000L;
+        long rxP120 = 8_333_333L;
+        // 情况 A：刚跑完 tick，上次 pollEvents 是 5ms 前，下一拍 warp 在 +2ms 内，renderFrame 预计耗时 4ms -> 应让位读新鼠标
+        boolean yieldOnCollision = io.tythee.warp.FrameWarpPacing.shouldYieldRenderForPoseBeat(
+                yNow, yNow - 5_000_000L, 4_000_000L, yNow + 2_000_000L, rxP120);
+        // 情况 B：刚 pollEvents 完仅 0.3ms，未欠鼠标 -> 不让位
+        boolean noYieldWhenFreshPoll = !io.tythee.warp.FrameWarpPacing.shouldYieldRenderForPoseBeat(
+                yNow, yNow - 300_000L, 4_000_000L, yNow + 2_000_000L, rxP120);
+        // 情况 C：下一拍 warp 在 +6.5ms 之外，renderFrame 预计 3ms 盖不到 -> 不让位
+        boolean noYieldWhenNoOverlap = !io.tythee.warp.FrameWarpPacing.shouldYieldRenderForPoseBeat(
+                yNow, yNow - 5_000_000L, 3_000_000L, yNow + 6_500_000L, rxP120);
+        // 调度器 defer -> resume 状态机闭环
+        ReflexScheduler deferSched = new ReflexScheduler();
+        deferSched.startFrame(yNow, 1_500_000L);
+        boolean deferredOk = deferSched.deferCurrentDecoupledFrame()
+                && deferSched.hasDeferredDecoupledFrame()
+                && deferSched.resumeDeferredDecoupledFrame(yNow + 500_000L)
+                && !deferSched.hasDeferredDecoupledFrame();
+        boolean yieldRuleOk = yieldOnCollision && noYieldWhenFreshPoll && noYieldWhenNoOverlap && deferredOk;
+
+        // 6) 解耦切片等待预算只计真实 waitAccumNs，不把切片间隙 700ms 慢 Tick 误报为「等待被截断」
+        ReflexScheduler capSched = new ReflexScheduler();
+        capSched.updateFrameEnvironment(260, 120.0, false);
+        capSched.updateGpuTime(40_000_000L);
+        fSimDec.set(capSched, 1_000_000L);
+        fSubDec.set(capSched, 2_000_000L);
+        long nowCap = System.nanoTime();
+        fGpuEndDec.set(capSched, nowCap);
+        GpuTimeCollector capInFlight = new GpuTimeCollector();
+        capInFlight.frameId = 1L;
+        capInFlight.startQueryInserted = true;
+        capInFlight.renderSubmitStartTime = nowCap - 2_000_000L;
+        capInFlight.renderSubmitEndTime = nowCap;
+        @SuppressWarnings("unchecked")
+        java.util.Deque<GpuTimeCollector> capDeque = (java.util.Deque<GpuTimeCollector>) fDeque.get(capSched);
+        capDeque.addLast(capInFlight);
+        boolean capSlice1Yielded = !capSched.pollDecoupledFrameWake(500_000L, 1, 0L, unphasedFifo120);
+        // 模拟切片间隙主线程执行 700ms 慢 Tick（waitOriginNs 远超 250ms 挂钟，但真实 waitAccumNs 仅 ~0.5ms）
+        Field fDecCtx = ReflexScheduler.class.getDeclaredField("decoupledWaitCtx");
+        fDecCtx.setAccessible(true);
+        Object decCtxObj = fDecCtx.get(capSched);
+        Field fWaitOrigin = decCtxObj.getClass().getDeclaredField("waitOriginNs");
+        Field fWaitAccum = decCtxObj.getClass().getDeclaredField("waitAccumNs");
+        Field fLastCapped = ReflexScheduler.class.getDeclaredField("lastCappedAtNs");
+        fWaitOrigin.setAccessible(true);
+        fWaitAccum.setAccessible(true);
+        fLastCapped.setAccessible(true);
+        fWaitOrigin.setLong(decCtxObj, System.nanoTime() - 700_000_000L);
+        // 情况 A：慢 Tick 结束后 GPU 早已完工 -> 立即就绪且不得触发等待截断告警
+        capDeque.clear();
+        fGpuEndDec.set(capSched, System.nanoTime() - 500_000_000L);
+        boolean capWakeAfterSlowTick = capSched.pollDecoupledFrameWake(500_000L, 0, 0L, unphasedFifo120);
+        long cappedAfterSlowTick = fLastCapped.getLong(capSched);
+        // 情况 B：若真实累计等待 waitAccumNs 已达预算上限且仍需继续等 -> 安全阀必须照常触发截断
+        capDeque.addLast(capInFlight);
+        fGpuEndDec.set(capSched, System.nanoTime());
+        capSched.pollDecoupledFrameWake(500_000L, 1, 0L, unphasedFifo120);
+        fWaitAccum.setLong(decCtxObj, 300_000_000L);
+        boolean capRealExceedWoke = capSched.pollDecoupledFrameWake(500_000L, 1, 0L, unphasedFifo120);
+        long cappedAfterRealExceed = fLastCapped.getLong(capSched);
+        boolean decoupledCapOk = capSlice1Yielded
+                && capWakeAfterSlowTick && cappedAfterSlowTick == 0L
+                && capRealExceedWoke && cappedAfterRealExceed > 0L;
+
+        check(String.format(Locale.ROOT,
+                        "N9u 无死区Tick缓冲与连续观测(light=%s spike=%s jitter=%s cont=%s slowTps=%s recover=%s yield=%s decCap=%s)",
+                        lightBoundaryOk, isolatedSpikeOk, jitterBufOk, continuousStatsOk, slowTpsOk, recoverOk, yieldRuleOk, decoupledCapOk),
+                lightBoundaryOk && isolatedSpikeOk && jitterBufOk && slowTpsOk && recoverOk && yieldRuleOk && decoupledCapOk);
     }
 
     /** 近似 MC 默认字体宽度（忽略 § 颜色码，ASCII=6px，空格=4px，窄符号=2px，方块=6px，中文=9px）。 */

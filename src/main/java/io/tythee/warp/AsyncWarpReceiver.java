@@ -2,11 +2,12 @@ package io.tythee.warp;
 
 //? if gte_26_3 {
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
+import io.tythee.AlignmentMonitor;
+import io.tythee.DeadlinePacer;
 import io.tythee.DisplayConsumer;
 import io.tythee.FrameDeadlinePolicy;
 import io.tythee.ReflexClient;
 import io.tythee.ReflexScheduler;
-import io.tythee.VBlankPacer;
 import io.tythee.config.ModConfig;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -18,10 +19,13 @@ import org.lwjgl.util.vma.VmaAllocationCreateInfo;
 import org.lwjgl.util.vma.VmaAllocationInfo;
 import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.KHRSwapchain;
+import org.lwjgl.vulkan.NVComputeOccupancyPriority;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
+import org.lwjgl.vulkan.VKCapabilitiesDevice;
 import org.lwjgl.vulkan.VkBufferCreateInfo;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkComputeOccupancyPriorityParametersNV;
 import org.lwjgl.vulkan.VkCommandBufferAllocateInfo;
 import org.lwjgl.vulkan.VkCommandBufferBeginInfo;
 import org.lwjgl.vulkan.VkCommandBufferSubmitInfo;
@@ -33,6 +37,7 @@ import org.lwjgl.vulkan.VkDescriptorSetAllocateInfo;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkFenceCreateInfo;
 import org.lwjgl.vulkan.VkImageBlit;
+import org.lwjgl.vulkan.VkImageCopy;
 import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.lwjgl.vulkan.VkOffset3D;
@@ -89,6 +94,8 @@ public final class AsyncWarpReceiver {
     private volatile boolean faulted = false;
     private volatile boolean swapchainNeedsReconfig = false;
     private volatile long watcherTargetSubmitIndex = 0L;
+    /** F2 截图在图形队列读取 warpOutStorageImage 时设置的栅栏序号，完工前异步接收器绝不覆写 warpOut。 */
+    private volatile long minSubmitIndexBeforeNextWrite = 0L;
 
     private volatile VulkanSwapchainAccess boundSurface = null;
     private volatile long boundSubmitSemaphore = 0L;
@@ -105,6 +112,9 @@ public final class AsyncWarpReceiver {
     private long rxVma = 0L;
     private volatile VkQueue rxDedicatedQueue = null;
     private volatile boolean usingDedicatedQueue = false;
+    private volatile boolean usingAsyncComputeQueue = false;
+    private volatile boolean useNvComputeOccupancyPriority = false;
+    private int rxQueueFamilyIndex = -1;
     private long rxCommandPool = VK10.VK_NULL_HANDLE;
     private VkCommandBuffer rxCommandBuffer = null;
     private long rxFence = VK10.VK_NULL_HANDLE;
@@ -127,9 +137,14 @@ public final class AsyncWarpReceiver {
     private final Matrix4f invNewVP = new Matrix4f();
     private final Vector3f deltaPosOldMinusNew = new Vector3f();
     private final Vector3f histDeltaPosOldMinusNew = new Vector3f();
+    private final double[] liveEvalPosScratch = new double[3];
+    /** 接收器线程独占的 6DoF 无死区自适应 Tick 轨迹平滑播放头（零锁、零每帧分配）。 */
+    private final TickTrajectoryBuffer.Playhead tickPlayhead = new TickTrajectoryBuffer.Playhead();
 
-    // 消费端呈现去重（直接比对上次实际呈现的帧序号与完整相机位姿）、目标帧率相位锁步与闭环自适应 VBlank 节拍状态
+    // 消费端呈现去重（直接比对上次实际呈现的帧序号与完整相机位姿）、目标帧率相位锁步与统一离散截止点节拍器
     private final FrameWarpPacing.AdaptivePacer pacer = new FrameWarpPacing.AdaptivePacer();
+    /** 主线程最新视角位姿到异步重投影起跑点的对齐探针（err = warpStart - viewOrigin，>3ms 记为错过新鲜位姿窗）。 */
+    private final AlignmentMonitor poseAlignMonitor = AlignmentMonitor.deadline("pose->warp", 3_000_000L, false);
     private volatile long lastPresentedFrameSeq = 0L;
     private FrameMailbox.LiveCameraPose lastPresentedPose = null;
     private long lastPresentNs = 0L;
@@ -138,10 +153,34 @@ public final class AsyncWarpReceiver {
     private boolean nextParkIsPacing = false;
     private long nextPhaseTargetNs = 0L;
     private long lastPhaseIntervalNs = 0L;
-    private long nextVBlankTargetNs = 0L;
     private long lastSubmittedVBlankTargetNs = 0L;
     private long lastSubmittedVBlankPeriodNs = 0L;
+    private boolean lastSubmittedMarkedLate = false;
     private boolean lastCycleVsyncMode = false;
+    // 1 秒诊断窗口统计（仅 enableDiagnosticLogging 时输出，定位接收器各阶段耗时与长尾尖峰）
+    private long diagWindowStartNs = 0L;
+    private int diagCount = 0;
+    private int diagIdentityCount = 0;
+    private int diag6DoFCount = 0;
+    private long diagWarpGpuSumNs = 0L;
+    private long diagWarpGpuMaxNs = 0L;
+    private long diagCopyGpuSumNs = 0L;
+    private long diagCopyGpuMaxNs = 0L;
+    private int diagGpuSampleCount = 0;
+    private long diagFenceWaitSumNs = 0L;
+    private long diagFenceWaitMaxNs = 0L;
+    private long diagAcquireMaxNs = 0L;
+    private long diagSubmitMaxNs = 0L;
+    private long diagPresentMaxNs = 0L;
+    private long diagIntervalMaxNs = 0L;
+    private int diagDtOverCount = 0;
+    private long diagParkOverMaxNs = 0L;
+    private long diagWakeLateMaxNs = 0L;
+    private int diagAnchJumpCount = 0;
+    private long diagAnchJumpMaxNs = 0L;
+    private long diagLastVbAnchorNs = 0L;
+    private long diagLastVbPeriodNs = 0L;
+    private long lastSubDoneNs = 0L;
     private final long[] vblankClockScratch = new long[2];
     private final long[] asyncPresentIdScratch = new long[1];
     private final FrameDeadlinePolicy.ConsumerSignal rxDisplaySignal = new FrameDeadlinePolicy.ConsumerSignal();
@@ -153,6 +192,15 @@ public final class AsyncWarpReceiver {
 
     public void setVsyncEnabled(boolean enabled) {
         this.vsyncEnabled = enabled;
+    }
+
+    public void setMinSubmitIndexBeforeNextWrite(long submitIndex) {
+        if (submitIndex > 0L) {
+            long cur = this.minSubmitIndexBeforeNextWrite;
+            if (submitIndex > cur) {
+                this.minSubmitIndexBeforeNextWrite = submitIndex;
+            }
+        }
     }
 
     public long getPublishedVBlankLeadNs() {
@@ -238,17 +286,20 @@ public final class AsyncWarpReceiver {
     private void resetPacingStateLocked() {
         this.lastPresentedFrameSeq = 0L;
         this.lastPresentedPose = null;
+        this.tickPlayhead.reset();
         this.lastPresentNs = 0L;
         this.smoothedPresentIntervalNs = 0.0;
         this.nextParkIsPacing = false;
         this.nextPhaseTargetNs = 0L;
         this.lastPhaseIntervalNs = 0L;
-        this.nextVBlankTargetNs = 0L;
         this.lastSubmittedVBlankTargetNs = 0L;
         this.lastSubmittedVBlankPeriodNs = 0L;
+        this.lastSubmittedMarkedLate = false;
+        this.lastSubDoneNs = 0L;
         this.publishedConsumerSignal = null;
         this.publishedNextWarpStartNs = 0L;
         this.pacer.resetSession();
+        this.poseAlignMonitor.resetWindow();
     }
 
     public void onSwapchainConfigured(VulkanSwapchainAccess surface) {
@@ -383,6 +434,7 @@ public final class AsyncWarpReceiver {
             this.boundSubmitSemaphore = 0L;
             this.faulted = false;
             this.swapchainNeedsReconfig = false;
+            this.minSubmitIndexBeforeNextWrite = 0L;
             resetPacingStateLocked();
         }
         destroyReceiverVulkanResources();
@@ -497,7 +549,14 @@ public final class AsyncWarpReceiver {
                         long parkStartNs = System.nanoTime();
                         LockSupport.parkNanos(parkNs);
                         if (pacingPark && running && !pauseRequested) {
-                            pacer.recordParkElapsedNs(System.nanoTime() - parkStartNs, parkNs);
+                            long parkElapsedNs = System.nanoTime() - parkStartNs;
+                            pacer.recordParkElapsedNs(parkElapsedNs, parkNs);
+                            if (parkElapsedNs >= parkNs - 50_000L) {
+                                long overNs = Math.max(0L, parkElapsedNs - parkNs);
+                                if (overNs > diagParkOverMaxNs) {
+                                    diagParkOverMaxNs = overNs;
+                                }
+                            }
                         }
                     }
                 }
@@ -527,11 +586,21 @@ public final class AsyncWarpReceiver {
             return false;
         }
 
-        ensureReceiverVulkanResources(dev, engine);
+        ensureReceiverVulkanResources(dev, engine, surface);
 
         long completedSubmit = querySemaphoreCounter(dev.vkDevice(), sem);
         if (completedSubmit <= 0L) {
             return false;
+        }
+        long minWriteSub = this.minSubmitIndexBeforeNextWrite;
+        if (minWriteSub > 0L) {
+            if (completedSubmit < minWriteSub) {
+                armGpuDoneWatcher(minWriteSub);
+                nextParkNanos = IDLE_PARK_FALLBACK_NS;
+                nextParkIsPacing = false;
+                return false;
+            }
+            this.minSubmitIndexBeforeNextWrite = 0L;
         }
 
         FrameMailbox mailbox = FrameWarpController.INSTANCE.getMailbox();
@@ -553,7 +622,7 @@ public final class AsyncWarpReceiver {
         boolean vsyncMode = this.vsyncEnabled || fifoMode;
         if (vsyncMode != lastCycleVsyncMode) {
             lastCycleVsyncMode = vsyncMode;
-            nextVBlankTargetNs = 0L;
+            pacer.resetTarget();
             nextPhaseTargetNs = 0L;
             lastPhaseIntervalNs = 0L;
         }
@@ -571,7 +640,7 @@ public final class AsyncWarpReceiver {
             // 指定目标帧数模式（targetFps > 0）：持续按目标帧率异步重投影并消费最新亚毫秒位姿。
             if (!explicitTargetFps) {
                 nextPhaseTargetNs = 0L;
-                nextVBlankTargetNs = 0L;
+                pacer.resetTarget();
                 nextParkNanos = IDLE_PARK_FALLBACK_NS;
                 nextParkIsPacing = false;
                 return false;
@@ -589,18 +658,30 @@ public final class AsyncWarpReceiver {
         }
         checkVk(fenceRes, "vkWaitForFences(rx)");
         long fenceDoneNs = System.nanoTime();
-        readCompletedGpuTimestamp(dev.vkDevice());
+        long fenceWaitNsThisCycle = Math.max(0L, fenceDoneNs - fenceStartNs);
+        diagFenceWaitSumNs += fenceWaitNsThisCycle;
+        if (fenceWaitNsThisCycle > diagFenceWaitMaxNs) {
+            diagFenceWaitMaxNs = fenceWaitNsThisCycle;
+        }
+        long lastWarpGpuNs = readCompletedGpuTimestamp(dev.vkDevice());
+        // 将实测 Submit -> Fence 端到端周转耗时（覆盖 WDDM 并发派发尖峰）纳入 32 帧 GPU 尾部估计
+        if (fenceWaitNsThisCycle > 50_000L && lastSubDoneNs > 0L) {
+            long subToFenceNs = Math.max(0L, fenceDoneNs - lastSubDoneNs);
+            if (subToFenceNs > lastWarpGpuNs && subToFenceNs < 12_000_000L) {
+                pacer.recordMeasuredGpuWorkNs(subToFenceNs);
+            }
+        }
         if (lastSubmittedVBlankTargetNs > 0L) {
-            long fenceWaitNs = fenceDoneNs - fenceStartNs;
-            if (fenceWaitNs > 100_000L && fenceDoneNs > lastSubmittedVBlankTargetNs) {
+            if (fenceWaitNsThisCycle > 100_000L && fenceDoneNs > lastSubmittedVBlankTargetNs) {
                 long actualLateNs = fenceDoneNs - lastSubmittedVBlankTargetNs;
                 long refPeriod = (lastSubmittedVBlankPeriodNs > 0L) ? lastSubmittedVBlankPeriodNs : 4_166_667L;
-                if (actualLateNs < refPeriod * 4L) {
-                    pacer.recordVBlankOutcome(false, actualLateNs, refPeriod);
+                if (actualLateNs < refPeriod * 4L && !lastSubmittedMarkedLate) {
+                    pacer.recordFenceLateCorrection(actualLateNs, refPeriod);
                 }
             }
             lastSubmittedVBlankTargetNs = 0L;
             lastSubmittedVBlankPeriodNs = 0L;
+            lastSubmittedMarkedLate = false;
         }
         if (pauseRequested || !enabled) {
             return false;
@@ -612,6 +693,7 @@ public final class AsyncWarpReceiver {
         //   1:1 透传模式下仅在带相位 FIXED_RATE 时做 VBlank 前扭曲，VRR 与无相位 FIXED_RATE 透传给上游世界侧处理。
         long committedVBlankTargetNs = 0L;
         long committedVBlankPeriodNs = 0L;
+        long committedWakeTargetNs = 0L;
         int committedVBlankStepDiv = 1;
         boolean missedVBlankBeatThisCycle = false;
         long committedPhaseIntervalNs = 0L;
@@ -663,12 +745,24 @@ public final class AsyncWarpReceiver {
         if (rxDeadlinePlan.usesConsumerAlignment()) {
             long vbAnchor = rxDeadlinePlan.deadlineAnchorNs;
             long vbPeriod = rxDeadlinePlan.baseLatticePeriodNs;
+            if (vbPeriod > 0L && diagLastVbAnchorNs > 0L && Math.abs(vbPeriod - diagLastVbPeriodNs) < 50_000L) {
+                long snappedPrev = DeadlinePacer.snapToLattice(diagLastVbAnchorNs, vbAnchor, vbPeriod);
+                long phaseShift = Math.abs(snappedPrev - diagLastVbAnchorNs);
+                if (phaseShift > diagAnchJumpMaxNs) {
+                    diagAnchJumpMaxNs = phaseShift;
+                }
+                if (phaseShift > 500_000L) {
+                    diagAnchJumpCount++;
+                }
+            }
+            diagLastVbAnchorNs = vbAnchor;
+            diagLastVbPeriodNs = vbPeriod;
             int vblankStepDiv = rxDeadlinePlan.stepMultiple;
             long rxLeadNs = pacer.computeVBlankLeadNs(vbPeriod);
             this.publishedVBlankLeadNs = rxLeadNs;
             long minCommitWindowNs = pacer.computeMinCommitWindowNs(rxLeadNs);
-            long targetVb = FrameWarpPacing.selectNextVBlankTarget(
-                    paceNowNs, nextVBlankTargetNs, vbAnchor, vbPeriod, rxLeadNs, minCommitWindowNs, vblankStepDiv);
+            long targetVb = pacer.selectVBlankTarget(
+                    paceNowNs, vbAnchor, vbPeriod, vblankStepDiv, rxLeadNs, minCommitWindowNs, explicitTargetFps);
             long wakeTargetNs = targetVb - rxLeadNs;
             this.publishedNextWarpStartNs = wakeTargetNs;
             long remainNs = wakeTargetNs - paceNowNs;
@@ -684,15 +778,10 @@ public final class AsyncWarpReceiver {
             if (pauseRequested || !enabled) {
                 return false;
             }
-            if (explicitTargetFps && nextVBlankTargetNs > 0L) {
-                long expectedNext = VBlankPacer.snapToLattice(
-                        nextVBlankTargetNs + vbPeriod * vblankStepDiv, vbAnchor, vbPeriod);
-                if (targetVb > expectedNext + (vbPeriod >>> 1) && (paceNowNs - expectedNext) < vbPeriod * 4L) {
-                    missedVBlankBeatThisCycle = true;
-                }
-            }
+            missedVBlankBeatThisCycle = pacer.wasLastSelectionSkipped();
             committedVBlankTargetNs = targetVb;
             committedVBlankPeriodNs = vbPeriod;
+            committedWakeTargetNs = wakeTargetNs;
             committedVBlankStepDiv = vblankStepDiv;
             vblankAlignedThisCycle = true;
             nextPhaseTargetNs = 0L;
@@ -722,11 +811,11 @@ public final class AsyncWarpReceiver {
             }
             phaseWakeNs = System.nanoTime();
             committedPhaseIntervalNs = intervalNs;
-            nextVBlankTargetNs = 0L;
+            pacer.resetTarget();
         } else {
             nextPhaseTargetNs = 0L;
             lastPhaseIntervalNs = 0L;
-            nextVBlankTargetNs = 0L;
+            pacer.resetTarget();
             if (!hasNewGameFrame && !fifoMode) {
                 // 等待 rxFence 期间可能有新世界帧完工，先复查一次避免白白节流
                 long refreshedSubmit = querySemaphoreCounter(dev.vkDevice(), sem);
@@ -784,6 +873,7 @@ public final class AsyncWarpReceiver {
             }
 
             int imgIdx;
+            long acqStartNs = System.nanoTime();
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 IntBuffer pImg = stack.mallocInt(1);
                 int acqRes = KHRSwapchain.vkAcquireNextImageKHR(
@@ -803,6 +893,10 @@ public final class AsyncWarpReceiver {
                     checkVk(acqRes, "vkAcquireNextImageKHR(rx)");
                 }
                 imgIdx = pImg.get(0);
+            }
+            long acqDurNs = Math.max(0L, System.nanoTime() - acqStartNs);
+            if (acqDurNs > diagAcquireMaxNs) {
+                diagAcquireMaxNs = acqDurNs;
             }
 
             if (imgIdx < 0 || imgIdx >= swCount) {
@@ -824,9 +918,19 @@ public final class AsyncWarpReceiver {
             deltaPosOldMinusNew.zero();
 
             boolean useFoldedSpace = cur.canUseLiveProj && livePose != null && livePose.hasProjMatrix;
-            double liveX = poseValidForCur ? (useFoldedSpace ? livePose.camPosX : livePose.rawCamPosX) : 0.0;
-            double liveY = poseValidForCur ? (useFoldedSpace ? livePose.camPosY : livePose.rawCamPosY) : 0.0;
-            double liveZ = poseValidForCur ? (useFoldedSpace ? livePose.camPosZ : livePose.rawCamPosZ) : 0.0;
+            double liveX = 0.0;
+            double liveY = 0.0;
+            double liveZ = 0.0;
+            long evaluatedMoveOriginNs = 0L;
+            if (poseValidForCur) {
+                // 异步位置现算：优先在接收器线程通过无死区自适应 Tick 轨迹缓冲 + 平滑播放头现算连续坐标，
+                // 即使主线程正忙于 tick()（含慢 Tick / 抖动）或 renderFrame()，6DoF 移动仍全程有插值且零外推
+                evaluatedMoveOriginNs = livePose.evaluatePositionAt(
+                        warpStartNs, useFoldedSpace, tickPlayhead, liveEvalPosScratch);
+                liveX = liveEvalPosScratch[0];
+                liveY = liveEvalPosScratch[1];
+                liveZ = liveEvalPosScratch[2];
+            }
 
             boolean matOk;
             if (poseValidForCur) {
@@ -878,13 +982,20 @@ public final class AsyncWarpReceiver {
                         histDeltaPosOldMinusNew);
             }
 
+            // 独立硬件异步计算队列无 Graphics 引擎（不能调 vkCmdBlitImage）：
+            // 由 Composite Compute 直接完成 Y-Flip + BGRA 通道对齐，再以零开销 vkCmdCopyImage 拷入交换链。
+            boolean useComputeCopyPath = this.usingAsyncComputeQueue;
+            boolean swizzleBgra = useComputeCopyPath
+                    && surface.reflex$getSwapchainImageFormat() == VK10.VK_FORMAT_B8G8R8A8_UNORM;
             int flags = WarpComputeRecorder.packFlags(
                     effectiveUse6DoF,
                     cur.hasHud,
                     isIdentity,
                     cur.hasHandMask,
                     useHistory,
-                    useHistory && hist != null && hist.hasHandMask);
+                    useHistory && hist != null && hist.hasHandMask,
+                    useComputeCopyPath,
+                    swizzleBgra);
 
             // 写入接收器独占 UBO（与同步回退路径共用同一 std140 编码器）
             WarpComputeRecorder.writeWarpParamsUbo(
@@ -923,22 +1034,35 @@ public final class AsyncWarpReceiver {
                     VK10.vkCmdWriteTimestamp(rxCommandBuffer, VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, rxTimestampPool, 0);
                 }
 
+                if (this.useNvComputeOccupancyPriority) {
+                    VkComputeOccupancyPriorityParametersNV occParams = VkComputeOccupancyPriorityParametersNV.calloc(stack)
+                            .sType$Default()
+                            .occupancyPriority(1.0f)
+                            .occupancyThrottling(0.0f);
+                    NVComputeOccupancyPriority.vkCmdSetComputeOccupancyPriorityNV(rxCommandBuffer, occParams);
+                }
+
                 WarpComputeRecorder.recordWarpComputePasses(
                         rxCommandBuffer, stack, engine, rxDescriptorSet,
                         cur.width, cur.height, cur.dstWidth, cur.dstHeight,
                         isIdentity, effectiveUse6DoF, useHistory,
-                        (cb, memStack, fromTransfer, needWrite) -> recordComputeBarrier(
-                                cb, memStack,
-                                fromTransfer
-                                        ? KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
-                                        : KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                fromTransfer
-                                        ? KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR
-                                        : KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                                KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                needWrite
-                                        ? (KHRSynchronization2.VK_ACCESS_2_SHADER_READ_BIT_KHR | KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
-                                        : KHRSynchronization2.VK_ACCESS_2_SHADER_READ_BIT_KHR));
+                        (cb, memStack, fromTransfer, needWrite, forIndirect) -> {
+                            long dstStage = KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                                    | (forIndirect ? KHRSynchronization2.VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT_KHR : 0L);
+                            long dstAccess = KHRSynchronization2.VK_ACCESS_2_SHADER_READ_BIT_KHR
+                                    | (needWrite ? KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR : 0L)
+                                    | (forIndirect ? KHRSynchronization2.VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT_KHR : 0L);
+                            recordComputeBarrier(
+                                    cb, memStack,
+                                    fromTransfer
+                                            ? KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
+                                            : KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                    fromTransfer
+                                            ? KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR
+                                            : KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                                    dstStage,
+                                    dstAccess);
+                        });
 
                 if (recordTimestamps) {
                     // 槽 1 落点在 Compute 阶段结束且位于 TRANSFER_BIT 等待 rxAcquireSemaphore 之前，
@@ -976,29 +1100,44 @@ public final class AsyncWarpReceiver {
                         .pImageMemoryBarriers(preImg);
                 KHRSynchronization2.vkCmdPipelineBarrier2KHR(rxCommandBuffer, preDep);
 
-                // Y-Flip Blit（与 RenderPearl VulkanGpuSurface#blitFromTexture 严格一致）
                 int blitW = Math.min(swWidth, cur.dstWidth);
                 int blitH = Math.min(swHeight, cur.dstHeight);
-                VkOffset3D.Buffer srcOffsets = VkOffset3D.calloc(2, stack);
-                srcOffsets.get(0).set(0, 0, 0);
-                srcOffsets.get(1).set(blitW, blitH, 1);
+                if (useComputeCopyPath) {
+                    // 异步计算队列路径：Y-Flip 与 BGRA 通道对齐已在 Composite Compute 内完成，直接执行纯 Transfer 拷贝
+                    VkImageCopy.Buffer copyRegion = VkImageCopy.calloc(1, stack);
+                    copyRegion.srcSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+                    copyRegion.srcOffset().set(0, Math.max(0, cur.dstHeight - blitH), 0);
+                    copyRegion.dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+                    copyRegion.dstOffset().set(0, 0, 0);
+                    copyRegion.extent().set(blitW, blitH, 1);
+                    VK10.vkCmdCopyImage(
+                            rxCommandBuffer,
+                            engine.getWarpOutStorageImage(), VK10.VK_IMAGE_LAYOUT_GENERAL,
+                            swapchainImage, VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            copyRegion);
+                } else {
+                    // 图形队列路径：Y-Flip Blit（与 RenderPearl VulkanGpuSurface#blitFromTexture 严格一致）
+                    VkOffset3D.Buffer srcOffsets = VkOffset3D.calloc(2, stack);
+                    srcOffsets.get(0).set(0, 0, 0);
+                    srcOffsets.get(1).set(blitW, blitH, 1);
 
-                VkOffset3D.Buffer dstOffsets = VkOffset3D.calloc(2, stack);
-                dstOffsets.get(0).set(0, blitH, 0);
-                dstOffsets.get(1).set(blitW, 0, 1);
+                    VkOffset3D.Buffer dstOffsets = VkOffset3D.calloc(2, stack);
+                    dstOffsets.get(0).set(0, blitH, 0);
+                    dstOffsets.get(1).set(blitW, 0, 1);
 
-                VkImageBlit.Buffer blit = VkImageBlit.calloc(1, stack);
-                blit.srcSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
-                blit.srcOffsets(srcOffsets);
-                blit.dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
-                blit.dstOffsets(dstOffsets);
+                    VkImageBlit.Buffer blit = VkImageBlit.calloc(1, stack);
+                    blit.srcSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+                    blit.srcOffsets(srcOffsets);
+                    blit.dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+                    blit.dstOffsets(dstOffsets);
 
-                VK10.vkCmdBlitImage(
-                        rxCommandBuffer,
-                        engine.getWarpOutStorageImage(), VK10.VK_IMAGE_LAYOUT_GENERAL,
-                        swapchainImage, VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        blit,
-                        VK10.VK_FILTER_NEAREST);
+                    VK10.vkCmdBlitImage(
+                            rxCommandBuffer,
+                            engine.getWarpOutStorageImage(), VK10.VK_IMAGE_LAYOUT_GENERAL,
+                            swapchainImage, VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            blit,
+                            VK10.VK_FILTER_NEAREST);
+                }
 
                 // Blit 后屏障：swapchainImage 过渡到 PRESENT_SRC_KHR
                 VkImageMemoryBarrier2.Buffer postImg = VkImageMemoryBarrier2.calloc(1, stack);
@@ -1068,6 +1207,7 @@ public final class AsyncWarpReceiver {
                         .pSignalSemaphoreInfos(sigSemInfo);
 
                 int subRes;
+                long subStartNs = System.nanoTime();
                 if (dedicated) {
                     subRes = KHRSynchronization2.vkQueueSubmit2KHR(rxDedicatedQueue, submitInfo, rxFence);
                     submitDoneNs = System.nanoTime();
@@ -1081,8 +1221,12 @@ public final class AsyncWarpReceiver {
                         VulkanQueueLock.unlock();
                     }
                 }
+                long subDurNs = Math.max(0L, submitDoneNs - subStartNs);
+                if (subDurNs > diagSubmitMaxNs) {
+                    diagSubmitMaxNs = subDurNs;
+                }
                 checkVk(subRes, "vkQueueSubmit2KHR(rx)");
-                engine.markWarpOutputValid();
+                engine.markWarpOutputValid(useComputeCopyPath, swizzleBgra);
                 rxTimestampPending = recordTimestamps;
 
                 // Present：1:1 模式下按需补齐原生 Reflex / Anti-Lag 2 PRESENT 标记与 PresentID 归因
@@ -1104,6 +1248,7 @@ public final class AsyncWarpReceiver {
                                 nativeFrameId, observeScanoutWait, presentInfo, stack, asyncPresentIdScratch)
                         : presentInfo.pNext();
                 int presRes = VK10.VK_ERROR_UNKNOWN;
+                long presStartNs = System.nanoTime();
                 try {
                     if (dedicated) {
                         presRes = KHRSwapchain.vkQueuePresentKHR(rxDedicatedQueue, presentInfo);
@@ -1117,11 +1262,19 @@ public final class AsyncWarpReceiver {
                         }
                     }
                 } finally {
+                    long presDurNs = Math.max(0L, System.nanoTime() - presStartNs);
+                    if (presDurNs > diagPresentMaxNs) {
+                        diagPresentMaxNs = presDurNs;
+                    }
                     if (nativeFrameId > 0L || observeScanoutWait) {
+                        long expectedStepNs = (committedVBlankPeriodNs > 0L)
+                                ? (committedVBlankPeriodNs * Math.max(1, committedVBlankStepDiv))
+                                : 0L;
                         io.tythee.vulkan.VulkanLatencyManager.INSTANCE.afterAsyncQueuePresent(
                                 nativeFrameId, swapchain, asyncPresentIdScratch[0],
-                                observeScanoutWait, projectedGpuDoneNs, presRes,
-                                presentInfo, savedNativePNext);
+                                observeScanoutWait, projectedGpuDoneNs,
+                                committedVBlankTargetNs, expectedStepNs, committedVBlankPeriodNs,
+                                presRes, presentInfo, savedNativePNext);
                     }
                 }
                 if (presRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
@@ -1135,11 +1288,19 @@ public final class AsyncWarpReceiver {
                 }
 
                 if (committedVBlankTargetNs > 0L) {
-                    nextVBlankTargetNs = committedVBlankTargetNs;
                     lastSubmittedVBlankTargetNs = committedVBlankTargetNs;
                     lastSubmittedVBlankPeriodNs = committedVBlankPeriodNs;
+                    lastSubDoneNs = submitDoneNs;
                     long stepNs = committedVBlankPeriodNs * Math.max(1, committedVBlankStepDiv);
                     long lateByNs = projectedGpuDoneNs - committedVBlankTargetNs;
+                    lastSubmittedMarkedLate = (lateByNs > 0L);
+                    if (committedWakeTargetNs > 0L) {
+                        long wakeLateNs = Math.max(0L, warpStartNs - committedWakeTargetNs);
+                        if (wakeLateNs > diagWakeLateMaxNs) {
+                            diagWakeLateMaxNs = wakeLateNs;
+                        }
+                    }
+                    pacer.commitVBlankTarget(committedVBlankTargetNs, stepNs);
                     pacer.recordVBlankOutcome(missedVBlankBeatThisCycle, lateByNs, committedVBlankPeriodNs);
                     long nextLeadNs = pacer.computeVBlankLeadNs(committedVBlankPeriodNs);
                     this.publishedVBlankLeadNs = nextLeadNs;
@@ -1156,6 +1317,15 @@ public final class AsyncWarpReceiver {
                 if (dt > 0L && dt < 2_000_000_000L) {
                     smoothedPresentIntervalNs = (smoothedPresentIntervalNs <= 0.0)
                             ? dt : (smoothedPresentIntervalNs * 0.85 + dt * 0.15);
+                    if (dt > diagIntervalMaxNs) {
+                        diagIntervalMaxNs = dt;
+                    }
+                    if (committedVBlankPeriodNs > 0L) {
+                        long stepNs = committedVBlankPeriodNs * Math.max(1, committedVBlankStepDiv);
+                        if (dt > stepNs + (committedVBlankPeriodNs >>> 1)) {
+                            diagDtOverCount++;
+                        }
+                    }
                 }
             }
             lastPresentNs = doneNs;
@@ -1207,12 +1377,85 @@ public final class AsyncWarpReceiver {
                 if (livePose.viewOriginNs > 0L) {
                     viewOriginNs = livePose.viewOriginNs;
                 }
-                if (cur.mode6DoF && cur.continuityEpoch == livePose.continuityEpoch && livePose.moveOriginNs > 0L) {
-                    moveOriginNs = livePose.moveOriginNs;
+                if (cur.mode6DoF && cur.continuityEpoch == livePose.continuityEpoch) {
+                    long resolvedMoveOrigin = (evaluatedMoveOriginNs > 0L) ? evaluatedMoveOriginNs : livePose.moveOriginNs;
+                    if (resolvedMoveOrigin > 0L) {
+                        moveOriginNs = resolvedMoveOrigin;
+                    }
                 }
             }
             io.tythee.LatencyBreakdownTracker tracker = io.tythee.ReflexMetrics.getInstance().getLatencyBreakdown();
             tracker.recordRenderProvenance(viewOriginNs, moveOriginNs, worldOriginNs, projectedGpuDoneNs);
+
+            diagCount++;
+            if (isIdentity) diagIdentityCount++;
+            if (effectiveUse6DoF) diag6DoFCount++;
+            long poseAgeNs = Math.max(0L, warpStartNs - viewOriginNs);
+            poseAlignMonitor.recordDeadline(poseAgeNs);
+            if (diagWindowStartNs == 0L) {
+                diagWindowStartNs = doneNs;
+            } else if (doneNs - diagWindowStartNs >= 1_000_000_000L) {
+                if (ModConfig.INSTANCE.isEnableDiagnosticLogging() && diagCount > 0) {
+                    double avgWarpMs = (diagGpuSampleCount > 0) ? (diagWarpGpuSumNs / (diagGpuSampleCount * 1e6)) : 0.0;
+                    double avgCopyMs = (diagGpuSampleCount > 0) ? (diagCopyGpuSumNs / (diagGpuSampleCount * 1e6)) : 0.0;
+                    double avgFenceMs = diagFenceWaitSumNs / (diagCount * 1e6);
+                    String warpAlignStr = pacer.getMonitor().formatWindow();
+                    String poseAlignStr = poseAlignMonitor.formatWindow();
+                    String tbufStr = FrameWarpController.INSTANCE.getTickTrajectoryBuffer().consumeDiagWindow(true);
+                    StringBuilder alignTail = new StringBuilder();
+                    if (warpAlignStr != null) {
+                        alignTail.append(" | ").append(warpAlignStr);
+                    }
+                    if (poseAlignStr != null) {
+                        alignTail.append(" | ").append(poseAlignStr);
+                    }
+                    if (tbufStr != null) {
+                        alignTail.append(" | ").append(tbufStr);
+                    }
+                    ReflexClient.LOGGER.info(String.format(java.util.Locale.ROOT,
+                            "[Reflex FrameWarp] rxDiag{n:%d(id:%d,6dof:%d) warpGpu:%.2f/%.2fms copyGpu:%.2f/%.2fms smGpu:%.2fms tailGpu:%.2fms lead:%.2fms(ex:%.2f) pkOver:%.2fms wkLate:%.2fms anch:%d/%.2fms fenceW:%.2f/%.2fms acqMax:%.2fms subMax:%.2fms presMax:%.2fms dtMax:%.2fms(over:%d)}%s",
+                            diagCount, diagIdentityCount, diag6DoFCount,
+                            avgWarpMs, diagWarpGpuMaxNs / 1e6,
+                            avgCopyMs, diagCopyGpuMaxNs / 1e6,
+                            pacer.getSmoothedGpuWorkNs() / 1e6,
+                            pacer.getTailGpuWorkNs() / 1e6,
+                            publishedVBlankLeadNs / 1e6,
+                            pacer.getExtraVBlankLeadNs() / 1e6,
+                            diagParkOverMaxNs / 1e6, diagWakeLateMaxNs / 1e6,
+                            diagAnchJumpCount, diagAnchJumpMaxNs / 1e6,
+                            avgFenceMs, diagFenceWaitMaxNs / 1e6,
+                            diagAcquireMaxNs / 1e6,
+                            diagSubmitMaxNs / 1e6,
+                            diagPresentMaxNs / 1e6,
+                            diagIntervalMaxNs / 1e6, diagDtOverCount,
+                            alignTail.toString()));
+                }
+                diagWindowStartNs = doneNs;
+                diagCount = 0;
+                diagIdentityCount = 0;
+                diag6DoFCount = 0;
+                diagWarpGpuSumNs = 0L;
+                diagWarpGpuMaxNs = 0L;
+                diagCopyGpuSumNs = 0L;
+                diagCopyGpuMaxNs = 0L;
+                diagGpuSampleCount = 0;
+                diagFenceWaitSumNs = 0L;
+                diagFenceWaitMaxNs = 0L;
+                diagAcquireMaxNs = 0L;
+                diagSubmitMaxNs = 0L;
+                diagPresentMaxNs = 0L;
+                diagIntervalMaxNs = 0L;
+                diagDtOverCount = 0;
+                diagParkOverMaxNs = 0L;
+                diagWakeLateMaxNs = 0L;
+                diagAnchJumpCount = 0;
+                diagAnchJumpMaxNs = 0L;
+                pacer.getMonitor().resetWindow();
+                poseAlignMonitor.resetWindow();
+                if (!ModConfig.INSTANCE.isEnableDiagnosticLogging() || diagCount == 0) {
+                    FrameWarpController.INSTANCE.getTickTrajectoryBuffer().consumeDiagWindow(false);
+                }
+            }
             boolean expectScanoutWait = vsyncMode && !vrrAutoCap && (fifoMode || vblankAlignedThisCycle);
             if (!expectScanoutWait) {
                 io.tythee.vulkan.VulkanLatencyManager.INSTANCE.cancelHardwareScanoutObservationIfActive();
@@ -1235,7 +1478,9 @@ public final class AsyncWarpReceiver {
                     vsyncMode,
                     vblankAlignedThisCycle,
                     this.usingDedicatedQueue,
-                    cur.overscanPercent,
+                    this.usingAsyncComputeQueue,
+                    cur.overscanXPercent,
+                    cur.overscanYPercent,
                     dYawDeg,
                     dPitchDeg,
                     dPosBlocks,
@@ -1252,10 +1497,10 @@ public final class AsyncWarpReceiver {
      * 在 {@code rxFence} 就绪后无阻塞回读上一帧 Warp+Blit 的硬件 GPU 时间戳，
      * 换算为精确纳秒耗时并馈入 {@link FrameWarpPacing.AdaptivePacer}。
      */
-    private void readCompletedGpuTimestamp(VkDevice vkDev) {
+    private long readCompletedGpuTimestamp(VkDevice vkDev) {
         if (!rxTimestampPending || rxTimestampPool == VK10.VK_NULL_HANDLE || rxTimestampPeriodNs <= 0.0) {
             rxTimestampPending = false;
-            return;
+            return 0L;
         }
         rxTimestampPending = false;
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -1281,16 +1526,23 @@ public final class AsyncWarpReceiver {
                     long blitGapNs = (blitGapTicks > 0L)
                             ? Math.round((double) blitGapTicks * rxTimestampPeriodNs)
                             : 0L;
+                    diagWarpGpuSumNs += warpNs;
+                    if (warpNs > diagWarpGpuMaxNs) diagWarpGpuMaxNs = warpNs;
+                    diagCopyGpuSumNs += blitGapNs;
+                    if (blitGapNs > diagCopyGpuMaxNs) diagCopyGpuMaxNs = blitGapNs;
+                    diagGpuSampleCount++;
                     // 若 Blit 段等待超过 1.5ms，说明包含了 FIFO 交换链 rxAcquireSemaphore 等待而非真实 Blit 开销，
                     // 仅取纯 Compute Warp + 常规 Blit 估算，避免 FIFO 背压反向推高 VBlank 提前量。
                     long gpuNs = (blitGapNs > 0L && blitGapNs <= 1_500_000L)
                             ? (warpNs + blitGapNs)
                             : (warpNs + 100_000L);
                     pacer.recordMeasuredGpuWorkNs(gpuNs);
+                    return warpNs + blitGapNs;
                 }
             }
         } catch (Throwable ignored) {
         }
+        return 0L;
     }
 
     private static void spinUntil(long targetTimeNs) {
@@ -1347,9 +1599,24 @@ public final class AsyncWarpReceiver {
         }
     }
 
-    private void ensureReceiverVulkanResources(VulkanDevice dev, VulkanFrameWarpEngine engine) {
+    private static boolean isCopyCompatibleSwapchainFormat(int vkFormat) {
+        return vkFormat == VK10.VK_FORMAT_R8G8B8A8_UNORM || vkFormat == VK10.VK_FORMAT_B8G8R8A8_UNORM;
+    }
+
+    private void ensureReceiverVulkanResources(
+            VulkanDevice dev, VulkanFrameWarpEngine engine, VulkanSwapchainAccess surface) {
         VkDevice vkDev = dev.vkDevice();
-        if (rxVkDevice == vkDev && rxCommandPool != VK10.VK_NULL_HANDLE) {
+        int gfxFamily = dev.graphicsQueue().queueFamilyIndex();
+        VulkanDedicatedQueueRegistry.QueueInfo qInfo = VulkanDedicatedQueueRegistry.get(vkDev);
+        boolean canUseAsyncCompute = qInfo != null
+                && qInfo.isAsyncComputeFamily()
+                && qInfo.graphicsFamilyIndex == gfxFamily
+                && surface != null
+                && surface.reflex$isAsyncComputePresentSupported()
+                && isCopyCompatibleSwapchainFormat(surface.reflex$getSwapchainImageFormat());
+        int desiredFamily = canUseAsyncCompute ? qInfo.warpFamilyIndex : gfxFamily;
+
+        if (rxVkDevice == vkDev && rxCommandPool != VK10.VK_NULL_HANDLE && rxQueueFamilyIndex == desiredFamily) {
             return;
         }
         destroyReceiverVulkanResources();
@@ -1357,30 +1624,56 @@ public final class AsyncWarpReceiver {
         this.rxVma = dev.vma();
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            // 优先绑定 VulkanBackendQueueMixin 预留的同族高优先级独立队列；不可用时无缝回退共享图形队列
+            // Tier 1: 独立硬件异步计算呈现队列（Compute+Transfer+Present，与 3D 图形队列硬件并行）
+            // Tier 2: 同族独立高优先级队列（图形族内独立队列）
+            // Tier 3: 无缝回退共享图形队列
             this.rxDedicatedQueue = null;
             this.usingDedicatedQueue = false;
-            int gfxFamily = dev.graphicsQueue().queueFamilyIndex();
-            VulkanDedicatedQueueRegistry.QueueInfo qInfo = VulkanDedicatedQueueRegistry.get(vkDev);
-            if (qInfo != null && qInfo.graphicsFamilyIndex == gfxFamily && qInfo.dedicatedQueueIndex > 0) {
+            this.usingAsyncComputeQueue = false;
+            VKCapabilitiesDevice devCaps = vkDev.getCapabilities();
+            this.useNvComputeOccupancyPriority = devCaps != null
+                    && devCaps.VK_NV_compute_occupancy_priority
+                    && devCaps.vkCmdSetComputeOccupancyPriorityNV != 0L;
+            int activeFamily = gfxFamily;
+            long mainGfxHandle = dev.graphicsQueue().vkQueue() != null
+                    ? dev.graphicsQueue().vkQueue().address() : 0L;
+
+            if (canUseAsyncCompute) {
                 PointerBuffer pQueue = stack.callocPointer(1);
-                VK12.vkGetDeviceQueue(vkDev, qInfo.graphicsFamilyIndex, qInfo.dedicatedQueueIndex, pQueue);
+                VK12.vkGetDeviceQueue(vkDev, qInfo.warpFamilyIndex, qInfo.dedicatedQueueIndex, pQueue);
                 long qHandle = pQueue.get(0);
-                long mainGfxHandle = dev.graphicsQueue().vkQueue() != null
-                        ? dev.graphicsQueue().vkQueue().address() : 0L;
                 if (qHandle != 0L && qHandle != mainGfxHandle) {
                     this.rxDedicatedQueue = new VkQueue(qHandle, vkDev);
                     this.usingDedicatedQueue = true;
+                    this.usingAsyncComputeQueue = true;
+                    activeFamily = qInfo.warpFamilyIndex;
                     ReflexClient.LOGGER.info(
-                            "[Reflex FrameWarp] 异步接收器已绑定独立高优先级 Vulkan 队列 (family={}, queueIdx={})",
+                            "[Reflex FrameWarp] 异步接收器已绑定独立硬件异步计算队列 (asyncFamily={}, queueIdx={}, globalPrio={}, nvOccPrio={}, swapFmt={})",
+                            qInfo.warpFamilyIndex, qInfo.dedicatedQueueIndex, qInfo.globalPriorityName(),
+                            this.useNvComputeOccupancyPriority ? "ON(1.0)" : "OFF",
+                            surface.reflex$getSwapchainImageFormat());
+                }
+            } else if (qInfo != null && !qInfo.isAsyncComputeFamily()
+                    && qInfo.graphicsFamilyIndex == gfxFamily && qInfo.dedicatedQueueIndex > 0) {
+                PointerBuffer pQueue = stack.callocPointer(1);
+                VK12.vkGetDeviceQueue(vkDev, qInfo.graphicsFamilyIndex, qInfo.dedicatedQueueIndex, pQueue);
+                long qHandle = pQueue.get(0);
+                if (qHandle != 0L && qHandle != mainGfxHandle) {
+                    this.rxDedicatedQueue = new VkQueue(qHandle, vkDev);
+                    this.usingDedicatedQueue = true;
+                    this.usingAsyncComputeQueue = false;
+                    activeFamily = qInfo.graphicsFamilyIndex;
+                    ReflexClient.LOGGER.info(
+                            "[Reflex FrameWarp] 异步接收器已绑定同族独立高优先级 Vulkan 队列 (family={}, queueIdx={})",
                             qInfo.graphicsFamilyIndex, qInfo.dedicatedQueueIndex);
                 }
             }
+            this.rxQueueFamilyIndex = activeFamily;
 
             VkCommandPoolCreateInfo poolCi = VkCommandPoolCreateInfo.calloc(stack)
                     .sType$Default()
                     .flags(VK10.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)
-                    .queueFamilyIndex(gfxFamily);
+                    .queueFamilyIndex(activeFamily);
             LongBuffer pPool = stack.mallocLong(1);
             checkVk(VK10.vkCreateCommandPool(vkDev, poolCi, null, pPool), "vkCreateCommandPool(rx)");
             rxCommandPool = pPool.get(0);
@@ -1401,7 +1694,7 @@ public final class AsyncWarpReceiver {
             checkVk(VK10.vkCreateFence(vkDev, fenceCi, null, pFence), "vkCreateFence(rx)");
             rxFence = pFence.get(0);
 
-            // 创建 2 槽硬件 GPU 时间戳池（若设备队列族支持时间戳），精确测量单帧 Warp+Blit 耗时
+            // 创建 3 槽硬件 GPU 时间戳池（按当前执行队列族查询 timestampValidBits），精确测量单帧 Warp+Copy/Blit 耗时
             this.rxTimestampPool = VK10.VK_NULL_HANDLE;
             this.rxTimestampPeriodNs = 0.0;
             this.rxTimestampValidBits = 0;
@@ -1414,10 +1707,10 @@ public final class AsyncWarpReceiver {
                 VK10.vkGetPhysicalDeviceQueueFamilyProperties(vkDev.getPhysicalDevice(), pQfCount, null);
                 int qfCount = pQfCount.get(0);
                 int validBits = 0;
-                if (qfCount > gfxFamily && gfxFamily >= 0) {
+                if (qfCount > activeFamily && activeFamily >= 0) {
                     VkQueueFamilyProperties.Buffer qfProps = VkQueueFamilyProperties.calloc(qfCount, stack);
                     VK10.vkGetPhysicalDeviceQueueFamilyProperties(vkDev.getPhysicalDevice(), pQfCount, qfProps);
-                    validBits = qfProps.get(gfxFamily).timestampValidBits();
+                    validBits = qfProps.get(activeFamily).timestampValidBits();
                 }
                 if (tsPeriod > 0.0f && Float.isFinite(tsPeriod) && validBits > 0) {
                     VkQueryPoolCreateInfo qpCi = VkQueryPoolCreateInfo.calloc(stack)
@@ -1449,8 +1742,8 @@ public final class AsyncWarpReceiver {
             VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(4, stack);
             poolSizes.get(0).type(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(1);
             poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(7);
-            poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(2);
-            poolSizes.get(3).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(5);
+            poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(3);
+            poolSizes.get(3).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(3);
 
             VkDescriptorPoolCreateInfo dpCi = VkDescriptorPoolCreateInfo.calloc(stack)
                     .sType$Default()
@@ -1553,6 +1846,9 @@ public final class AsyncWarpReceiver {
         this.rxVma = 0L;
         this.rxDedicatedQueue = null;
         this.usingDedicatedQueue = false;
+        this.usingAsyncComputeQueue = false;
+        this.useNvComputeOccupancyPriority = false;
+        this.rxQueueFamilyIndex = -1;
     }
 
     private void tripFault(String reason, Throwable t) {

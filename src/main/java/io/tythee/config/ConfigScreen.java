@@ -134,16 +134,30 @@ public class ConfigScreen {
 
         generalCategory.addEntry(
                 entryBuilder.startIntSlider(
-                                label("reflex.config.frameWarpOverscanPercent"),
-                                ModConfig.INSTANCE.getFrameWarpOverscanPercent(),
+                                label("reflex.config.frameWarpOverscanXPercent"),
+                                ModConfig.INSTANCE.getFrameWarpOverscanXPercent(),
                                 0,
                                 40)
                         .setDefaultValue(0)
                         .setTextGetter(v -> v <= 0
                                 ? text(raw("reflex.config.frameWarpOverscanPercent.off"))
                                 : text("+" + v + "%"))
-                        .setTooltip(text(raw("reflex.config.frameWarpOverscanPercent.tooltip")))
-                        .setSaveConsumer(ModConfig.INSTANCE::setFrameWarpOverscanPercent)
+                        .setTooltip(text(raw("reflex.config.frameWarpOverscanXPercent.tooltip")))
+                        .setSaveConsumer(ModConfig.INSTANCE::setFrameWarpOverscanXPercent)
+                        .build());
+
+        generalCategory.addEntry(
+                entryBuilder.startIntSlider(
+                                label("reflex.config.frameWarpOverscanYPercent"),
+                                ModConfig.INSTANCE.getFrameWarpOverscanYPercent(),
+                                0,
+                                40)
+                        .setDefaultValue(0)
+                        .setTextGetter(v -> v <= 0
+                                ? text(raw("reflex.config.frameWarpOverscanPercent.off"))
+                                : text("+" + v + "%"))
+                        .setTooltip(text(raw("reflex.config.frameWarpOverscanYPercent.tooltip")))
+                        .setSaveConsumer(ModConfig.INSTANCE::setFrameWarpOverscanYPercent)
                         .build());
         //?}
 

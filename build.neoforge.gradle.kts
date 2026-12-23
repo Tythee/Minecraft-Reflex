@@ -98,6 +98,7 @@ tasks {
                 add("EntityWarpMixin")
                 add("GameRendererWarpMixin")
                 add("GuiRendererWarpMixin")
+                add("ProjectionWarpMixin")
                 add("ScreenshotWarpMixin")
                 add("VulkanBackendQueueMixin")
                 add("VulkanQueueMixin")

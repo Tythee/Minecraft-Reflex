@@ -1,6 +1,7 @@
 package io.tythee.vulkan;
 
 //? if gte_26_2 {
+import io.tythee.AlignmentMonitor;
 import io.tythee.PresentWaitPolicy;
 import io.tythee.ReflexClient;
 import io.tythee.ReflexMetrics;
@@ -46,6 +47,19 @@ final class PresentWaitObserver {
     private int consecutiveDrops = 0;
     private volatile boolean activeSession = false;
     private Thread workerThread = null;
+    private long diagLastScanoutNs = 0L;
+    private long diagWindowStartNs = 0L;
+    private int diagScanoutCount = 0;
+    private long diagScanoutDtSumNs = 0L;
+    private long diagScanoutDtMinNs = Long.MAX_VALUE;
+    private long diagScanoutDtMaxNs = 0L;
+    private int diagSlipCount = 0;
+    private int diagDropCount = 0;
+    private long diagWaitSumNs = 0L;
+    private long diagWaitMaxNs = 0L;
+    private int diagWaitCount = 0;
+    /** 只读硬件扫描对齐探针：统一按 {@code err = scanout - targetVBlank} 记录，绝不反灌上游闭环。 */
+    private final AlignmentMonitor scanoutAlignMonitor = AlignmentMonitor.deadline("scanout->vblank", 0L, false);
 
     // 零分配环形待观测队列
     private final long[] obsSwapchain = new long[PENDING_CAP];
@@ -55,6 +69,9 @@ final class PresentWaitObserver {
     private final long[] obsSyncFrameId = new long[PENDING_CAP];
     private final long[] obsGpuDoneNs = new long[PENDING_CAP];
     private final long[] obsTrackerEpoch = new long[PENDING_CAP];
+    private final long[] obsTargetVBlankNs = new long[PENDING_CAP];
+    private final long[] obsExpectedStepNs = new long[PENDING_CAP];
+    private final long[] obsVBlankPeriodNs = new long[PENDING_CAP];
     private int obsHead = 0;
     private int obsCount = 0;
 
@@ -82,6 +99,7 @@ final class PresentWaitObserver {
             this.activeSession = false;
             clearPendingLocked();
             clearPairingLocked();
+            scanoutAlignMonitor.resetAll();
             lock.notifyAll();
         }
         ReflexMetrics.getInstance().getLatencyBreakdown().resetScanoutWait();
@@ -147,6 +165,7 @@ final class PresentWaitObserver {
             this.activeSession = false;
             clearPendingLocked();
             clearPairingLocked();
+            scanoutAlignMonitor.resetAll();
         }
         ReflexMetrics.getInstance().getLatencyBreakdown().clearHardwareScanoutWait();
     }
@@ -167,6 +186,17 @@ final class PresentWaitObserver {
      * @param knownGpuDoneNs  已知的 GPU 完工时刻（异步路径传入 {@code submitDoneNs + rxGpuWorkNs}；同步路径传 0）
      */
     void recordPresented(long swapchain, long presentId, long syncFrameId, long knownGpuDoneNs) {
+        recordPresented(swapchain, presentId, syncFrameId, knownGpuDoneNs, 0L, 0L, 0L);
+    }
+
+    void recordPresented(
+            long swapchain,
+            long presentId,
+            long syncFrameId,
+            long knownGpuDoneNs,
+            long targetVBlankNs,
+            long expectedStepNs,
+            long vblankPeriodNs) {
         if (swapchain == 0L || presentId <= 0L) {
             return;
         }
@@ -194,6 +224,9 @@ final class PresentWaitObserver {
             obsSyncFrameId[tail] = syncFrameId;
             obsGpuDoneNs[tail] = resolvedGpuDone;
             obsTrackerEpoch[tail] = trackerEpoch;
+            obsTargetVBlankNs[tail] = targetVBlankNs;
+            obsExpectedStepNs[tail] = expectedStepNs;
+            obsVBlankPeriodNs[tail] = vblankPeriodNs;
             obsCount++;
             this.activeSession = true;
             ensureWorkerStartedLocked();
@@ -248,7 +281,7 @@ final class PresentWaitObserver {
         }
         Thread t = new Thread(this::runLoop, "Reflex-PresentWait-Observer");
         t.setDaemon(true);
-        t.setPriority(Thread.NORM_PRIORITY);
+        t.setPriority(Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 2));
         workerThread = t;
         t.start();
     }
@@ -262,6 +295,9 @@ final class PresentWaitObserver {
             long pid;
             long syncFid;
             long trackerEpoch;
+            long targetVbNs;
+            long expectedStepNs;
+            long vbPeriodNs;
             long sliceTimeoutNs;
             synchronized (lock) {
                 while (obsCount == 0 || activeDevice == null || activeSwapchain == 0L || circuitBroken) {
@@ -277,6 +313,9 @@ final class PresentWaitObserver {
                 pid = obsPresentId[idx];
                 syncFid = obsSyncFrameId[idx];
                 trackerEpoch = obsTrackerEpoch[idx];
+                targetVbNs = obsTargetVBlankNs[idx];
+                expectedStepNs = obsExpectedStepNs[idx];
+                vbPeriodNs = obsVBlankPeriodNs[idx];
                 if (sc != activeSwapchain || gen != activeSwapchainGen || obsSessGen != activeObsGen) {
                     popHeadLocked();
                     continue;
@@ -379,6 +418,69 @@ final class PresentWaitObserver {
             } else if (emitWaitNs != Long.MIN_VALUE) {
                 ReflexMetrics.getInstance().getLatencyBreakdown()
                         .recordHardwareScanoutWaitNs(emitWaitNs, trackerEpoch);
+            }
+            if (res == VK10.VK_SUCCESS && io.tythee.config.ModConfig.INSTANCE.isEnableDiagnosticLogging()) {
+                if (diagLastScanoutNs > 0L) {
+                    long sdt = retNs - diagLastScanoutNs;
+                    if (sdt > 0L && sdt < 500_000_000L) {
+                        diagScanoutDtSumNs += sdt;
+                        if (sdt < diagScanoutDtMinNs) diagScanoutDtMinNs = sdt;
+                        if (sdt > diagScanoutDtMaxNs) diagScanoutDtMaxNs = sdt;
+                        diagScanoutCount++;
+                        if (expectedStepNs > 0L) {
+                            long slipThresh = expectedStepNs + (vbPeriodNs > 0L ? (vbPeriodNs >>> 1) : (expectedStepNs >>> 2));
+                            long dropThresh = expectedStepNs + (expectedStepNs >>> 1);
+                            if (sdt > dropThresh) {
+                                diagDropCount++;
+                            } else if (sdt > slipThresh) {
+                                diagSlipCount++;
+                            }
+                        }
+                    }
+                }
+                diagLastScanoutNs = retNs;
+                if (targetVbNs > 0L) {
+                    long scanErr = retNs - targetVbNs;
+                    if (scanErr > -50_000_000L && scanErr < 200_000_000L) {
+                        long lateThreshNs = (vbPeriodNs > 0L) ? ((vbPeriodNs * 3L) / 4L) : 0L;
+                        scanoutAlignMonitor.recordDeadline(scanErr, lateThreshNs);
+                    }
+                }
+                if (emitWaitNs != Long.MIN_VALUE && emitWaitNs >= 0L && emitWaitNs < 500_000_000L) {
+                    diagWaitSumNs += emitWaitNs;
+                    if (emitWaitNs > diagWaitMaxNs) diagWaitMaxNs = emitWaitNs;
+                    diagWaitCount++;
+                }
+                if (diagWindowStartNs == 0L) {
+                    diagWindowStartNs = retNs;
+                } else if (retNs - diagWindowStartNs >= 1_000_000_000L) {
+                    if (diagScanoutCount > 0) {
+                        String alignPart = scanoutAlignMonitor.formatWindow();
+                        String errPart = (alignPart != null) ? (" " + alignPart) : "";
+                        ReflexClient.LOGGER.info(String.format(java.util.Locale.ROOT,
+                                "[Reflex Vulkan] pwDiag{n:%d scanDt:%.2f[%.2f..%.2f]ms(slip:%d,drop:%d) vsW:%.2f/%.2fms%s}",
+                                diagScanoutCount,
+                                diagScanoutDtSumNs / (diagScanoutCount * 1e6),
+                                (diagScanoutDtMinNs < Long.MAX_VALUE ? diagScanoutDtMinNs : 0L) / 1e6,
+                                diagScanoutDtMaxNs / 1e6,
+                                diagSlipCount,
+                                diagDropCount,
+                                diagWaitCount > 0 ? (diagWaitSumNs / (diagWaitCount * 1e6)) : 0.0,
+                                diagWaitMaxNs / 1e6,
+                                errPart));
+                    }
+                    diagWindowStartNs = retNs;
+                    diagScanoutCount = 0;
+                    diagScanoutDtSumNs = 0L;
+                    diagScanoutDtMinNs = Long.MAX_VALUE;
+                    diagScanoutDtMaxNs = 0L;
+                    diagSlipCount = 0;
+                    diagDropCount = 0;
+                    diagWaitSumNs = 0L;
+                    diagWaitMaxNs = 0L;
+                    diagWaitCount = 0;
+                    scanoutAlignMonitor.resetWindow();
+                }
             }
         }
     }

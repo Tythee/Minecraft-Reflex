@@ -69,7 +69,11 @@ public final class VulkanFrameWarpEngine {
     private static final int WORKGROUP_SIZE = WarpComputeRecorder.WORKGROUP_SIZE;
     private static final int CAPTURE_RING_SIZE = 8;
     private static final int WARP_RING_SIZE = 4;
-    private static final int MAX_PYR_LEVELS = 14;
+    /** 紧凑 4 级深度感知金字塔：0=L1(1/2), 1=L3(1/8), 2=L5(1/32), 3=L9(1/512)。 */
+    static final int PYR_LEVEL_COUNT = 4;
+    static final int PYR_PULL_PASSES = 2;
+    static final int PYR_PUSH_PASSES = 3;
+    static final long HOLE_INDIRECT_BYTES = 128L;
     private static final int UBO_STRIDE_BYTES = WarpComputeRecorder.UBO_STRIDE_BYTES;
     private static final int UBO_USED_BYTES = WarpComputeRecorder.UBO_USED_BYTES;
     private static final int SNAP_SLOT_COUNT = FrameMailbox.SLOT_COUNT;
@@ -82,6 +86,8 @@ public final class VulkanFrameWarpEngine {
     private boolean faulted = false;
     private volatile long overscanOomMinFailedPixels = Long.MAX_VALUE;
     private volatile boolean warpOutputValid = false;
+    private volatile boolean warpOutputFlippedY = false;
+    private volatile boolean warpOutputSwizzledBgra = false;
 
     // 静态 Vulkan 对象（设备生命周期）
     private long linearSampler = VK10.VK_NULL_HANDLE;
@@ -94,15 +100,21 @@ public final class VulkanFrameWarpEngine {
     private long splatPipeline = VK10.VK_NULL_HANDLE;
     private long warpInitPipeline = VK10.VK_NULL_HANDLE;
     private long compositePipeline = VK10.VK_NULL_HANDLE;
-    private long pyrSetLayout = VK10.VK_NULL_HANDLE;
-    private long pyrPipelineLayout = VK10.VK_NULL_HANDLE;
+    private long pyrPullSetLayout = VK10.VK_NULL_HANDLE;
+    private long pyrPullPipelineLayout = VK10.VK_NULL_HANDLE;
+    private long pyrPushSetLayout = VK10.VK_NULL_HANDLE;
+    private long pyrPushPipelineLayout = VK10.VK_NULL_HANDLE;
     private long pyrPullPipeline = VK10.VK_NULL_HANDLE;
     private long pyrPushPipeline = VK10.VK_NULL_HANDLE;
+    private long unflipSetLayout = VK10.VK_NULL_HANDLE;
+    private long unflipPipelineLayout = VK10.VK_NULL_HANDLE;
+    private long unflipPipeline = VK10.VK_NULL_HANDLE;
     private long descriptorPool = VK10.VK_NULL_HANDLE;
     private final long[] captureSets = new long[CAPTURE_RING_SIZE];
     private final long[] warpSets = new long[WARP_RING_SIZE];
-    private final long[] pyrPullSets = new long[MAX_PYR_LEVELS];
-    private final long[] pyrPushSets = new long[MAX_PYR_LEVELS];
+    private final long[] pyrPullSets = new long[PYR_PULL_PASSES];
+    private final long[] pyrPushSets = new long[PYR_PUSH_PASSES];
+    private long unflipSet = VK10.VK_NULL_HANDLE;
     private int captureRingCursor = 0;
     private int warpRingCursor = 0;
 
@@ -135,14 +147,14 @@ public final class VulkanFrameWarpEngine {
     private final long[] snapHudViews = new long[SNAP_SLOT_COUNT];
 
     private int pyrLevels = 0;
-    private final int[] pyrWidths = new int[MAX_PYR_LEVELS];
-    private final int[] pyrHeights = new int[MAX_PYR_LEVELS];
-    private long pyrColorImage = VK10.VK_NULL_HANDLE;
-    private long pyrColorAlloc = VK10.VK_NULL_HANDLE;
-    private final long[] pyrColorViews = new long[MAX_PYR_LEVELS];
-    private long pyrDepthImage = VK10.VK_NULL_HANDLE;
-    private long pyrDepthAlloc = VK10.VK_NULL_HANDLE;
-    private final long[] pyrDepthViews = new long[MAX_PYR_LEVELS];
+    private final int[] pyrWidths = new int[PYR_LEVEL_COUNT];
+    private final int[] pyrHeights = new int[PYR_LEVEL_COUNT];
+    private final long[] pyrColorImages = new long[PYR_LEVEL_COUNT];
+    private final long[] pyrColorAllocs = new long[PYR_LEVEL_COUNT];
+    private final long[] pyrColorViews = new long[PYR_LEVEL_COUNT];
+    private final long[] pyrDepthImages = new long[PYR_LEVEL_COUNT];
+    private final long[] pyrDepthAllocs = new long[PYR_LEVEL_COUNT];
+    private final long[] pyrDepthViews = new long[PYR_LEVEL_COUNT];
 
     private long warpOutStorageImage = VK10.VK_NULL_HANDLE;
     private long warpOutStorageAlloc = VK10.VK_NULL_HANDLE;
@@ -152,6 +164,8 @@ public final class VulkanFrameWarpEngine {
     private long depthAtomicAlloc = VK10.VK_NULL_HANDLE;
     private long histDepthAtomicBuffer = VK10.VK_NULL_HANDLE;
     private long histDepthAtomicAlloc = VK10.VK_NULL_HANDLE;
+    private long holeIndirectBuffer = VK10.VK_NULL_HANDLE;
+    private long holeIndirectAlloc = VK10.VK_NULL_HANDLE;
     private long depthAtomicBytes = 0L;
 
     private GpuTexture warpOutPresentTexture = null;
@@ -195,6 +209,8 @@ public final class VulkanFrameWarpEngine {
         this.faulted = false;
         this.overscanOomMinFailedPixels = Long.MAX_VALUE;
         this.warpOutputValid = false;
+        this.warpOutputFlippedY = false;
+        this.warpOutputSwizzledBgra = false;
         FrameWarpState.INSTANCE.clearFault();
         FrameWarpState.INSTANCE.setEngineReady(false);
     }
@@ -272,6 +288,12 @@ public final class VulkanFrameWarpEngine {
     }
 
     void markWarpOutputValid() {
+        markWarpOutputValid(false, false);
+    }
+
+    void markWarpOutputValid(boolean flippedY, boolean swizzledBgra) {
+        this.warpOutputFlippedY = flippedY;
+        this.warpOutputSwizzledBgra = swizzledBgra;
         this.warpOutputValid = true;
     }
 
@@ -279,9 +301,10 @@ public final class VulkanFrameWarpEngine {
         return isAvailable() && pipelinesReady && srcWidth > 0 && srcHeight > 0 && dstWidth > 0 && dstHeight > 0
                 && warpOutStorageImage != VK10.VK_NULL_HANDLE
                 && depthAtomicBuffer != VK10.VK_NULL_HANDLE
-                && pyrLevels >= 2
-                && pyrColorImage != VK10.VK_NULL_HANDLE
-                && pyrDepthImage != VK10.VK_NULL_HANDLE;
+                && holeIndirectBuffer != VK10.VK_NULL_HANDLE
+                && pyrLevels == PYR_LEVEL_COUNT
+                && pyrColorImages[0] != VK10.VK_NULL_HANDLE
+                && pyrDepthImages[0] != VK10.VK_NULL_HANDLE;
     }
 
     VulkanDevice getVulkanDevice() { return device; }
@@ -298,7 +321,8 @@ public final class VulkanFrameWarpEngine {
     long getSplatPipeline() { return splatPipeline; }
     long getWarpInitPipeline() { return warpInitPipeline; }
     long getCompositePipeline() { return compositePipeline; }
-    long getPyrPipelineLayout() { return pyrPipelineLayout; }
+    long getPyrPullPipelineLayout() { return pyrPullPipelineLayout; }
+    long getPyrPushPipelineLayout() { return pyrPushPipelineLayout; }
     long getPyrPullPipeline() { return pyrPullPipeline; }
     long getPyrPushPipeline() { return pyrPushPipeline; }
     int getPyrLevels() { return pyrLevels; }
@@ -306,8 +330,8 @@ public final class VulkanFrameWarpEngine {
     int getPyrHeight(int level) { return pyrHeights[level]; }
     long getPyrColorView(int level) { return pyrColorViews[level]; }
     long getPyrDepthView(int level) { return pyrDepthViews[level]; }
-    long getPyrPullSet(int srcLevel) { return pyrPullSets[srcLevel]; }
-    long getPyrPushSet(int fineLevelMinusOne) { return pyrPushSets[fineLevelMinusOne]; }
+    long getPyrPullSet(int passIndex) { return pyrPullSets[passIndex]; }
+    long getPyrPushSet(int passIndex) { return pyrPushSets[passIndex]; }
     long getSnapColorView(int slot) { return snapColorViews[slot]; }
     long getSnapDepthView(int slot) { return snapDepthViews[slot]; }
     long getSnapHandMaskView(int slot) { return snapHandMaskViews[slot]; }
@@ -316,6 +340,7 @@ public final class VulkanFrameWarpEngine {
     long getWarpOutStorageView() { return warpOutStorageView; }
     long getDepthAtomicBuffer() { return depthAtomicBuffer; }
     long getHistDepthAtomicBuffer() { return histDepthAtomicBuffer; }
+    long getHoleIndirectBuffer() { return holeIndirectBuffer; }
     long getDepthAtomicBytes() { return depthAtomicBytes; }
 
     /**
@@ -614,6 +639,14 @@ public final class VulkanFrameWarpEngine {
         if (target == null || !(target.getColorTexture() instanceof VulkanGpuTexture dstTex) || dstTex.isClosed()) {
             return null;
         }
+        if ((warpOutputFlippedY || warpOutputSwizzledBgra) && unflipPipeline != VK10.VK_NULL_HANDLE
+                && unflipSet != VK10.VK_NULL_HANDLE && warpOutStorageView != VK10.VK_NULL_HANDLE) {
+            if (!recordUnflipWarpOutInPlace(encoder, warpOutputFlippedY, warpOutputSwizzledBgra)) {
+                return null;
+            }
+            warpOutputFlippedY = false;
+            warpOutputSwizzledBgra = false;
+        }
         if (!recordSubImageCopy(
                 encoder,
                 warpOutStorageImage,
@@ -623,6 +656,40 @@ public final class VulkanFrameWarpEngine {
             return null;
         }
         return target;
+    }
+
+    private boolean recordUnflipWarpOutInPlace(VulkanCommandEncoder encoder, boolean flipY, boolean swizzleBgra) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkDescriptorImageInfo.Buffer imgInfo = VkDescriptorImageInfo.calloc(1, stack);
+            imgInfo.get(0).sampler(VK10.VK_NULL_HANDLE)
+                    .imageView(warpOutStorageView)
+                    .imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+            VkWriteDescriptorSet.Buffer write = VkWriteDescriptorSet.calloc(1, stack);
+            write.get(0).sType$Default()
+                    .dstSet(unflipSet)
+                    .dstBinding(0)
+                    .descriptorCount(1)
+                    .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                    .pImageInfo(imgInfo);
+            VK10.vkUpdateDescriptorSets(vkDevice, write, null);
+
+            VkCommandBuffer cb = encoder.allocateAndBeginTransientCommandBuffer();
+            VulkanCommandEncoder.memoryBarrier(cb, stack);
+            VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, unflipPipeline);
+            VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, unflipPipelineLayout,
+                    0, stack.longs(unflipSet), null);
+            IntBuffer pc = stack.ints(dstWidth, dstHeight, flipY ? 1 : 0, swizzleBgra ? 1 : 0);
+            VK10.vkCmdPushConstants(cb, unflipPipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
+            int dispatchH = flipY ? ((dstHeight + 1) >> 1) : dstHeight;
+            VK10.vkCmdDispatch(cb, divUp(dstWidth, WORKGROUP_SIZE), divUp(dispatchH, WORKGROUP_SIZE), 1);
+            VulkanCommandEncoder.memoryBarrier(cb, stack);
+            checkVk(VK12.vkEndCommandBuffer(cb), "vkEndCommandBuffer(unflipScreenshot)");
+            encoder.execute(cb);
+            return true;
+        } catch (Throwable t) {
+            ReflexClient.LOGGER.warn("[Reflex FrameWarp] F2 截图正向还原失败: {}", t.toString());
+            return false;
+        }
     }
 
     /**
@@ -759,7 +826,23 @@ public final class VulkanFrameWarpEngine {
                         cb, stack, this, set,
                         srcWidth, srcHeight, dstWidth, dstHeight,
                         isIdentity, use6DoF, hasHistory,
-                        (cmdBuf, memStack, fromTransfer, needWrite) -> VulkanCommandEncoder.memoryBarrier(cmdBuf, memStack));
+                        (cmdBuf, memStack, fromTransfer, needWrite, forIndirect) -> {
+                            if (forIndirect) {
+                                org.lwjgl.vulkan.VkMemoryBarrier.Buffer mb = org.lwjgl.vulkan.VkMemoryBarrier.calloc(1, memStack);
+                                mb.sType$Default()
+                                        .srcAccessMask(VK10.VK_ACCESS_SHADER_WRITE_BIT)
+                                        .dstAccessMask(VK10.VK_ACCESS_SHADER_READ_BIT
+                                                | VK10.VK_ACCESS_SHADER_WRITE_BIT
+                                                | VK10.VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+                                VK10.vkCmdPipelineBarrier(
+                                        cmdBuf,
+                                        VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                        VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK10.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                                        0, mb, null, null);
+                            } else {
+                                VulkanCommandEncoder.memoryBarrier(cmdBuf, memStack);
+                            }
+                        });
                 VulkanCommandEncoder.memoryBarrier(cb, stack);
 
                 long presentVkImage = ((VulkanGpuTexture) warpOutPresentTexture).vkImage();
@@ -780,7 +863,7 @@ public final class VulkanFrameWarpEngine {
                 checkVk(VK12.vkEndCommandBuffer(cb), "vkEndCommandBuffer(warpComposite)");
                 encoder.execute(cb);
             }
-            warpOutputValid = true;
+            markWarpOutputValid(false, false);
             return warpOutPresentView;
         } catch (Throwable t) {
             tripFault("warp:" + t.getClass().getSimpleName(), t);
@@ -814,8 +897,8 @@ public final class VulkanFrameWarpEngine {
             capPc.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT).offset(0).size(16);
             capturePipelineLayout = createPipelineLayout(stack, captureSetLayout, capPc);
 
-            // Warp set layout: 1 UBO + 4 current samplers + 1 current SSBO + 1 out storage + 3 history samplers + 1 history SSBO + 4 pyramid L0/L1 storage images
-            VkDescriptorSetLayoutBinding.Buffer warpBindings = VkDescriptorSetLayoutBinding.calloc(15, stack);
+            // Warp set layout: 1 UBO + 4 current samplers + 1 current SSBO + 1 out storage + 3 history samplers + 1 history SSBO + 2 pyramid L1 storage images + 1 indirect hole SSBO
+            VkDescriptorSetLayoutBinding.Buffer warpBindings = VkDescriptorSetLayoutBinding.calloc(14, stack);
             warpBindings.get(0).binding(0).descriptorType(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
                     .descriptorCount(1).stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
             for (int i = 1; i <= 4; i++) {
@@ -832,44 +915,67 @@ public final class VulkanFrameWarpEngine {
             }
             warpBindings.get(10).binding(10).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
                     .descriptorCount(1).stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
-            for (int i = 11; i <= 14; i++) {
+            for (int i = 11; i <= 12; i++) {
                 warpBindings.get(i).binding(i).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                         .descriptorCount(1).stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
             }
+            warpBindings.get(13).binding(13).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .descriptorCount(1).stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
             warpSetLayout = createSetLayout(stack, warpBindings);
             warpPipelineLayout = createPipelineLayout(stack, warpSetLayout, null);
 
-            // Pyramid Pull/Push set layout: 4 storage images (srcColor, srcDepth, dstColor, dstDepth) + 16B push constants
-            VkDescriptorSetLayoutBinding.Buffer pyrBindings = VkDescriptorSetLayoutBinding.calloc(4, stack);
-            for (int i = 0; i < 4; i++) {
-                pyrBindings.get(i).binding(i).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+            // Pyramid Pull set layout: 6 storage images (srcColor, srcDepth, midColor, midDepth, topColor, topDepth) + 16B push constants
+            VkDescriptorSetLayoutBinding.Buffer pyrPullBindings = VkDescriptorSetLayoutBinding.calloc(6, stack);
+            for (int i = 0; i < 6; i++) {
+                pyrPullBindings.get(i).binding(i).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                         .descriptorCount(1).stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
             }
-            pyrSetLayout = createSetLayout(stack, pyrBindings);
-            VkPushConstantRange.Buffer pyrPc = VkPushConstantRange.calloc(1, stack);
-            pyrPc.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT).offset(0).size(16);
-            pyrPipelineLayout = createPipelineLayout(stack, pyrSetLayout, pyrPc);
+            pyrPullSetLayout = createSetLayout(stack, pyrPullBindings);
+            VkPushConstantRange.Buffer pyrPullPc = VkPushConstantRange.calloc(1, stack);
+            pyrPullPc.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT).offset(0).size(16);
+            pyrPullPipelineLayout = createPipelineLayout(stack, pyrPullSetLayout, pyrPullPc);
 
-            // 编译 6 个 Compute Pipeline（Capture + Splat + Init + Pull + Push + Composite）
+            // Pyramid Push set layout: 4 storage images (coarseColor, coarseDepth, fineColor, fineDepth) + 16B push constants
+            VkDescriptorSetLayoutBinding.Buffer pyrPushBindings = VkDescriptorSetLayoutBinding.calloc(4, stack);
+            for (int i = 0; i < 4; i++) {
+                pyrPushBindings.get(i).binding(i).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                        .descriptorCount(1).stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
+            }
+            pyrPushSetLayout = createSetLayout(stack, pyrPushBindings);
+            VkPushConstantRange.Buffer pyrPushPc = VkPushConstantRange.calloc(1, stack);
+            pyrPushPc.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT).offset(0).size(16);
+            pyrPushPipelineLayout = createPipelineLayout(stack, pyrPushSetLayout, pyrPushPc);
+
+            // F2 截图正向还原（冷路径）：1 storage image + 16B push constants
+            VkDescriptorSetLayoutBinding.Buffer unflipBindings = VkDescriptorSetLayoutBinding.calloc(1, stack);
+            unflipBindings.get(0).binding(0).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                    .descriptorCount(1).stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
+            unflipSetLayout = createSetLayout(stack, unflipBindings);
+            VkPushConstantRange.Buffer unflipPc = VkPushConstantRange.calloc(1, stack);
+            unflipPc.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT).offset(0).size(16);
+            unflipPipelineLayout = createPipelineLayout(stack, unflipSetLayout, unflipPc);
+
+            // 编译 Compute Pipeline（Capture + Splat + Init + Pull + Push + Composite + Unflip）
             capturePipeline = createComputePipeline("reflex_capture_mask.comp", FrameWarpShaders.CAPTURE_MASK_GLSL, capturePipelineLayout);
             splatPipeline = createComputePipeline("reflex_warp_splat.comp", FrameWarpShaders.WARP_SPLAT_DEPTH_GLSL, warpPipelineLayout);
             warpInitPipeline = createComputePipeline("reflex_warp_init.comp", FrameWarpShaders.WARP_INIT_GLSL, warpPipelineLayout);
-            pyrPullPipeline = createComputePipeline("reflex_warp_pyr_pull.comp", FrameWarpShaders.WARP_PYRAMID_PULL_GLSL, pyrPipelineLayout);
-            pyrPushPipeline = createComputePipeline("reflex_warp_pyr_push.comp", FrameWarpShaders.WARP_PYRAMID_PUSH_GLSL, pyrPipelineLayout);
+            pyrPullPipeline = createComputePipeline("reflex_warp_pyr_pull.comp", FrameWarpShaders.WARP_PYRAMID_PULL_GLSL, pyrPullPipelineLayout);
+            pyrPushPipeline = createComputePipeline("reflex_warp_pyr_push.comp", FrameWarpShaders.WARP_PYRAMID_PUSH_GLSL, pyrPushPipelineLayout);
             compositePipeline = createComputePipeline("reflex_warp_composite.comp", FrameWarpShaders.WARP_COMPOSITE_GLSL, warpPipelineLayout);
+            unflipPipeline = createComputePipeline("reflex_warp_unflip.comp", FrameWarpShaders.WARP_UNFLIP_INPLACE_GLSL, unflipPipelineLayout);
 
             // Descriptor Pool & Ring Sets
             VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(4, stack);
             poolSizes.get(0).type(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(WARP_RING_SIZE);
             poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                     .descriptorCount(CAPTURE_RING_SIZE * 3 + WARP_RING_SIZE * 7);
-            poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(WARP_RING_SIZE * 2);
+            poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(WARP_RING_SIZE * 3);
             poolSizes.get(3).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                    .descriptorCount(CAPTURE_RING_SIZE * 2 + WARP_RING_SIZE * 5 + MAX_PYR_LEVELS * 2 * 4);
+                    .descriptorCount(CAPTURE_RING_SIZE * 2 + WARP_RING_SIZE * 3 + PYR_PULL_PASSES * 6 + PYR_PUSH_PASSES * 4 + 1);
 
             VkDescriptorPoolCreateInfo poolInfo = VkDescriptorPoolCreateInfo.calloc(stack)
                     .sType$Default()
-                    .maxSets(CAPTURE_RING_SIZE + WARP_RING_SIZE + MAX_PYR_LEVELS * 2)
+                    .maxSets(CAPTURE_RING_SIZE + WARP_RING_SIZE + PYR_PULL_PASSES + PYR_PUSH_PASSES + 1)
                     .pPoolSizes(poolSizes);
             LongBuffer pPool = stack.mallocLong(1);
             checkVk(VK10.vkCreateDescriptorPool(vkDevice, poolInfo, null, pPool), "vkCreateDescriptorPool");
@@ -877,8 +983,11 @@ public final class VulkanFrameWarpEngine {
 
             allocateDescriptorSetRing(stack, captureSetLayout, captureSets);
             allocateDescriptorSetRing(stack, warpSetLayout, warpSets);
-            allocateDescriptorSetRing(stack, pyrSetLayout, pyrPullSets);
-            allocateDescriptorSetRing(stack, pyrSetLayout, pyrPushSets);
+            allocateDescriptorSetRing(stack, pyrPullSetLayout, pyrPullSets);
+            allocateDescriptorSetRing(stack, pyrPushSetLayout, pyrPushSets);
+            long[] singleUnflipSet = new long[1];
+            allocateDescriptorSetRing(stack, unflipSetLayout, singleUnflipSet);
+            unflipSet = singleUnflipSet[0];
 
             // Host-Visible Mapped UBO Ring Buffer
             long totalUboBytes = (long) WARP_RING_SIZE * UBO_STRIDE_BYTES;
@@ -951,53 +1060,61 @@ public final class VulkanFrameWarpEngine {
             warpOutStorageAlloc = out[1];
             warpOutStorageView = createImageView2D(stack, warpOutStorageImage, VK10.VK_FORMAT_R8G8B8A8_UNORM, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
 
-            // 深度感知 Push-Pull 金字塔（保持显示输出分辨率，超视场零额外补洞开销）
-            int pw = outputDstW;
-            int ph = outputDstH;
-            int lvlCount = 0;
-            while (lvlCount < MAX_PYR_LEVELS) {
-                pyrWidths[lvlCount] = pw;
-                pyrHeights[lvlCount] = ph;
-                lvlCount++;
-                if (pw == 1 && ph == 1) {
-                    break;
-                }
-                pw = Math.max(1, pw >> 1);
-                ph = Math.max(1, ph >> 1);
-            }
-            pyrLevels = lvlCount;
+            // 紧凑 4 级深度感知 Push-Pull 金字塔（L1=1/2, L3=1/8, L5=1/32, L9=1/512，完全省去全分辨率 L0，RGBA8 颜色带宽减半）
+            int w1 = Math.max(1, (outputDstW + 1) >> 1);
+            int h1 = Math.max(1, (outputDstH + 1) >> 1);
+            int w3 = Math.max(1, (w1 + 3) >> 2);
+            int h3 = Math.max(1, (h1 + 3) >> 2);
+            int w5 = Math.max(1, (w1 + 15) >> 4);
+            int h5 = Math.max(1, (h1 + 15) >> 4);
+            int w9 = Math.max(1, (w5 + 15) >> 4);
+            int h9 = Math.max(1, (h5 + 15) >> 4);
+            pyrWidths[0] = w1; pyrHeights[0] = h1;
+            pyrWidths[1] = w3; pyrHeights[1] = h3;
+            pyrWidths[2] = w5; pyrHeights[2] = h5;
+            pyrWidths[3] = w9; pyrHeights[3] = h9;
+            pyrLevels = PYR_LEVEL_COUNT;
 
-            createVmaImage2DMip(stack, outputDstW, outputDstH, pyrLevels, VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
-                    VK10.VK_IMAGE_USAGE_STORAGE_BIT, out);
-            pyrColorImage = out[0];
-            pyrColorAlloc = out[1];
-            createVmaImage2DMip(stack, outputDstW, outputDstH, pyrLevels, VK10.VK_FORMAT_R32_SFLOAT,
-                    VK10.VK_IMAGE_USAGE_STORAGE_BIT, out);
-            pyrDepthImage = out[0];
-            pyrDepthAlloc = out[1];
-            for (int lvl = 0; lvl < pyrLevels; lvl++) {
-                pyrColorViews[lvl] = createImageView2DMip(stack, pyrColorImage, VK10.VK_FORMAT_R16G16B16A16_SFLOAT, VK10.VK_IMAGE_ASPECT_COLOR_BIT, lvl);
-                pyrDepthViews[lvl] = createImageView2DMip(stack, pyrDepthImage, VK10.VK_FORMAT_R32_SFLOAT, VK10.VK_IMAGE_ASPECT_COLOR_BIT, lvl);
+            for (int lvl = 0; lvl < PYR_LEVEL_COUNT; lvl++) {
+                createVmaImage2D(stack, pyrWidths[lvl], pyrHeights[lvl], VK10.VK_FORMAT_R8G8B8A8_UNORM,
+                        VK10.VK_IMAGE_USAGE_STORAGE_BIT, out);
+                pyrColorImages[lvl] = out[0];
+                pyrColorAllocs[lvl] = out[1];
+                pyrColorViews[lvl] = createImageView2D(stack, pyrColorImages[lvl], VK10.VK_FORMAT_R8G8B8A8_UNORM, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
+
+                createVmaImage2D(stack, pyrWidths[lvl], pyrHeights[lvl], VK10.VK_FORMAT_R32_SFLOAT,
+                        VK10.VK_IMAGE_USAGE_STORAGE_BIT, out);
+                pyrDepthImages[lvl] = out[0];
+                pyrDepthAllocs[lvl] = out[1];
+                pyrDepthViews[lvl] = createImageView2D(stack, pyrDepthImages[lvl], VK10.VK_FORMAT_R32_SFLOAT, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
             }
             // 预写入金字塔 Pull / Push 静态描述符集（整个分辨率生命周期内只读不变，供同步路径与异步接收器零更新复用）
-            for (int lvl = 0; lvl < pyrLevels - 1; lvl++) {
-                updatePyramidDescriptorSet(stack, pyrPullSets[lvl],
-                        pyrColorViews[lvl], pyrDepthViews[lvl],
-                        pyrColorViews[lvl + 1], pyrDepthViews[lvl + 1]);
-            }
-            for (int fine = 1; fine <= pyrLevels - 2; fine++) {
-                updatePyramidDescriptorSet(stack, pyrPushSets[fine - 1],
-                        pyrColorViews[fine + 1], pyrDepthViews[fine + 1],
-                        pyrColorViews[fine], pyrDepthViews[fine]);
-            }
+            updatePyramidPullDescriptorSet(stack, pyrPullSets[0],
+                    pyrColorViews[0], pyrDepthViews[0],
+                    pyrColorViews[1], pyrDepthViews[1],
+                    pyrColorViews[2], pyrDepthViews[2]);
+            updatePyramidPullDescriptorSet(stack, pyrPullSets[1],
+                    pyrColorViews[2], pyrDepthViews[2],
+                    pyrColorViews[3], pyrDepthViews[3],
+                    pyrColorViews[3], pyrDepthViews[3]);
+            updatePyramidPushDescriptorSet(stack, pyrPushSets[0],
+                    pyrColorViews[3], pyrDepthViews[3],
+                    pyrColorViews[2], pyrDepthViews[2]);
+            updatePyramidPushDescriptorSet(stack, pyrPushSets[1],
+                    pyrColorViews[2], pyrDepthViews[2],
+                    pyrColorViews[1], pyrDepthViews[1]);
+            updatePyramidPushDescriptorSet(stack, pyrPushSets[2],
+                    pyrColorViews[1], pyrDepthViews[1],
+                    pyrColorViews[0], pyrDepthViews[0]);
 
-            // 6DoF Reversed-Z 32-bit 原子深度缓冲（按显示输出分辨率分配，当前帧 + 历史帧各一份）
+            // 6DoF Reversed-Z 32-bit 原子深度缓冲（按显示输出分辨率分配，当前帧 + 历史帧各一份）与零空洞间接调度缓冲
             depthAtomicBytes = 4L * (long) outputDstW * (long) outputDstH;
             VkBufferCreateInfo ssboCi = VkBufferCreateInfo.calloc(stack)
                     .sType$Default()
                     .size(depthAtomicBytes)
                     .usage(VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK10.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
                     .sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE);
+            applyConcurrentQueueSharingIfNeeded(stack, ssboCi);
             VmaAllocationCreateInfo ssboAllocCi = VmaAllocationCreateInfo.calloc(stack)
                     .usage(Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
             LongBuffer pBuf = stack.mallocLong(1);
@@ -1009,20 +1126,33 @@ public final class VulkanFrameWarpEngine {
             histDepthAtomicBuffer = pBuf.get(0);
             histDepthAtomicAlloc = pAlloc.get(0);
 
-            // 将全部自管 VMA 图像（4 槽 × 4 张 + warpOut + 2 张多级金字塔 = 19 张）一次性过渡为 VK_IMAGE_LAYOUT_GENERAL
+            VkBufferCreateInfo indCi = VkBufferCreateInfo.calloc(stack)
+                    .sType$Default()
+                    .size(HOLE_INDIRECT_BYTES)
+                    .usage(VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                            | VK10.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+                            | VK10.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+                    .sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE);
+            applyConcurrentQueueSharingIfNeeded(stack, indCi);
+            checkVk(Vma.vmaCreateBuffer(vma, indCi, ssboAllocCi, pBuf, pAlloc, null), "vmaCreateBuffer(holeIndirect)");
+            holeIndirectBuffer = pBuf.get(0);
+            holeIndirectAlloc = pAlloc.get(0);
+
+            // 将全部自管 VMA 图像（4 槽 × 4 张 + warpOut + 4 级金字塔 × 2 = 25 张）一次性过渡为 VK_IMAGE_LAYOUT_GENERAL
             VkCommandBuffer cb = encoder.allocateAndBeginTransientCommandBuffer();
-            long[] imgs = new long[SNAP_SLOT_COUNT * 4 + 3];
-            int[] mipCounts = new int[SNAP_SLOT_COUNT * 4 + 3];
+            long[] imgs = new long[SNAP_SLOT_COUNT * 4 + 1 + PYR_LEVEL_COUNT * 2];
             int p = 0;
             for (int s = 0; s < SNAP_SLOT_COUNT; s++) {
-                imgs[p] = snapColorImages[s]; mipCounts[p++] = 1;
-                imgs[p] = snapDepthImages[s]; mipCounts[p++] = 1;
-                imgs[p] = snapHandMaskImages[s]; mipCounts[p++] = 1;
-                imgs[p] = snapHudImages[s]; mipCounts[p++] = 1;
+                imgs[p++] = snapColorImages[s];
+                imgs[p++] = snapDepthImages[s];
+                imgs[p++] = snapHandMaskImages[s];
+                imgs[p++] = snapHudImages[s];
             }
-            imgs[p] = warpOutStorageImage; mipCounts[p++] = 1;
-            imgs[p] = pyrColorImage; mipCounts[p++] = pyrLevels;
-            imgs[p] = pyrDepthImage; mipCounts[p] = pyrLevels;
+            imgs[p++] = warpOutStorageImage;
+            for (int lvl = 0; lvl < PYR_LEVEL_COUNT; lvl++) {
+                imgs[p++] = pyrColorImages[lvl];
+                imgs[p++] = pyrDepthImages[lvl];
+            }
             VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.calloc(imgs.length, stack);
             for (int i = 0; i < imgs.length; i++) {
                 barriers.get(i)
@@ -1037,7 +1167,7 @@ public final class VulkanFrameWarpEngine {
                 barriers.get(i).subresourceRange()
                         .aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
                         .baseMipLevel(0)
-                        .levelCount(mipCounts[i])
+                        .levelCount(1)
                         .baseArrayLayer(0)
                         .layerCount(1);
             }
@@ -1201,6 +1331,22 @@ public final class VulkanFrameWarpEngine {
         createVmaImage2DMip(stack, w, h, 1, vkFormat, usage, outImageAndAlloc);
     }
 
+    private void applyConcurrentQueueSharingIfNeeded(MemoryStack stack, VkImageCreateInfo ci) {
+        VulkanDedicatedQueueRegistry.QueueInfo qInfo = VulkanDedicatedQueueRegistry.get(vkDevice);
+        if (qInfo != null && qInfo.isAsyncComputeFamily()) {
+            ci.sharingMode(VK10.VK_SHARING_MODE_CONCURRENT)
+                    .pQueueFamilyIndices(stack.ints(qInfo.graphicsFamilyIndex, qInfo.warpFamilyIndex));
+        }
+    }
+
+    private void applyConcurrentQueueSharingIfNeeded(MemoryStack stack, VkBufferCreateInfo ci) {
+        VulkanDedicatedQueueRegistry.QueueInfo qInfo = VulkanDedicatedQueueRegistry.get(vkDevice);
+        if (qInfo != null && qInfo.isAsyncComputeFamily()) {
+            ci.sharingMode(VK10.VK_SHARING_MODE_CONCURRENT)
+                    .pQueueFamilyIndices(stack.ints(qInfo.graphicsFamilyIndex, qInfo.warpFamilyIndex));
+        }
+    }
+
     private void createVmaImage2DMip(MemoryStack stack, int w, int h, int mipLevels, int vkFormat, int usage, long[] outImageAndAlloc) {
         VkImageCreateInfo ci = VkImageCreateInfo.calloc(stack)
                 .sType$Default()
@@ -1213,6 +1359,7 @@ public final class VulkanFrameWarpEngine {
                 .usage(usage)
                 .sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE)
                 .initialLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED);
+        applyConcurrentQueueSharingIfNeeded(stack, ci);
         ci.extent().set(w, h, 1);
 
         VmaAllocationCreateInfo allocCi = VmaAllocationCreateInfo.calloc(stack)
@@ -1245,7 +1392,31 @@ public final class VulkanFrameWarpEngine {
         return pView.get(0);
     }
 
-    private void updatePyramidDescriptorSet(
+    private void updatePyramidPullDescriptorSet(
+            MemoryStack stack, long dstSet,
+            long srcColorView, long srcDepthView,
+            long midColorView, long midDepthView,
+            long topColorView, long topDepthView) {
+        VkDescriptorImageInfo.Buffer infos = VkDescriptorImageInfo.calloc(6, stack);
+        infos.get(0).sampler(VK10.VK_NULL_HANDLE).imageView(srcColorView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        infos.get(1).sampler(VK10.VK_NULL_HANDLE).imageView(srcDepthView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        infos.get(2).sampler(VK10.VK_NULL_HANDLE).imageView(midColorView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        infos.get(3).sampler(VK10.VK_NULL_HANDLE).imageView(midDepthView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        infos.get(4).sampler(VK10.VK_NULL_HANDLE).imageView(topColorView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        infos.get(5).sampler(VK10.VK_NULL_HANDLE).imageView(topDepthView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(6, stack);
+        for (int i = 0; i < 6; i++) {
+            writes.get(i).sType$Default()
+                    .dstSet(dstSet)
+                    .dstBinding(i)
+                    .descriptorCount(1)
+                    .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                    .pImageInfo(VkDescriptorImageInfo.create(infos.address(i), 1));
+        }
+        VK10.vkUpdateDescriptorSets(vkDevice, writes, null);
+    }
+
+    private void updatePyramidPushDescriptorSet(
             MemoryStack stack, long dstSet,
             long srcColorView, long srcDepthView,
             long dstColorView, long dstDepthView) {
@@ -1282,7 +1453,7 @@ public final class VulkanFrameWarpEngine {
                 destroyView(snapHandMaskViews[s]); snapHandMaskViews[s] = VK10.VK_NULL_HANDLE;
                 destroyView(snapHudViews[s]); snapHudViews[s] = VK10.VK_NULL_HANDLE;
             }
-            for (int lvl = 0; lvl < MAX_PYR_LEVELS; lvl++) {
+            for (int lvl = 0; lvl < PYR_LEVEL_COUNT; lvl++) {
                 destroyView(pyrColorViews[lvl]); pyrColorViews[lvl] = VK10.VK_NULL_HANDLE;
                 destroyView(pyrDepthViews[lvl]); pyrDepthViews[lvl] = VK10.VK_NULL_HANDLE;
                 pyrWidths[lvl] = 0;
@@ -1297,14 +1468,19 @@ public final class VulkanFrameWarpEngine {
                 destroyImage(snapHandMaskImages[s], snapHandMaskAllocs[s]); snapHandMaskImages[s] = 0L; snapHandMaskAllocs[s] = 0L;
                 destroyImage(snapHudImages[s], snapHudAllocs[s]); snapHudImages[s] = 0L; snapHudAllocs[s] = 0L;
             }
-            destroyImage(pyrColorImage, pyrColorAlloc); pyrColorImage = 0L; pyrColorAlloc = 0L;
-            destroyImage(pyrDepthImage, pyrDepthAlloc); pyrDepthImage = 0L; pyrDepthAlloc = 0L;
+            for (int lvl = 0; lvl < PYR_LEVEL_COUNT; lvl++) {
+                destroyImage(pyrColorImages[lvl], pyrColorAllocs[lvl]); pyrColorImages[lvl] = 0L; pyrColorAllocs[lvl] = 0L;
+                destroyImage(pyrDepthImages[lvl], pyrDepthAllocs[lvl]); pyrDepthImages[lvl] = 0L; pyrDepthAllocs[lvl] = 0L;
+            }
             destroyImage(warpOutStorageImage, warpOutStorageAlloc); warpOutStorageImage = 0L; warpOutStorageAlloc = 0L;
             destroyBuffer(depthAtomicBuffer, depthAtomicAlloc); depthAtomicBuffer = 0L; depthAtomicAlloc = 0L;
             destroyBuffer(histDepthAtomicBuffer, histDepthAtomicAlloc); histDepthAtomicBuffer = 0L; histDepthAtomicAlloc = 0L;
+            destroyBuffer(holeIndirectBuffer, holeIndirectAlloc); holeIndirectBuffer = 0L; holeIndirectAlloc = 0L;
         }
         clearExternalDepthViewCache();
         warpOutputValid = false;
+        warpOutputFlippedY = false;
+        warpOutputSwizzledBgra = false;
         pyrLevels = 0;
         depthAtomicBytes = 0L;
         curSnapSlot = 0;
@@ -1340,13 +1516,18 @@ public final class VulkanFrameWarpEngine {
             if (pyrPullPipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, pyrPullPipeline, null); pyrPullPipeline = 0L; }
             if (pyrPushPipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, pyrPushPipeline, null); pyrPushPipeline = 0L; }
             if (compositePipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, compositePipeline, null); compositePipeline = 0L; }
+            if (unflipPipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, unflipPipeline, null); unflipPipeline = 0L; }
             if (capturePipelineLayout != 0L) { VK10.vkDestroyPipelineLayout(vkDevice, capturePipelineLayout, null); capturePipelineLayout = 0L; }
             if (warpPipelineLayout != 0L) { VK10.vkDestroyPipelineLayout(vkDevice, warpPipelineLayout, null); warpPipelineLayout = 0L; }
-            if (pyrPipelineLayout != 0L) { VK10.vkDestroyPipelineLayout(vkDevice, pyrPipelineLayout, null); pyrPipelineLayout = 0L; }
+            if (pyrPullPipelineLayout != 0L) { VK10.vkDestroyPipelineLayout(vkDevice, pyrPullPipelineLayout, null); pyrPullPipelineLayout = 0L; }
+            if (pyrPushPipelineLayout != 0L) { VK10.vkDestroyPipelineLayout(vkDevice, pyrPushPipelineLayout, null); pyrPushPipelineLayout = 0L; }
+            if (unflipPipelineLayout != 0L) { VK10.vkDestroyPipelineLayout(vkDevice, unflipPipelineLayout, null); unflipPipelineLayout = 0L; }
             if (captureSetLayout != 0L) { VK10.vkDestroyDescriptorSetLayout(vkDevice, captureSetLayout, null); captureSetLayout = 0L; }
             if (warpSetLayout != 0L) { VK10.vkDestroyDescriptorSetLayout(vkDevice, warpSetLayout, null); warpSetLayout = 0L; }
-            if (pyrSetLayout != 0L) { VK10.vkDestroyDescriptorSetLayout(vkDevice, pyrSetLayout, null); pyrSetLayout = 0L; }
-            if (descriptorPool != 0L) { VK10.vkDestroyDescriptorPool(vkDevice, descriptorPool, null); descriptorPool = 0L; }
+            if (pyrPullSetLayout != 0L) { VK10.vkDestroyDescriptorSetLayout(vkDevice, pyrPullSetLayout, null); pyrPullSetLayout = 0L; }
+            if (pyrPushSetLayout != 0L) { VK10.vkDestroyDescriptorSetLayout(vkDevice, pyrPushSetLayout, null); pyrPushSetLayout = 0L; }
+            if (unflipSetLayout != 0L) { VK10.vkDestroyDescriptorSetLayout(vkDevice, unflipSetLayout, null); unflipSetLayout = 0L; }
+            if (descriptorPool != 0L) { VK10.vkDestroyDescriptorPool(vkDevice, descriptorPool, null); descriptorPool = 0L; unflipSet = VK10.VK_NULL_HANDLE; }
             if (linearSampler != 0L) { VK10.vkDestroySampler(vkDevice, linearSampler, null); linearSampler = 0L; }
             if (nearestSampler != 0L) { VK10.vkDestroySampler(vkDevice, nearestSampler, null); nearestSampler = 0L; }
         }

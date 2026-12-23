@@ -6,11 +6,15 @@ import com.mojang.renderpearl.backend.vulkan.init.FeatureSet;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanFeature;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct;
 import org.lwjgl.vulkan.AMDAntiLag;
+import org.lwjgl.vulkan.EXTGlobalPriority;
+import org.lwjgl.vulkan.KHRGlobalPriority;
 import org.lwjgl.vulkan.KHRPresentId;
 import org.lwjgl.vulkan.KHRPresentId2;
 import org.lwjgl.vulkan.KHRPresentWait;
+import org.lwjgl.vulkan.NVComputeOccupancyPriority;
 import org.lwjgl.vulkan.NVLowLatency2;
 import org.lwjgl.vulkan.VkPhysicalDeviceAntiLagFeaturesAMD;
+import org.lwjgl.vulkan.VkPhysicalDeviceComputeOccupancyPriorityFeaturesNV;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentId2FeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentIdFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentWaitFeaturesKHR;
@@ -92,6 +96,35 @@ public abstract class VulkanFeatureSetsMixin {
             )
     );
 
+    // 跨厂商硬件全局队列优先级：赋予独立异步 Frame Warp 队列高于 3D 图形队列的系统级抢占权重
+    @Unique
+    private static final FeatureSet REFLEX_GLOBAL_PRIORITY = new FeatureSet(
+            "Reflex Vulkan Global Queue Priority (KHR)",
+            Set.of(KHRGlobalPriority.VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME),
+            Set.of()
+    );
+
+    @Unique
+    private static final FeatureSet REFLEX_GLOBAL_PRIORITY_EXT = new FeatureSet(
+            "Reflex Vulkan Global Queue Priority (EXT)",
+            Set.of(EXTGlobalPriority.VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME),
+            Set.of(),
+            phys -> !REFLEX_GLOBAL_PRIORITY.isSupported(phys)
+    );
+
+    // NVIDIA 硬件 SM 计算占用率优先级：在重度 3D 光影并发执行时为延迟敏感的异步重投影 Compute 优先分配 SM 算力
+    @Unique
+    private static final FeatureSet REFLEX_NV_COMPUTE_OCCUPANCY_PRIORITY = new FeatureSet(
+            "Reflex NVIDIA Compute Occupancy Priority",
+            Set.of(NVComputeOccupancyPriority.VK_NV_COMPUTE_OCCUPANCY_PRIORITY_EXTENSION_NAME),
+            Set.of(
+                    new VulkanFeature(
+                            new VulkanPNextStruct(VkPhysicalDeviceComputeOccupancyPriorityFeaturesNV.class),
+                            "computeOccupancyPriority"
+                    )
+            )
+    );
+
     // 原版 optionalFeatureSets() 返回可变 ObjectOpenHashSet；严禁使用 cancellable = true + cir.setReturnValue()，
     // 否则在先于 Iris 等其他 Mod 应用 Mixin 时会提前 areturn，直接跳过对方在同一 RETURN 点的注入。
     @Inject(method = "optionalFeatureSets", at = @At("RETURN"))
@@ -101,6 +134,9 @@ public abstract class VulkanFeatureSetsMixin {
         sets.add(REFLEX_NV_PRESENT_ID2);
         sets.add(REFLEX_AMD_ANTI_LAG);
         sets.add(REFLEX_PRESENT_WAIT);
+        sets.add(REFLEX_GLOBAL_PRIORITY);
+        sets.add(REFLEX_GLOBAL_PRIORITY_EXT);
+        sets.add(REFLEX_NV_COMPUTE_OCCUPANCY_PRIORITY);
     }
 }
 //?}
