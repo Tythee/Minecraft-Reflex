@@ -487,7 +487,8 @@ public final class FrameWarpController {
         ModConfig.FrameWarpMode warpMode = ModConfig.INSTANCE.getFrameWarpMode();
         if (warpMode == ModConfig.FrameWarpMode.OFF
                 || io.tythee.compat.SuperResolutionBridge.isVulkanPresentationActive()
-                || io.tythee.compat.SuperResolutionBridge.shouldBypassFrameWarp()) {
+                || io.tythee.compat.SuperResolutionBridge.shouldBypassFrameWarp()
+                || io.tythee.compat.GgtuBridge.shouldBypassFrameWarp()) {
             return GpuSurface.PresentMode.getSupportedVsyncMode(supported, vanillaVsync);
         }
         boolean multiFrameAsync = ModConfig.INSTANCE.getFrameWarpTargetFps() > 0;
@@ -523,7 +524,8 @@ public final class FrameWarpController {
     private boolean syncSurfacePresentModeIfNeeded(Minecraft mc, boolean surfaceNeedsReconfig) {
         if (mc == null || surfaceNeedsReconfig
                 || io.tythee.compat.SuperResolutionBridge.isVulkanPresentationActive()
-                || io.tythee.compat.SuperResolutionBridge.shouldBypassFrameWarp()) {
+                || io.tythee.compat.SuperResolutionBridge.shouldBypassFrameWarp()
+                || io.tythee.compat.GgtuBridge.shouldBypassFrameWarp()) {
             return false;
         }
         GpuSurface surf = mc.windowSurface();
@@ -599,6 +601,7 @@ public final class FrameWarpController {
                 VulkanFrameWarpEngine.INSTANCE.releaseResolutionResources();
             }
             FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+            FrameWarpState.INSTANCE.setOverscanGgtuPaused(false);
             FrameWarpState.INSTANCE.setSrScaledDepthActive(false);
             FrameWarpState.INSTANCE.setAsyncSrSwapchainDegraded(false);
             return false;
@@ -608,9 +611,21 @@ public final class FrameWarpController {
                 deactivateAsyncReceiver(true);
             }
             FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+            FrameWarpState.INSTANCE.setOverscanGgtuPaused(false);
             FrameWarpState.INSTANCE.setSrScaledDepthActive(false);
             FrameWarpState.INSTANCE.setAsyncSrSwapchainDegraded(false);
             FrameWarpState.INSTANCE.recordBypass("sr-framegen");
+            return false;
+        }
+        if (io.tythee.compat.GgtuBridge.shouldBypassFrameWarp()) {
+            if (decoupledAsyncActive || AsyncWarpReceiver.INSTANCE.isEnabled()) {
+                deactivateAsyncReceiver(true);
+            }
+            FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+            FrameWarpState.INSTANCE.setOverscanGgtuPaused(false);
+            FrameWarpState.INSTANCE.setSrScaledDepthActive(false);
+            FrameWarpState.INSTANCE.setAsyncSrSwapchainDegraded(false);
+            FrameWarpState.INSTANCE.recordBypass("ggtu-framegen");
             return false;
         }
 
@@ -1035,6 +1050,7 @@ public final class FrameWarpController {
             overscan.abortAndRestoreProjection(state);
             invalidateHistory();
             FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+            FrameWarpState.INSTANCE.setOverscanGgtuPaused(false);
             FrameWarpState.INSTANCE.setSrScaledDepthActive(false);
             FrameWarpState.INSTANCE.setAsyncSrSwapchainDegraded(false);
             FrameWarpState.INSTANCE.recordBypass("off");
@@ -1044,9 +1060,20 @@ public final class FrameWarpController {
             overscan.abortAndRestoreProjection(state);
             invalidateHistory();
             FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+            FrameWarpState.INSTANCE.setOverscanGgtuPaused(false);
             FrameWarpState.INSTANCE.setSrScaledDepthActive(false);
             FrameWarpState.INSTANCE.setAsyncSrSwapchainDegraded(false);
             FrameWarpState.INSTANCE.recordBypass("sr-framegen");
+            return;
+        }
+        if (io.tythee.compat.GgtuBridge.shouldBypassFrameWarp()) {
+            overscan.abortAndRestoreProjection(state);
+            invalidateHistory();
+            FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+            FrameWarpState.INSTANCE.setOverscanGgtuPaused(false);
+            FrameWarpState.INSTANCE.setSrScaledDepthActive(false);
+            FrameWarpState.INSTANCE.setAsyncSrSwapchainDegraded(false);
+            FrameWarpState.INSTANCE.recordBypass("ggtu-framegen");
             return;
         }
         if (!VulkanFrameWarpEngine.INSTANCE.isAvailable()) {

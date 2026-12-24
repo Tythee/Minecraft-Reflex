@@ -12,6 +12,7 @@ import io.tythee.ReflexScheduler;
 import io.tythee.SleepOvershootTracker;
 import io.tythee.VBlankPacer;
 import io.tythee.VulkanSoftwareBridge;
+import io.tythee.compat.GgtuBridge;
 import io.tythee.compat.SuperResolutionBridge;
 import io.tythee.config.ModConfig;
 
@@ -48,8 +49,10 @@ public class NativeAndLayoutTest {
             testVulkanSemaphoreInterruptWakeup();
             testFrameWarpMathAndShaders();
             testSuperResolutionCompatibility();
+            testGgtuCompatibility();
         } finally {
             SuperResolutionBridge.setTestOverride(null);
+            GgtuBridge.setTestOverride(null);
             ModConfig.INSTANCE = savedConfig;
             NativeLatencyBridge.register(null);
             VulkanSoftwareBridge.register(null);
@@ -3183,6 +3186,195 @@ public class NativeAndLayoutTest {
                     && "warp{sr-framegen}".equals(srBypassInternals);
             check("N10g FrameWarpState SR 诊断状态(os:sr-off / srDepth:on / async:sr-vkpres / warp{sr-framegen})", warpStateSrOk);
         } finally {
+            SuperResolutionBridge.setTestOverride(null);
+            NativeLatencyBridge.register(null);
+            ModConfig.INSTANCE = prevCfg;
+        }
+    }
+
+    // ==================== N11: GGTU / NeoGGTU 兼容性与协同策略 ====================
+    private static void testGgtuCompatibility() throws Exception {
+        System.out.println("== N11: GGTU 运行态桥接、插帧让位、限帧放行、单超分共存与跳过 Present 兜底 ==");
+        ModConfig prevCfg = ModConfig.INSTANCE;
+        try {
+            SuperResolutionBridge.setTestOverride(null);
+            GgtuBridge.setTestOverride(null);
+
+            // N11a: 未安装 GGTU 时零干扰默认状态
+            boolean absentOk = !GgtuBridge.isPresent()
+                    && !GgtuBridge.isUpscaleActive()
+                    && !GgtuBridge.isFrameGenerationActive()
+                    && !GgtuBridge.shouldYieldLatencyPacing()
+                    && !GgtuBridge.shouldBypassFrameWarp()
+                    && !GgtuBridge.shouldDisableOverscan()
+                    && GgtuBridge.getLatencyYieldReason() == null
+                    && GgtuBridge.getStatusNoticeForF3() == null
+                    && GgtuBridge.getInternalsSuffix() == null;
+            check("N11a 未安装 GGTU 时全部策略保持默认独立运行", absentOk);
+
+            // N11b: GGTU 在 Vulkan 下自动禁用（backendBlocked）或触发 FailSafe 时绝不误让位
+            GgtuBridge.Snapshot vkDisabled = new GgtuBridge.Snapshot(
+                    true, true, false, true, true, true,
+                    2, "X2", true, true, false, 1664, 936, 0.65f);
+            GgtuBridge.setTestOverride(vkDisabled);
+            boolean backendBlockedOk = GgtuBridge.isPresent()
+                    && !GgtuBridge.isUpscaleActive()
+                    && !GgtuBridge.isFrameGenerationActive()
+                    && !GgtuBridge.shouldYieldLatencyPacing()
+                    && !GgtuBridge.shouldBypassFrameWarp()
+                    && !GgtuBridge.shouldDisableOverscan()
+                    && GgtuBridge.getLatencyYieldReason() == null
+                    && GgtuBridge.getStatusNoticeForF3() == null
+                    && "ggtu{disabled:backend}".equals(GgtuBridge.getInternalsSuffix());
+
+            GgtuBridge.Snapshot failSafeTripped = new GgtuBridge.Snapshot(
+                    true, false, true, true, true, true,
+                    3, "X3", true, false, true, 1664, 936, 0.65f);
+            GgtuBridge.setTestOverride(failSafeTripped);
+            boolean failSafeOk = !GgtuBridge.shouldYieldLatencyPacing()
+                    && !GgtuBridge.shouldBypassFrameWarp()
+                    && !GgtuBridge.shouldDisableOverscan()
+                    && "ggtu{disabled:failsafe}".equals(GgtuBridge.getInternalsSuffix());
+            check("N11b GGTU Vulkan 禁用/FailSafe 态绝不误让位 (backend=" + backendBlockedOk + " failsafe=" + failSafeOk + ")",
+                    backendBlockedOk && failSafeOk);
+
+            // N11c: 仅启用 GGTU 超分（关闭插帧 / 或插帧自动旁路）-> 保留低延迟与 Frame Warp，仅暂停 Overscan
+            GgtuBridge.Snapshot upscaleOnly = new GgtuBridge.Snapshot(
+                    true, false, false, true, false, false,
+                    0, "OFF", false, false, false, 1664, 936, 0.65f);
+            GgtuBridge.setTestOverride(upscaleOnly);
+            String upSuffix = GgtuBridge.getInternalsSuffix();
+            boolean upscalePolicyOk = GgtuBridge.isUpscaleActive()
+                    && !GgtuBridge.shouldYieldLatencyPacing()
+                    && !GgtuBridge.shouldBypassFrameWarp()
+                    && GgtuBridge.shouldDisableOverscan()
+                    && GgtuBridge.getStatusNoticeForF3() == null
+                    && "ggtu{up:on scale:0.65 1664x936 fg:off ll:off ap:off thr:off}".equals(upSuffix);
+
+            GgtuBridge.Snapshot fgBypassed = new GgtuBridge.Snapshot(
+                    true, false, false, true, true, false,
+                    0, "X2", false, false, false, 1664, 936, 0.65f);
+            GgtuBridge.setTestOverride(fgBypassed);
+            boolean fgBypassedOk = !GgtuBridge.shouldYieldLatencyPacing()
+                    && !GgtuBridge.shouldBypassFrameWarp()
+                    && GgtuBridge.shouldDisableOverscan()
+                    && "ggtu{up:on scale:0.65 1664x936 fg:bypassed ll:off ap:off thr:off}".equals(GgtuBridge.getInternalsSuffix());
+            check("N11c GGTU 单超分/插帧旁路: 保留低延迟与 Frame Warp, 仅暂停 Overscan (" + upSuffix + ")",
+                    upscalePolicyOk && fgBypassedOk);
+
+            // N11d: GGTU 开启帧生成 x2 -> 原生/软件调度让位、强制放行原版限帧、F3 提示与跳过 Present 兜底
+            ModConfig cfg = new ModConfig();
+            cfg.setReflexEnabled(true);
+            cfg.setLatencyBackendMode(ModConfig.LatencyBackendMode.AUTO);
+            ModConfig.INSTANCE = cfg;
+
+            MockNativeHooks mockNative = new MockNativeHooks();
+            NativeLatencyBridge.register(mockNative);
+
+            GgtuBridge.Snapshot ggtuFg = new GgtuBridge.Snapshot(
+                    true, false, false, true, true, true,
+                    2, "X2", true, true, false, 1664, 936, 0.65f);
+            GgtuBridge.setTestOverride(ggtuFg);
+
+            long natSleepYield = NativeLatencyBridge.sleep(201L);
+            long natSliceYield = NativeLatencyBridge.pollSlicedSleep(201L, 2_000_000L);
+            NativeLatencyBridge.markInputSample(201L);
+            boolean nativeYieldOk = !NativeLatencyBridge.isNativeSchedulingActive()
+                    && natSleepYield == -1L
+                    && natSliceYield == -1L
+                    && mockNative.events.isEmpty()
+                    && NativeLatencyBridge.getActiveBackendLabel() == null
+                    && "backend:yielded(ggtu-framegen)".equals(NativeLatencyBridge.getInternalsTag());
+
+            ReflexScheduler yieldSched = new ReflexScheduler();
+            yieldSched.updateFrameEnvironment(120, 240.0, false);
+            long swSleepYield = yieldSched.sleep();
+            String schedInternals = yieldSched.getInternalsString();
+            boolean schedYieldOk = swSleepYield == 0L
+                    && !yieldSched.shouldSkipVanillaFpsLimiter()
+                    && schedInternals.contains("[ggtu-framegen]")
+                    && schedInternals.contains("ggtu{up:on scale:0.65 1664x936 fg:x2 ll:on ap:on thr:off}");
+
+            // 模拟 GGTU 跳过原版 surface.present()（col.presentEndTime == 0 但有 renderSubmitEndTime 与 GPU 时间戳）
+            ReflexMetrics ggtuMetrics = new ReflexMetrics();
+            Method mHasFreshNative = ReflexMetrics.class.getDeclaredMethod("hasFreshNativeTelemetry");
+            mHasFreshNative.setAccessible(true);
+            long tBase = System.nanoTime() - 20_000_000L;
+            GpuTimeCollector skippedPresentCol = new GpuTimeCollector();
+            skippedPresentCol.sleepReturnTime = tBase;
+            skippedPresentCol.inputSampleTime = tBase + 200_000L;
+            skippedPresentCol.renderSubmitStartTime = tBase + 1_000_000L;
+            skippedPresentCol.renderSubmitEndTime = tBase + 3_000_000L;
+            skippedPresentCol.presentStartTime = 0L;
+            skippedPresentCol.presentEndTime = 0L;
+            skippedPresentCol.startTimeSystem = tBase + 2_500_000L;
+            skippedPresentCol.endTimeSystem = tBase + 12_500_000L;
+            ggtuMetrics.recordFrame(skippedPresentCol, 3_000_000L, 0L, 10_000_000L, 0L, Long.MIN_VALUE, false);
+
+            List<String> fgLines = ggtuMetrics.getMetricsLines();
+            boolean hasYieldBadge = false;
+            boolean hasGgtuNotice = false;
+            boolean stuckWaiting = false;
+            for (String line : fgLines) {
+                String plain = stripColor(line);
+                if (plain.contains("Yielded (GGTU)")) {
+                    hasYieldBadge = true;
+                }
+                if (plain.contains("GGTU 帧生成 x2")) {
+                    hasGgtuNotice = true;
+                }
+                if (plain.contains("等待时间戳就绪")) {
+                    stuckWaiting = true;
+                }
+            }
+            boolean fgPolicyOk = GgtuBridge.shouldYieldLatencyPacing()
+                    && "ggtu-framegen".equals(GgtuBridge.getLatencyYieldReason())
+                    && GgtuBridge.shouldBypassFrameWarp()
+                    && GgtuBridge.shouldDisableOverscan()
+                    && !(Boolean) mHasFreshNative.invoke(ggtuMetrics)
+                    && hasYieldBadge && hasGgtuNotice && !stuckWaiting;
+            check(String.format(Locale.ROOT,
+                            "N11d GGTU FrameGen x2 协同让位(native=%s sched=%s f3=%s noStuck=%s)",
+                            nativeYieldOk, schedYieldOk, hasYieldBadge && hasGgtuNotice, !stuckWaiting),
+                    nativeYieldOk && schedYieldOk && fgPolicyOk);
+
+            // N11e: GGTU 关闭插帧切回单超分后自动恢复原生调度与 F3 缓存自动失效清除提示
+            GgtuBridge.setTestOverride(upscaleOnly);
+            boolean nativeRecovered = NativeLatencyBridge.isNativeSchedulingActive()
+                    && NativeLatencyBridge.sleep(202L) == 4_200_000L;
+            List<String> recLines = ggtuMetrics.getMetricsLines();
+            boolean noticesCleared = true;
+            for (String line : recLines) {
+                String plain = stripColor(line);
+                if (plain.contains("Yielded (GGTU)") || plain.contains("GGTU")) {
+                    noticesCleared = false;
+                }
+            }
+            check(String.format(Locale.ROOT,
+                            "N11e GGTU 退出插帧后自动恢复原生低延迟与 F3 状态(native=%s f3Clear=%s)",
+                            nativeRecovered, noticesCleared),
+                    nativeRecovered && noticesCleared);
+
+            // N11f: FrameWarpState GGTU 协同诊断状态（os:ggtu-off / Overscan auto-paused / warp{ggtu-framegen}）
+            io.tythee.warp.FrameWarpState st = io.tythee.warp.FrameWarpState.INSTANCE;
+            st.clearFault();
+            st.setOverscanGgtuPaused(true);
+            st.recordWarpedFrame(true, false, true, false, false, 0, 0,
+                    0.2f, 0.0f, 0.01f, 0.8, 0.2, 3.0);
+            String ggtuOsNotice = st.getStatusNoticeForF3();
+            String ggtuWarpInternals = st.getInternalsSuffix();
+            st.setOverscanGgtuPaused(false);
+            st.recordBypass("ggtu-framegen");
+            String ggtuBypassInternals = st.getInternalsSuffix();
+            st.clearFault();
+            st.recordBypass("off");
+            boolean warpStateGgtuOk = "Overscan auto-paused (GGTU active)".equals(ggtuOsNotice)
+                    && ggtuWarpInternals != null
+                    && ggtuWarpInternals.contains("os:ggtu-off")
+                    && "warp{ggtu-framegen}".equals(ggtuBypassInternals);
+            check("N11f FrameWarpState GGTU 诊断状态(os:ggtu-off / warp{ggtu-framegen})", warpStateGgtuOk);
+        } finally {
+            GgtuBridge.setTestOverride(null);
             SuperResolutionBridge.setTestOverride(null);
             NativeLatencyBridge.register(null);
             ModConfig.INSTANCE = prevCfg;

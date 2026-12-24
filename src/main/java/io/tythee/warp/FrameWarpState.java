@@ -23,6 +23,7 @@ public final class FrameWarpState {
     private volatile boolean overscanOomDegraded = false;
     private volatile String overscanOomDetail = null;
     private volatile boolean overscanSrPaused = false;
+    private volatile boolean overscanGgtuPaused = false;
     private volatile boolean srScaledDepthActive = false;
     private volatile boolean asyncSrSwapchainDegraded = false;
 
@@ -70,6 +71,7 @@ public final class FrameWarpState {
         this.overscanOomDegraded = false;
         this.overscanOomDetail = null;
         this.overscanSrPaused = false;
+        this.overscanGgtuPaused = false;
         this.srScaledDepthActive = false;
         this.asyncSrSwapchainDegraded = false;
     }
@@ -94,6 +96,14 @@ public final class FrameWarpState {
 
     public boolean isOverscanSrPaused() {
         return overscanSrPaused;
+    }
+
+    public void setOverscanGgtuPaused(boolean paused) {
+        this.overscanGgtuPaused = paused;
+    }
+
+    public boolean isOverscanGgtuPaused() {
+        return overscanGgtuPaused;
     }
 
     public void setSrScaledDepthActive(boolean active) {
@@ -531,6 +541,9 @@ public final class FrameWarpState {
         if (overscanSrPaused) {
             return "Overscan auto-paused (SuperResolution active)";
         }
+        if (overscanGgtuPaused) {
+            return "Overscan auto-paused (GGTU active)";
+        }
         return null;
     }
 
@@ -547,7 +560,9 @@ public final class FrameWarpState {
         String handTag = handLayered ? "layer" : (irisDepthActive ? "iris-mask" : "mask");
         String osTag = (overscanXPercent > 0 || overscanYPercent > 0)
                 ? (" os:" + io.tythee.config.ModConfig.formatOverscanPercent(overscanXPercent, overscanYPercent))
-                : (overscanOomDegraded ? " os:oom-off" : (overscanSrPaused ? " os:sr-off" : ""));
+                : (overscanOomDegraded
+                        ? " os:oom-off"
+                        : (overscanSrPaused ? " os:sr-off" : (overscanGgtuPaused ? " os:ggtu-off" : "")));
         if (srScaledDepthActive) {
             osTag = osTag + " srDepth:on";
         }

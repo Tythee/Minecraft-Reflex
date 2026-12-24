@@ -216,6 +216,7 @@ public class ReflexMetrics {
         return lastNativeReport != null
                 && !ModConfig.INSTANCE.isSoftwareBackendForced()
                 && !io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()
+                && !io.tythee.compat.GgtuBridge.shouldYieldLatencyPacing()
                 && (System.nanoTime() - lastNativeReportAtNs) <= NATIVE_TELEMETRY_STALE_NS;
     }
 
@@ -249,6 +250,8 @@ public class ReflexMetrics {
             base = (nativeLabel != null) ? ("§cDisabled §7(" + nativeLabel + ")") : "§cDisabled";
         } else if (io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()) {
             base = "§eYielded (SR)";
+        } else if (io.tythee.compat.GgtuBridge.shouldYieldLatencyPacing()) {
+            base = "§eYielded (GGTU)";
         } else if (nativeLabel != null) {
             base = "§b" + nativeLabel;
         } else {
@@ -273,6 +276,8 @@ public class ReflexMetrics {
             base = (nativeLabel != null) ? ("Disabled / " + nativeLabel) : "Disabled";
         } else if (io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()) {
             base = "Yielded (SR)";
+        } else if (io.tythee.compat.GgtuBridge.shouldYieldLatencyPacing()) {
+            base = "Yielded (GGTU)";
         } else if (nativeLabel != null) {
             base = nativeLabel;
         } else {
@@ -315,9 +320,12 @@ public class ReflexMetrics {
             this.lastSimulationEndTime = (col.simulationEndTime > 0)
                     ? col.simulationEndTime : this.lastSimulationStartTime;
             this.lastRenderSubmitStartTime = (col.renderSubmitStartTime > 0) ? col.renderSubmitStartTime : col.sleepReturnTime;
-            this.lastRenderSubmitEndTime = (col.renderSubmitEndTime > 0) ? col.renderSubmitEndTime : col.presentEndTime;
-            this.lastPresentStartTime = (col.presentStartTime > 0) ? col.presentStartTime : col.presentEndTime;
-            this.lastPresentEndTime = col.presentEndTime;
+            long effPresentEnd = (col.presentEndTime > 0)
+                    ? col.presentEndTime
+                    : ((col.renderSubmitEndTime > 0) ? col.renderSubmitEndTime : 0L);
+            this.lastRenderSubmitEndTime = (col.renderSubmitEndTime > 0) ? col.renderSubmitEndTime : effPresentEnd;
+            this.lastPresentStartTime = (col.presentStartTime > 0) ? col.presentStartTime : effPresentEnd;
+            this.lastPresentEndTime = effPresentEnd;
             this.lastGpuStartTimeSystem = (col.startTimeSystem != null) ? col.startTimeSystem : 0;
             this.lastGpuEndTimeSystem = (col.endTimeSystem != null) ? col.endTimeSystem : 0;
             this.lastClockOffset = col.clockOffset;
@@ -610,6 +618,7 @@ public class ReflexMetrics {
         String badge = formatPlainStatusBadge();
         String notice = NativeLatencyBridge.getStatusNoticeForF3();
         String srNotice = io.tythee.compat.SuperResolutionBridge.getStatusNoticeForF3();
+        String ggtuNotice = io.tythee.compat.GgtuBridge.getStatusNoticeForF3();
         String warpNotice = io.tythee.warp.FrameWarpState.INSTANCE.getStatusNoticeForF3();
         String vkSwNotice = (!timeline || !nativeFresh) ? VulkanSoftwareBridge.getStatusNoticeForF3() : null;
         String abn = (!timeline || !nativeFresh) ? ReflexClient.getScheduler().getAbnormalStatusForF3() : null;
@@ -618,6 +627,7 @@ public class ReflexMetrics {
                 || ReflexClient.getScheduler().isVanillaVsyncEnabled();
         return badge + "|" + (notice != null ? notice : "")
                 + "|" + (srNotice != null ? srNotice : "")
+                + "|" + (ggtuNotice != null ? ggtuNotice : "")
                 + "|" + (warpNotice != null ? warpNotice : "")
                 + "|" + (vkSwNotice != null ? vkSwNotice : "")
                 + "|" + (abn != null ? abn : "")
@@ -807,6 +817,10 @@ public class ReflexMetrics {
         String srNotice = io.tythee.compat.SuperResolutionBridge.getStatusNoticeForF3();
         if (srNotice != null) {
             list.add(srNotice);
+        }
+        String ggtuNotice = io.tythee.compat.GgtuBridge.getStatusNoticeForF3();
+        if (ggtuNotice != null) {
+            list.add(ggtuNotice);
         }
         String nativeNotice = NativeLatencyBridge.getStatusNoticeForF3();
         if (nativeNotice != null) {

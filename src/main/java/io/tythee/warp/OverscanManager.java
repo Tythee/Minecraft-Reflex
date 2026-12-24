@@ -123,6 +123,7 @@ final class OverscanManager {
         clear();
         if (!gameplayEligible || ModConfig.INSTANCE.getFrameWarpMode() == ModConfig.FrameWarpMode.OFF) {
             FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+            FrameWarpState.INSTANCE.setOverscanGgtuPaused(false);
             return;
         }
         int cfgPctX = ModConfig.INSTANCE.getFrameWarpOverscanXPercent();
@@ -130,13 +131,20 @@ final class OverscanManager {
         if (cfgPctX <= 0 && cfgPctY <= 0) {
             VulkanFrameWarpEngine.INSTANCE.resetOverscanOomFlag();
             FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+            FrameWarpState.INSTANCE.setOverscanGgtuPaused(false);
             return;
         }
         if (io.tythee.compat.SuperResolutionBridge.shouldDisableOverscan()) {
             FrameWarpState.INSTANCE.setOverscanSrPaused(true);
+            FrameWarpState.INSTANCE.setOverscanGgtuPaused(false);
             return;
         }
         FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+        if (io.tythee.compat.GgtuBridge.shouldDisableOverscan()) {
+            FrameWarpState.INSTANCE.setOverscanGgtuPaused(true);
+            return;
+        }
+        FrameWarpState.INSTANCE.setOverscanGgtuPaused(false);
         if (!VulkanFrameWarpEngine.INSTANCE.isAvailable()) {
             return;
         }

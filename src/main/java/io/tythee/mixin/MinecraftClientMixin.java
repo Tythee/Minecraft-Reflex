@@ -165,6 +165,7 @@ public abstract class MinecraftClientMixin {
     private void onFrameStart(CallbackInfo ci) {
         reflex$syncFrameEnvironment();
         io.tythee.compat.SuperResolutionBridge.refresh();
+        io.tythee.compat.GgtuBridge.refresh();
         //? if gte_26_3 {
         if (io.tythee.warp.FrameWarpController.INSTANCE.onMainLoopStart(
                 (Minecraft) (Object) this,

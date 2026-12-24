@@ -525,11 +525,12 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
     // ==================== NativeLatencyBridge.Hooks 实现 ====================
 
     private boolean checkAndTrackSrLatencyYield() {
-        boolean yield = io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing();
+        boolean yield = io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()
+                || io.tythee.compat.GgtuBridge.shouldYieldLatencyPacing();
         if (this.yieldedToSr != yield) {
             this.yieldedToSr = yield;
             if (!yield) {
-                // SuperResolution 退出低延迟/帧生成接管后，标记配置脏位以便下一帧自动恢复原厂状态机
+                // SuperResolution / GGTU 退出低延迟或帧生成接管后，标记配置脏位以便下一帧自动恢复原厂状态机
                 this.configDirty = true;
             }
         }
@@ -1097,7 +1098,8 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
 
     @Override
     public String getStatusNoticeForF3() {
-        if (io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()) {
+        if (io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()
+                || io.tythee.compat.GgtuBridge.shouldYieldLatencyPacing()) {
             return null;
         }
         NativeLatencyBackend b = this.backend;
@@ -1115,9 +1117,12 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
 
     @Override
     public String getInternalsTag() {
-        String srYield = io.tythee.compat.SuperResolutionBridge.getLatencyYieldReason();
-        if (srYield != null) {
-            return "backend:yielded(" + srYield + ")";
+        String extYield = io.tythee.compat.SuperResolutionBridge.getLatencyYieldReason();
+        if (extYield == null) {
+            extYield = io.tythee.compat.GgtuBridge.getLatencyYieldReason();
+        }
+        if (extYield != null) {
+            return "backend:yielded(" + extYield + ")";
         }
         if (this.asyncWarpActive) {
             return "backend:async-warp";

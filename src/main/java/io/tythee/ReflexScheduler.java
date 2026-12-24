@@ -560,9 +560,17 @@ public class ReflexScheduler {
         return Math.max(1, (int) Math.floor(cap + 1e-6));
     }
 
+    private static String getExternalLatencyYieldReason() {
+        String srYield = io.tythee.compat.SuperResolutionBridge.getLatencyYieldReason();
+        if (srYield != null) {
+            return srYield;
+        }
+        return io.tythee.compat.GgtuBridge.getLatencyYieldReason();
+    }
+
     /** 当前帧是否已由原厂驱动或本调度器在帧首接管锁帧（为 true 时跳过原版帧尾 limitDisplayFPS / Display.sync）。 */
     public boolean shouldSkipVanillaFpsLimiter() {
-        return frameFpsCapHandledAtStart;
+        return frameFpsCapHandledAtStart && getExternalLatencyYieldReason() == null;
     }
 
     /** 供 F3 面板展示当前软件帧首锁帧目标（未生效或处于原厂模式时返回 0）。 */
@@ -678,6 +686,7 @@ public class ReflexScheduler {
         String tickAlignSuffix = tickAlignMonitor.formatWindow();
         String warpSuffix = io.tythee.warp.FrameWarpState.INSTANCE.getInternalsSuffix();
         String srSuffix = io.tythee.compat.SuperResolutionBridge.getInternalsSuffix();
+        String ggtuSuffix = io.tythee.compat.GgtuBridge.getInternalsSuffix();
         String latSuffix = ReflexMetrics.getInstance().getLatencyBreakdown().formatInternals();
         StringBuilder extSuffix = new StringBuilder();
         if (vkSuffix != null && !vkSuffix.isEmpty()) {
@@ -697,6 +706,9 @@ public class ReflexScheduler {
         }
         if (srSuffix != null && !srSuffix.isEmpty()) {
             extSuffix.append(" | ").append(srSuffix);
+        }
+        if (ggtuSuffix != null && !ggtuSuffix.isEmpty()) {
+            extSuffix.append(" | ").append(ggtuSuffix);
         }
         if (latSuffix != null && !latSuffix.isEmpty()) {
             extSuffix.append(" | ").append(latSuffix);
@@ -1042,6 +1054,17 @@ public class ReflexScheduler {
     }
 
     public void startFrame(long sleepReturnTime, long sleepNs) {
+        // 若上一帧因外部插帧 Mod（如 GGTU）接管并跳过原版 present() 而未触发 endFrame()，
+        // 在开启新帧前用已记录的提交终点补齐其 presentEndTime，避免 F3 时间轴卡在「等待时间戳就绪」。
+        if (currentCollector != null) {
+            if (currentCollector.presentEndTime == 0L && currentCollector.renderSubmitEndTime > 0L) {
+                currentCollector.presentEndTime = currentCollector.renderSubmitEndTime;
+                if (currentCollector.presentStartTime == 0L) {
+                    currentCollector.presentStartTime = currentCollector.renderSubmitEndTime;
+                }
+            }
+            currentCollector = null;
+        }
         long minPrevId = Math.max(currentFrameId, VulkanSoftwareBridge.getLastSwapchainPresentId());
         currentFrameId = minPrevId + 1L;
         VulkanSoftwareBridge.onSoftwareFrameStart(currentFrameId);
@@ -1492,13 +1515,13 @@ public class ReflexScheduler {
     public long sleep() {
         clearPendingTickDeadline();
         deferredDecoupledFramePending = false;
-        String srYieldReason = io.tythee.compat.SuperResolutionBridge.getLatencyYieldReason();
-        if (!ModConfig.INSTANCE.isReflexEnabled() || srYieldReason != null) {
+        String extYieldReason = getExternalLatencyYieldReason();
+        if (!ModConfig.INSTANCE.isReflexEnabled() || extYieldReason != null) {
             checkCompletedQueries();
             // 注意: 此处提前 return, 不会走到 calculateSleepTime, 因此必须在这里把诊断量
-            // 显式标成 disabled / sr-yield —— 否则 Internals 会一直显示上一帧的冻结值(且 reason 仍是 sleep),
+            // 显式标成 disabled / 外部让位原因 —— 否则 Internals 会一直显示上一帧的冻结值(且 reason 仍是 sleep),
             // 让人误以为关闭或让位后仍有等待决策。
-            markSleepDebugInactive(ModConfig.INSTANCE.isReflexEnabled() ? srYieldReason : "disabled");
+            markSleepDebugInactive(ModConfig.INSTANCE.isReflexEnabled() ? extYieldReason : "disabled");
             pendingNativeSleep = false;
             frameFpsCapHandledAtStart = false;
             nextFrameCapTargetNs = 0L;
