@@ -429,13 +429,45 @@ public final class VulkanFrameWarpEngine {
             GpuTexture irisNoHandDepth,
             int mode,
             int targetSlot) {
+        int dw = (mainDepth != null) ? mainDepth.getWidth(0) : 0;
+        int dh = (mainDepth != null) ? mainDepth.getHeight(0) : 0;
+        return recordCaptureDepthAndMask(
+                encoder, mainDepth, irisNoTransDepth, irisNoHandDepth,
+                mode, targetSlot, 0, 0, dw, dh);
+    }
+
+    /**
+     * 录制世界深度快照与手部掩码计算（支持 SuperResolution {@code shader_compat} 缩放深度子区域重映射）。
+     *
+     * @param mode    0 = 原版世界深度（清零手部掩码）；1 = Iris 世界深度 + depthtex1/2 差分手部掩码；2 = 原版 render3dHud 手部掩码叠加
+     * @param depthRx 有效深度子区域左上角 X（1:1 时为 0）
+     * @param depthRy 有效深度子区域左上角 Y（1:1 时为 0）
+     * @param depthRw 有效深度子区域宽（1:1 时等于 {@code srcWidth}）
+     * @param depthRh 有效深度子区域高（1:1 时等于 {@code srcHeight}）
+     */
+    public synchronized boolean recordCaptureDepthAndMask(
+            VulkanCommandEncoder encoder,
+            GpuTexture mainDepth,
+            GpuTexture irisNoTransDepth,
+            GpuTexture irisNoHandDepth,
+            int mode,
+            int targetSlot,
+            int depthRx,
+            int depthRy,
+            int depthRw,
+            int depthRh) {
         int slot = (targetSlot >= 0 && targetSlot < SNAP_SLOT_COUNT) ? targetSlot : curSnapSlot;
         if (!pipelinesReady || faulted || encoder == null || !(mainDepth instanceof VulkanGpuTexture)) {
             return false;
         }
-        if (mainDepth.getWidth(0) != srcWidth || mainDepth.getHeight(0) != srcHeight) {
+        int mainDepthW = mainDepth.getWidth(0);
+        int mainDepthH = mainDepth.getHeight(0);
+        if (depthRx < 0 || depthRy < 0 || depthRw <= 0 || depthRh <= 0
+                || (long) depthRx + (long) depthRw > mainDepthW
+                || (long) depthRy + (long) depthRh > mainDepthH) {
             return false;
         }
+        boolean scaledDepthRegion = (depthRx != 0 || depthRy != 0 || depthRw != srcWidth || depthRh != srcHeight);
         try {
             VulkanGpuTexture mainDepthVk = (VulkanGpuTexture) mainDepth;
             long mainDepthView = getOrCreateDepthImageView(mainDepthVk);
@@ -445,8 +477,10 @@ public final class VulkanFrameWarpEngine {
             int effectiveMode = mode;
             if (mode == 1) {
                 if (irisNoTransDepth instanceof VulkanGpuTexture && irisNoHandDepth instanceof VulkanGpuTexture
-                        && irisNoTransDepth.getWidth(0) == srcWidth && irisNoTransDepth.getHeight(0) == srcHeight
-                        && irisNoHandDepth.getWidth(0) == srcWidth && irisNoHandDepth.getHeight(0) == srcHeight) {
+                        && (long) depthRx + (long) depthRw <= irisNoTransDepth.getWidth(0)
+                        && (long) depthRy + (long) depthRh <= irisNoTransDepth.getHeight(0)
+                        && (long) depthRx + (long) depthRw <= irisNoHandDepth.getWidth(0)
+                        && (long) depthRy + (long) depthRh <= irisNoHandDepth.getHeight(0)) {
                     irisNoTransView = getOrCreateDepthImageView((VulkanGpuTexture) irisNoTransDepth);
                     irisNoHandView = getOrCreateDepthImageView((VulkanGpuTexture) irisNoHandDepth);
                 } else {
@@ -493,7 +527,10 @@ public final class VulkanFrameWarpEngine {
                 VK10.vkCmdBindDescriptorSets(
                         cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, capturePipelineLayout,
                         0, stack.longs(set), null);
-                IntBuffer pc = stack.ints(srcWidth, srcHeight, effectiveMode, 0);
+                int flags = scaledDepthRegion ? 1 : 0;
+                IntBuffer pc = stack.ints(
+                        srcWidth, srcHeight, effectiveMode, flags,
+                        depthRx, depthRy, depthRw, depthRh);
                 VK10.vkCmdPushConstants(cb, capturePipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
                 VK10.vkCmdDispatch(cb, divUp(srcWidth, WORKGROUP_SIZE), divUp(srcHeight, WORKGROUP_SIZE), 1);
 
@@ -894,7 +931,7 @@ public final class VulkanFrameWarpEngine {
             captureSetLayout = createSetLayout(stack, capBindings);
 
             VkPushConstantRange.Buffer capPc = VkPushConstantRange.calloc(1, stack);
-            capPc.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT).offset(0).size(16);
+            capPc.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT).offset(0).size(32);
             capturePipelineLayout = createPipelineLayout(stack, captureSetLayout, capPc);
 
             // Warp set layout: 1 UBO + 4 current samplers + 1 current SSBO + 1 out storage + 3 history samplers + 1 history SSBO + 2 pyramid L1 storage images + 1 indirect hole SSBO

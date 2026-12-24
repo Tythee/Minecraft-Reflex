@@ -12,6 +12,7 @@ import io.tythee.ReflexScheduler;
 import io.tythee.SleepOvershootTracker;
 import io.tythee.VBlankPacer;
 import io.tythee.VulkanSoftwareBridge;
+import io.tythee.compat.SuperResolutionBridge;
 import io.tythee.config.ModConfig;
 
 import java.lang.reflect.Field;
@@ -46,7 +47,9 @@ public class NativeAndLayoutTest {
             testPresentWaitPolicyStateMachine();
             testVulkanSemaphoreInterruptWakeup();
             testFrameWarpMathAndShaders();
+            testSuperResolutionCompatibility();
         } finally {
+            SuperResolutionBridge.setTestOverride(null);
             ModConfig.INSTANCE = savedConfig;
             NativeLatencyBridge.register(null);
             VulkanSoftwareBridge.register(null);
@@ -2976,6 +2979,214 @@ public class NativeAndLayoutTest {
                         "N9u 无死区Tick缓冲与连续观测(light=%s spike=%s jitter=%s cont=%s slowTps=%s recover=%s yield=%s decCap=%s)",
                         lightBoundaryOk, isolatedSpikeOk, jitterBufOk, continuousStatsOk, slowTpsOk, recoverOk, yieldRuleOk, decoupledCapOk),
                 lightBoundaryOk && isolatedSpikeOk && jitterBufOk && slowTpsOk && recoverOk && yieldRuleOk && decoupledCapOk);
+    }
+
+    // ==================== N10: SuperResolution 兼容性与协同策略 ====================
+    private static void testSuperResolutionCompatibility() throws Exception {
+        System.out.println("== N10: SuperResolution 运行态桥接、低延迟让位、Overscan 暂停与深度子区域 ==");
+        ModConfig prevCfg = ModConfig.INSTANCE;
+        try {
+            // N10a: 未安装 SR 时零干扰默认状态
+            SuperResolutionBridge.setTestOverride(null);
+            boolean absentOk = !SuperResolutionBridge.isPresent()
+                    && !SuperResolutionBridge.shouldYieldLatencyPacing()
+                    && !SuperResolutionBridge.shouldBypassFrameWarp()
+                    && !SuperResolutionBridge.shouldDisableOverscan()
+                    && !SuperResolutionBridge.isVulkanPresentationRequestedAtStartup()
+                    && SuperResolutionBridge.getLatencyYieldReason() == null
+                    && SuperResolutionBridge.getStatusNoticeForF3() == null
+                    && SuperResolutionBridge.getInternalsSuffix() == null;
+            check("N10a 未安装 SuperResolution 时全部策略保持默认独立运行", absentOk);
+
+            // N10b: 仅启用超分 + Iris shader_compat（无 LowLatency / 无 FrameGen / 无 Vulkan Presentation）
+            SuperResolutionBridge.Snapshot upscaleOnly = new SuperResolutionBridge.Snapshot(
+                    true, true, true, false, false, false, false,
+                    null, null, 1280, 720, 2560, 1440, 0.5f);
+            SuperResolutionBridge.setTestOverride(upscaleOnly);
+            String upSuffix = SuperResolutionBridge.getInternalsSuffix();
+            boolean upscalePolicyOk = SuperResolutionBridge.isPresent()
+                    && !SuperResolutionBridge.shouldYieldLatencyPacing()
+                    && !SuperResolutionBridge.shouldBypassFrameWarp()
+                    && SuperResolutionBridge.shouldDisableOverscan()
+                    && !SuperResolutionBridge.isVulkanPresentationActive()
+                    && SuperResolutionBridge.getStatusNoticeForF3() == null
+                    && upSuffix != null
+                    && upSuffix.contains("sr{up:on compat:on scale:0.50 1280x720->2560x1440 vkPres:off ll:off fg:off}");
+            check("N10b 仅超分模式: 保留低延迟与 Frame Warp, 仅暂停 Overscan (" + upSuffix + ")", upscalePolicyOk);
+
+            // N10c: SR 启用 LowLatency -> 原生低延迟、软件调度与 F3 全面协同让位
+            ModConfig cfg = new ModConfig();
+            cfg.setReflexEnabled(true);
+            cfg.setLatencyBackendMode(ModConfig.LatencyBackendMode.AUTO);
+            ModConfig.INSTANCE = cfg;
+
+            MockNativeHooks mockNative = new MockNativeHooks();
+            NativeLatencyBridge.register(mockNative);
+
+            SuperResolutionBridge.Snapshot srLowLat = new SuperResolutionBridge.Snapshot(
+                    true, true, false, false, false, true, false,
+                    "superresolution:reflex", null, 1920, 1080, 2560, 1440, 0.75f);
+            SuperResolutionBridge.setTestOverride(srLowLat);
+
+            long natSleepYield = NativeLatencyBridge.sleep(101L);
+            long natSliceYield = NativeLatencyBridge.pollSlicedSleep(101L, 2_000_000L);
+            NativeLatencyBridge.markInputSample(101L);
+            boolean nativeYieldOk = !NativeLatencyBridge.isNativeSchedulingActive()
+                    && natSleepYield == -1L
+                    && natSliceYield == -1L
+                    && mockNative.events.isEmpty()
+                    && NativeLatencyBridge.getActiveBackendLabel() == null
+                    && "backend:yielded(sr-lowlatency)".equals(NativeLatencyBridge.getInternalsTag());
+
+            ReflexScheduler yieldSched = new ReflexScheduler();
+            yieldSched.updateFrameEnvironment(120, 240.0, false);
+            long swSleepYield = yieldSched.sleep();
+            String schedInternals = yieldSched.getInternalsString();
+            boolean schedYieldOk = swSleepYield == 0L
+                    && !yieldSched.shouldSkipVanillaFpsLimiter()
+                    && schedInternals.contains("[sr-lowlatency]")
+                    && schedInternals.contains("sr{up:on ");
+
+            ReflexMetrics srMetrics = new ReflexMetrics();
+            Method mHasFreshNative = ReflexMetrics.class.getDeclaredMethod("hasFreshNativeTelemetry");
+            mHasFreshNative.setAccessible(true);
+            List<String> llLines = srMetrics.getMetricsLines();
+            boolean hasYieldBadge = false;
+            boolean hasLlNotice = false;
+            for (String line : llLines) {
+                String plain = stripColor(line);
+                if (plain.contains("Yielded (SR)")) {
+                    hasYieldBadge = true;
+                }
+                if (plain.contains("SuperResolution 低延迟")) {
+                    hasLlNotice = true;
+                }
+            }
+            boolean metricsLlOk = !(Boolean) mHasFreshNative.invoke(srMetrics) && hasYieldBadge && hasLlNotice;
+            check(String.format(Locale.ROOT,
+                            "N10c SR LowLatency 协同让位(native=%s sched=%s f3=%s)",
+                            nativeYieldOk, schedYieldOk, metricsLlOk),
+                    nativeYieldOk && schedYieldOk && metricsLlOk);
+
+            // N10d: SR 启用 FrameGeneration + Vulkan Presentation -> 额外旁路 Frame Warp 且 F3 缓存自动失效切换提示
+            SuperResolutionBridge.Snapshot srFg = new SuperResolutionBridge.Snapshot(
+                    true, true, false, true, true, true, true,
+                    "superresolution:streamline_reflex", "dlssg", 1920, 1080, 2560, 1440, 0.75f);
+            SuperResolutionBridge.setTestOverride(srFg);
+            // 不手动调用 invalidateDisplayCache()，验证 buildStatusKey 自动失效
+            List<String> fgLines = srMetrics.getMetricsLines();
+            boolean hasFgNotice = false;
+            for (String line : fgLines) {
+                if (stripColor(line).contains("SuperResolution 帧生成")) {
+                    hasFgNotice = true;
+                }
+            }
+            boolean fgPolicyOk = SuperResolutionBridge.shouldYieldLatencyPacing()
+                    && "sr-framegen".equals(SuperResolutionBridge.getLatencyYieldReason())
+                    && SuperResolutionBridge.shouldBypassFrameWarp()
+                    && SuperResolutionBridge.shouldDisableOverscan()
+                    && SuperResolutionBridge.isVulkanPresentationRequestedAtStartup()
+                    && SuperResolutionBridge.isVulkanPresentationActive()
+                    && "backend:yielded(sr-framegen)".equals(NativeLatencyBridge.getInternalsTag())
+                    && hasFgNotice;
+            check("N10d SR FrameGeneration 协同让位 + Frame Warp 旁路 + F3 缓存自动切换", fgPolicyOk);
+
+            // N10e: SR 关闭低延迟/帧生成后自动恢复原生调度与 F3 提示清除
+            SuperResolutionBridge.setTestOverride(upscaleOnly);
+            boolean nativeRecovered = NativeLatencyBridge.isNativeSchedulingActive()
+                    && NativeLatencyBridge.sleep(102L) == 4_200_000L;
+            List<String> recLines = srMetrics.getMetricsLines();
+            boolean noticesCleared = true;
+            for (String line : recLines) {
+                String plain = stripColor(line);
+                if (plain.contains("Yielded (SR)") || plain.contains("SuperResolution")) {
+                    noticesCleared = false;
+                }
+            }
+            check(String.format(Locale.ROOT,
+                            "N10e SR 退出让位后自动恢复原生低延迟与 F3 状态(native=%s f3Clear=%s)",
+                            nativeRecovered, noticesCleared),
+                    nativeRecovered && noticesCleared);
+
+            // N10f: Iris shader_compat 缩放深度子区域解析（权威 region / 越界拒绝 / 1:1 跳过 / renderSize 回退 / 物理缩放纹理 / 未安装 SR）
+            int[] outReg = new int[4];
+            SuperResolutionBridge.setTestDepthRegionOverride(new int[]{16, 32, 1280, 720});
+            boolean explicitRegOk = SuperResolutionBridge.resolveActiveDepthRegion(2560, 1440, 2560, 1440, outReg)
+                    && outReg[0] == 16 && outReg[1] == 32 && outReg[2] == 1280 && outReg[3] == 720;
+
+            SuperResolutionBridge.setTestDepthRegionOverride(new int[]{2000, 0, 1280, 720});
+            boolean oobRejected = !SuperResolutionBridge.resolveActiveDepthRegion(2560, 1440, 2560, 1440, outReg);
+
+            SuperResolutionBridge.setTestDepthRegionOverride(new int[]{0, 0, 2560, 1440});
+            boolean oneToOneSkipped = !SuperResolutionBridge.resolveActiveDepthRegion(2560, 1440, 2560, 1440, outReg);
+
+            SuperResolutionBridge.setTestDepthRegionOverride(null);
+            boolean fallbackRenderSizeOk = SuperResolutionBridge.resolveActiveDepthRegion(2560, 1440, 2560, 1440, outReg)
+                    && outReg[0] == 0 && outReg[1] == 0 && outReg[2] == 1280 && outReg[3] == 720;
+
+            SuperResolutionBridge.setTestOverride(new SuperResolutionBridge.Snapshot(
+                    true, true, false, false, false, false, false,
+                    null, null, 0, 0, 0, 0, 0.5f));
+            boolean physicalScaledOk = SuperResolutionBridge.resolveActiveDepthRegion(1280, 720, 2560, 1440, outReg)
+                    && outReg[0] == 0 && outReg[1] == 0 && outReg[2] == 1280 && outReg[3] == 720;
+
+            SuperResolutionBridge.setTestOverride(null);
+            boolean absentDepthFalse = !SuperResolutionBridge.resolveActiveDepthRegion(1280, 720, 2560, 1440, outReg);
+
+            check(String.format(Locale.ROOT,
+                            "N10f 缩放深度子区域解析(explicit=%s oob=%s 1:1=%s fallback=%s phys=%s absent=%s)",
+                            explicitRegOk, oobRejected, oneToOneSkipped, fallbackRenderSizeOk, physicalScaledOk, absentDepthFalse),
+                    explicitRegOk && oobRejected && oneToOneSkipped && fallbackRenderSizeOk && physicalScaledOk && absentDepthFalse);
+
+            // N10g: FrameWarpState SR 协同状态（Overscan 暂停提示 + SR 交换链接管同步降级提示 + srDepth:on / os:sr-off / async:sr-vkpres / warp{sr-framegen}）
+            io.tythee.warp.FrameWarpState st = io.tythee.warp.FrameWarpState.INSTANCE;
+            st.clearFault();
+            st.setOverscanSrPaused(true);
+            st.setSrScaledDepthActive(true);
+            st.recordWarpedFrame(true, true, true, false, false, 0, 0,
+                    0.3f, -0.1f, 0.02f, 1.0, 0.2, 4.0);
+            String srOsNotice = st.getStatusNoticeForF3();
+            String srWarpInternals = st.getInternalsSuffix();
+            // SR 接管 Vulkan 交换链导致异步重投影降级为同步（合并超视场暂停提示与单独提示）
+            st.setAsyncSrSwapchainDegraded(true);
+            String srAsyncDegBothNotice = st.getStatusNoticeForF3();
+            String srAsyncDegInternals = st.getInternalsSuffix();
+            st.setOverscanSrPaused(false);
+            String srAsyncDegOnlyNotice = st.getStatusNoticeForF3();
+            List<String> srDegF3Lines = srMetrics.getMetricsLines();
+            boolean f3HasAsyncDegNotice = false;
+            for (String line : srDegF3Lines) {
+                String plain = stripColor(line);
+                if (plain.contains("异步重投影已降级为同步") && plain.contains("OpenGL")) {
+                    f3HasAsyncDegNotice = true;
+                }
+            }
+            st.setAsyncSrSwapchainDegraded(false);
+            st.recordBypass("sr-framegen");
+            String srBypassInternals = st.getInternalsSuffix();
+            st.clearFault();
+            st.recordBypass("off");
+            boolean warpStateSrOk = "Overscan auto-paused (SuperResolution active)".equals(srOsNotice)
+                    && srWarpInternals != null
+                    && srWarpInternals.contains("os:sr-off")
+                    && srWarpInternals.contains("srDepth:on")
+                    && !srWarpInternals.contains("async:sr-vkpres")
+                    && srAsyncDegBothNotice != null
+                    && srAsyncDegBothNotice.contains("异步重投影已降级为同步")
+                    && srAsyncDegBothNotice.contains("超视场已暂停")
+                    && srAsyncDegOnlyNotice != null
+                    && srAsyncDegOnlyNotice.contains("异步重投影已降级为同步")
+                    && !srAsyncDegOnlyNotice.contains("超视场已暂停")
+                    && srAsyncDegInternals != null
+                    && srAsyncDegInternals.contains("async:sr-vkpres")
+                    && f3HasAsyncDegNotice
+                    && "warp{sr-framegen}".equals(srBypassInternals);
+            check("N10g FrameWarpState SR 诊断状态(os:sr-off / srDepth:on / async:sr-vkpres / warp{sr-framegen})", warpStateSrOk);
+        } finally {
+            SuperResolutionBridge.setTestOverride(null);
+            NativeLatencyBridge.register(null);
+            ModConfig.INSTANCE = prevCfg;
+        }
     }
 
     /** 近似 MC 默认字体宽度（忽略 § 颜色码，ASCII=6px，空格=4px，窄符号=2px，方块=6px，中文=9px）。 */

@@ -1213,13 +1213,9 @@ public final class AsyncWarpReceiver {
                     submitDoneNs = System.nanoTime();
                 } else {
                     VkQueue gfxQueue = dev.graphicsQueue().vkQueue();
-                    VulkanQueueLock.lock();
-                    try {
-                        subRes = KHRSynchronization2.vkQueueSubmit2KHR(gfxQueue, submitInfo, rxFence);
-                        submitDoneNs = System.nanoTime();
-                    } finally {
-                        VulkanQueueLock.unlock();
-                    }
+                    subRes = VulkanQueueLock.callWithQueueLock(gfxQueue,
+                            () -> KHRSynchronization2.vkQueueSubmit2KHR(gfxQueue, submitInfo, rxFence));
+                    submitDoneNs = System.nanoTime();
                 }
                 long subDurNs = Math.max(0L, submitDoneNs - subStartNs);
                 if (subDurNs > diagSubmitMaxNs) {
@@ -1254,12 +1250,8 @@ public final class AsyncWarpReceiver {
                         presRes = KHRSwapchain.vkQueuePresentKHR(rxDedicatedQueue, presentInfo);
                     } else {
                         VkQueue presQueue = surface.reflex$getPresentQueue();
-                        VulkanQueueLock.lock();
-                        try {
-                            presRes = KHRSwapchain.vkQueuePresentKHR(presQueue, presentInfo);
-                        } finally {
-                            VulkanQueueLock.unlock();
-                        }
+                        presRes = VulkanQueueLock.callWithQueueLock(presQueue,
+                                () -> KHRSwapchain.vkQueuePresentKHR(presQueue, presentInfo));
                     }
                 } finally {
                     long presDurNs = Math.max(0L, System.nanoTime() - presStartNs);

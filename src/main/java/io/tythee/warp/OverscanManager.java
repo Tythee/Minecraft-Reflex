@@ -122,14 +122,21 @@ final class OverscanManager {
     void beginWorldCameraUpdate(Minecraft mc, Camera camera, boolean gameplayEligible) {
         clear();
         if (!gameplayEligible || ModConfig.INSTANCE.getFrameWarpMode() == ModConfig.FrameWarpMode.OFF) {
+            FrameWarpState.INSTANCE.setOverscanSrPaused(false);
             return;
         }
         int cfgPctX = ModConfig.INSTANCE.getFrameWarpOverscanXPercent();
         int cfgPctY = ModConfig.INSTANCE.getFrameWarpOverscanYPercent();
         if (cfgPctX <= 0 && cfgPctY <= 0) {
             VulkanFrameWarpEngine.INSTANCE.resetOverscanOomFlag();
+            FrameWarpState.INSTANCE.setOverscanSrPaused(false);
             return;
         }
+        if (io.tythee.compat.SuperResolutionBridge.shouldDisableOverscan()) {
+            FrameWarpState.INSTANCE.setOverscanSrPaused(true);
+            return;
+        }
+        FrameWarpState.INSTANCE.setOverscanSrPaused(false);
         if (!VulkanFrameWarpEngine.INSTANCE.isAvailable()) {
             return;
         }

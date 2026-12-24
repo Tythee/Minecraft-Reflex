@@ -2,6 +2,7 @@ plugins {
     // Applies the correct loom variant based on the Minecraft version
     id("dev.kikugie.loom-back-compat")
     id("tools-regression")
+    id("compat-mods")
 }
 
 // DO NOT set group = ...!
@@ -79,7 +80,7 @@ loom {
     runConfigs.all {
         preferGradleTask = true
         generateRunConfig = true
-        runDirectory = rootProject.file("run") // Shares the run directory between versions
+        runDirectory = resolveCompatRunDir() // 默认共享 run/，传 -PrunDir=auto 时按版本隔离到 run-compat/<project>/
         jvmArguments.add("-Dmixin.debug.export=true")
     }
 }
@@ -130,6 +131,9 @@ tasks {
         val clientMixins = buildList {
             add("MinecraftClientMixin")
             add("DebugOverlayMixin")
+            if (sc.current.parsed >= "1.15" && sc.current.parsed < "26.1") {
+                add("RenderSystemMixin")
+            }
             if (sc.current.parsed >= "26.2") {
                 if (sc.current.parsed < "26.3") {
                     add("VulkanBackendMixin")

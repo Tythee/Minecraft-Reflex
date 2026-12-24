@@ -162,7 +162,7 @@ tasks {
                 expand(
                     mapOf(
                         "java" to "JAVA_8",
-                        "mixins_client" to """["MinecraftClientMixin","DebugOverlayMixin"]"""
+                        "mixins_client" to """["MinecraftClientMixin","DebugOverlayMixin","RenderSystemMixin"]"""
                     )
                 )
             }

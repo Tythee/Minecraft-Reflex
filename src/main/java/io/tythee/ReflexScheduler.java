@@ -677,6 +677,7 @@ public class ReflexScheduler {
         String gpuAlignSuffix = gpuQueueAlignMonitor.formatWindow();
         String tickAlignSuffix = tickAlignMonitor.formatWindow();
         String warpSuffix = io.tythee.warp.FrameWarpState.INSTANCE.getInternalsSuffix();
+        String srSuffix = io.tythee.compat.SuperResolutionBridge.getInternalsSuffix();
         String latSuffix = ReflexMetrics.getInstance().getLatencyBreakdown().formatInternals();
         StringBuilder extSuffix = new StringBuilder();
         if (vkSuffix != null && !vkSuffix.isEmpty()) {
@@ -693,6 +694,9 @@ public class ReflexScheduler {
         }
         if (warpSuffix != null && !warpSuffix.isEmpty()) {
             extSuffix.append(" | ").append(warpSuffix);
+        }
+        if (srSuffix != null && !srSuffix.isEmpty()) {
+            extSuffix.append(" | ").append(srSuffix);
         }
         if (latSuffix != null && !latSuffix.isEmpty()) {
             extSuffix.append(" | ").append(latSuffix);
@@ -1329,8 +1333,8 @@ public class ReflexScheduler {
                 isStarved);
     }
 
-    /** 关闭状态下把等待诊断量显式清空, 避免 Internals 显示冻结的旧值(且 reason 仍是 sleep)。 */
-    private void markSleepDebugDisabled() {
+    /** 关闭或外部让位状态下把等待诊断量显式清空, 避免 Internals 显示冻结的旧值(且 reason 仍是 sleep)。 */
+    private void markSleepDebugInactive(String reason) {
         dbgRecordedThisFrame = true;
         pendingProjectionNs = null;
         // 早退路径不经过 sleep() 末尾的赋值, 必须在这里显式清零, 否则本帧会继承上一帧的 true
@@ -1339,7 +1343,7 @@ public class ReflexScheduler {
         dbgEstFinishRelNs = Long.MIN_VALUE;
         dbgSleepTimeNs = 0L;
         dbgDequeSize = gpuTimeCollectorDeque.size();
-        dbgSleepReason = "disabled";
+        dbgSleepReason = reason;
     }
 
     /**
@@ -1488,12 +1492,13 @@ public class ReflexScheduler {
     public long sleep() {
         clearPendingTickDeadline();
         deferredDecoupledFramePending = false;
-        if (!ModConfig.INSTANCE.isReflexEnabled()) {
+        String srYieldReason = io.tythee.compat.SuperResolutionBridge.getLatencyYieldReason();
+        if (!ModConfig.INSTANCE.isReflexEnabled() || srYieldReason != null) {
             checkCompletedQueries();
             // 注意: 此处提前 return, 不会走到 calculateSleepTime, 因此必须在这里把诊断量
-            // 显式标成 disabled —— 否则 Internals 会一直显示上一帧的冻结值(且 reason 仍是 sleep),
-            // 让人误以为关闭后仍有等待决策。
-            markSleepDebugDisabled();
+            // 显式标成 disabled / sr-yield —— 否则 Internals 会一直显示上一帧的冻结值(且 reason 仍是 sleep),
+            // 让人误以为关闭或让位后仍有等待决策。
+            markSleepDebugInactive(ModConfig.INSTANCE.isReflexEnabled() ? srYieldReason : "disabled");
             pendingNativeSleep = false;
             frameFpsCapHandledAtStart = false;
             nextFrameCapTargetNs = 0L;

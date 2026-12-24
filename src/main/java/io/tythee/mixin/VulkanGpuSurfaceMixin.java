@@ -273,12 +273,7 @@ public abstract class VulkanGpuSurfaceMixin {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             savedPNext = VulkanLatencyManager.INSTANCE.beforeQueuePresent(presentInfo, stack);
             //? if gte_26_3 {
-            VulkanQueueLock.lock();
-            try {
-                res = original.call(queue, presentInfo);
-            } finally {
-                VulkanQueueLock.unlock();
-            }
+            res = VulkanQueueLock.callWithQueueLock(queue, () -> original.call(queue, presentInfo));
             //?} else {
             /*res = original.call(queue, presentInfo);
             *///?}

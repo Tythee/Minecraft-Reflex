@@ -96,6 +96,7 @@ public final class NativeLatencyBridge {
         return h != null
                 && ModConfig.INSTANCE.isReflexEnabled()
                 && !ModConfig.INSTANCE.isSoftwareBackendForced()
+                && !io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()
                 && h.isNativeReady();
     }
 
@@ -114,7 +115,10 @@ public final class NativeLatencyBridge {
 
     public static long sleep(long frameId) {
         Hooks h = activeHooks;
-        if (h == null || !ModConfig.INSTANCE.isReflexEnabled() || ModConfig.INSTANCE.isSoftwareBackendForced()) {
+        if (h == null
+                || !ModConfig.INSTANCE.isReflexEnabled()
+                || ModConfig.INSTANCE.isSoftwareBackendForced()
+                || io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()) {
             return -1L;
         }
         if (!h.isNativeReady()) {
@@ -125,7 +129,10 @@ public final class NativeLatencyBridge {
 
     public static long pollSlicedSleep(long frameId, long sliceTimeoutNs) {
         Hooks h = activeHooks;
-        if (h == null || !ModConfig.INSTANCE.isReflexEnabled() || ModConfig.INSTANCE.isSoftwareBackendForced()) {
+        if (h == null
+                || !ModConfig.INSTANCE.isReflexEnabled()
+                || ModConfig.INSTANCE.isSoftwareBackendForced()
+                || io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()) {
             return -1L;
         }
         if (!h.isNativeReady()) {
@@ -136,56 +143,59 @@ public final class NativeLatencyBridge {
 
     public static void markInputSample(long frameId) {
         Hooks h = activeHooks;
-        if (h != null && h.isNativeReady()) {
+        if (h != null && !io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing() && h.isNativeReady()) {
             h.markInputSample(frameId);
         }
     }
 
     public static void markSimulationStart(long frameId) {
         Hooks h = activeHooks;
-        if (h != null && h.isNativeReady()) {
+        if (h != null && !io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing() && h.isNativeReady()) {
             h.markSimulationStart(frameId);
         }
     }
 
     public static void markSimulationEnd(long frameId) {
         Hooks h = activeHooks;
-        if (h != null && h.isNativeReady()) {
+        if (h != null && !io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing() && h.isNativeReady()) {
             h.markSimulationEnd(frameId);
         }
     }
 
     public static void markRenderSubmitStart(long frameId) {
         Hooks h = activeHooks;
-        if (h != null && h.isNativeReady()) {
+        if (h != null && !io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing() && h.isNativeReady()) {
             h.markRenderSubmitStart(frameId);
         }
     }
 
     public static void markRenderSubmitEnd(long frameId) {
         Hooks h = activeHooks;
-        if (h != null && h.isNativeReady()) {
+        if (h != null && !io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing() && h.isNativeReady()) {
             h.markRenderSubmitEnd(frameId);
         }
     }
 
     public static void markPresentStart(long frameId) {
         Hooks h = activeHooks;
-        if (h != null && h.isNativeReady()) {
+        if (h != null && !io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing() && h.isNativeReady()) {
             h.markPresentStart(frameId);
         }
     }
 
     public static void markPresentEnd(long frameId) {
         Hooks h = activeHooks;
-        if (h != null && h.isNativeReady()) {
+        if (h != null && !io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing() && h.isNativeReady()) {
             h.markPresentEnd(frameId);
         }
     }
 
     public static NativeFrameTimingReport pollLatestTimingReport() {
         Hooks h = activeHooks;
-        if (h == null || ModConfig.INSTANCE.isSoftwareBackendForced() || !h.isNativeReady()) {
+        if (h == null
+                || ModConfig.INSTANCE.isSoftwareBackendForced()
+                || io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()
+                || !h.isNativeReady()) {
             return null;
         }
         return h.pollLatestTimingReport();
@@ -200,7 +210,10 @@ public final class NativeLatencyBridge {
 
     public static String getActiveBackendLabel() {
         Hooks h = activeHooks;
-        if (h == null || ModConfig.INSTANCE.isSoftwareBackendForced() || !h.isNativeReady()) {
+        if (h == null
+                || ModConfig.INSTANCE.isSoftwareBackendForced()
+                || io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()
+                || !h.isNativeReady()) {
             return null;
         }
         return h.getActiveBackendLabel();
@@ -215,6 +228,10 @@ public final class NativeLatencyBridge {
     }
 
     public static String getInternalsTag() {
+        String srYield = io.tythee.compat.SuperResolutionBridge.getLatencyYieldReason();
+        if (srYield != null) {
+            return "backend:yielded(" + srYield + ")";
+        }
         Hooks h = activeHooks;
         if (h == null) {
             return "backend:software";

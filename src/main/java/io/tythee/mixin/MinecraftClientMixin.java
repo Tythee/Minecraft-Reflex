@@ -11,7 +11,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 //?}
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-//? if !gte_26_1 {
+//? if !gte_1_15 {
 /*import org.spongepowered.asm.mixin.injection.Redirect;
 *///?}
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -164,6 +164,7 @@ public abstract class MinecraftClientMixin {
     )
     private void onFrameStart(CallbackInfo ci) {
         reflex$syncFrameEnvironment();
+        io.tythee.compat.SuperResolutionBridge.refresh();
         //? if gte_26_3 {
         if (io.tythee.warp.FrameWarpController.INSTANCE.onMainLoopStart(
                 (Minecraft) (Object) this,
@@ -442,21 +443,7 @@ public abstract class MinecraftClientMixin {
             original.call(framerateLimit);
         }
     }
-    //?} elif gte_1_15 {
-    /*@Redirect(
-            method = RENDER_FRAME,
-            at = @At(
-                    value = "INVOKE",
-                    target = "Lcom/mojang/blaze3d/systems/RenderSystem;limitDisplayFPS(I)V",
-                    remap = false
-            )
-    )
-    private void reflex$maybeSkipVanillaFpsLimit(int framerateLimit) {
-        if (!ReflexClient.getScheduler().shouldSkipVanillaFpsLimiter()) {
-            com.mojang.blaze3d.systems.RenderSystem.limitDisplayFPS(framerateLimit);
-        }
-    }
-    *///?} else {
+    //?} elif !gte_1_15 {
     /*@Redirect(
             method = "updateDisplay(Z)V",
             at = @At(

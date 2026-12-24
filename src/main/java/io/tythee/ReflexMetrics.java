@@ -215,6 +215,7 @@ public class ReflexMetrics {
     private boolean hasFreshNativeTelemetry() {
         return lastNativeReport != null
                 && !ModConfig.INSTANCE.isSoftwareBackendForced()
+                && !io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()
                 && (System.nanoTime() - lastNativeReportAtNs) <= NATIVE_TELEMETRY_STALE_NS;
     }
 
@@ -246,6 +247,8 @@ public class ReflexMetrics {
         String base;
         if (!ModConfig.INSTANCE.isReflexEnabled()) {
             base = (nativeLabel != null) ? ("§cDisabled §7(" + nativeLabel + ")") : "§cDisabled";
+        } else if (io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()) {
+            base = "§eYielded (SR)";
         } else if (nativeLabel != null) {
             base = "§b" + nativeLabel;
         } else {
@@ -268,6 +271,8 @@ public class ReflexMetrics {
         String base;
         if (!ModConfig.INSTANCE.isReflexEnabled()) {
             base = (nativeLabel != null) ? ("Disabled / " + nativeLabel) : "Disabled";
+        } else if (io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()) {
+            base = "Yielded (SR)";
         } else if (nativeLabel != null) {
             base = nativeLabel;
         } else {
@@ -604,6 +609,7 @@ public class ReflexMetrics {
     private String buildStatusKey(boolean timeline, boolean nativeFresh) {
         String badge = formatPlainStatusBadge();
         String notice = NativeLatencyBridge.getStatusNoticeForF3();
+        String srNotice = io.tythee.compat.SuperResolutionBridge.getStatusNoticeForF3();
         String warpNotice = io.tythee.warp.FrameWarpState.INSTANCE.getStatusNoticeForF3();
         String vkSwNotice = (!timeline || !nativeFresh) ? VulkanSoftwareBridge.getStatusNoticeForF3() : null;
         String abn = (!timeline || !nativeFresh) ? ReflexClient.getScheduler().getAbnormalStatusForF3() : null;
@@ -611,6 +617,7 @@ public class ReflexMetrics {
         boolean syncVsync = VulkanSoftwareBridge.isFixedVsyncActive()
                 || ReflexClient.getScheduler().isVanillaVsyncEnabled();
         return badge + "|" + (notice != null ? notice : "")
+                + "|" + (srNotice != null ? srNotice : "")
                 + "|" + (warpNotice != null ? warpNotice : "")
                 + "|" + (vkSwNotice != null ? vkSwNotice : "")
                 + "|" + (abn != null ? abn : "")
@@ -795,8 +802,12 @@ public class ReflexMetrics {
         return (ms <= 35.0) ? "§e" : "§c";
     }
 
-    /** 追加 F3 顶部状态提示行（原厂回退说明；软件路径额外展示异常告警与时钟回退提示）。 */
+    /** 追加 F3 顶部状态提示行（原厂回退/兼容让位说明；软件路径额外展示异常告警与时钟回退提示）。 */
     private static void appendStatusNotices(List<String> list, boolean includeSoftwareDiagnostics) {
+        String srNotice = io.tythee.compat.SuperResolutionBridge.getStatusNoticeForF3();
+        if (srNotice != null) {
+            list.add(srNotice);
+        }
         String nativeNotice = NativeLatencyBridge.getStatusNoticeForF3();
         if (nativeNotice != null) {
             list.add(nativeNotice);

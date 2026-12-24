@@ -2,6 +2,7 @@ plugins {
     id("net.neoforged.moddev") version "2.0.150"
     id("neoforge-mutex")
     id("tools-regression")
+    id("compat-mods")
 }
 
 val mcRange: String = (findProperty("mod.mc_range") as String?) ?: sc.current.version
@@ -33,14 +34,15 @@ neoForge {
     }
 
     runs {
+        val compatRunDir = resolveCompatRunDir()
         register("client") {
-            gameDirectory = file("../../run/")
+            gameDirectory = compatRunDir
             systemProperty("neoforge.disableGlValidation", "true")
             client()
         }
 
         register("server") {
-            gameDirectory = file("../../run/")
+            gameDirectory = compatRunDir
             server()
         }
     }
@@ -81,6 +83,9 @@ tasks {
         val clientMixins = buildList {
             add("MinecraftClientMixin")
             add("DebugOverlayMixin")
+            if (sc.current.parsed < "26.1") {
+                add("RenderSystemMixin")
+            }
             if (sc.current.parsed >= "26.2") {
                 if (sc.current.parsed < "26.3") {
                     add("VulkanBackendMixin")

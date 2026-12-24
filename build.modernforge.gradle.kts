@@ -2,6 +2,7 @@ plugins {
     id("net.neoforged.moddev.legacyforge") version "2.0.150"
     id("neoforge-mutex")
     id("tools-regression")
+    id("compat-mods")
 }
 
 val mcRange: String = (findProperty("mod.mc_range") as String?) ?: sc.current.version
@@ -31,7 +32,7 @@ legacyForge {
 
     runs {
         register("client") {
-            gameDirectory = file("../../run/")
+            gameDirectory = resolveCompatRunDir()
             client()
         }
     }
@@ -83,7 +84,7 @@ tasks {
         filesMatching("pack.mcmeta") { expand(mapOf("pack_format" to packFormat)) }
 
         val mixinJava = "JAVA_${requiredJava.majorVersion}"
-        val clientMixins = """["MinecraftClientMixin","DebugOverlayMixin"]"""
+        val clientMixins = """["MinecraftClientMixin","DebugOverlayMixin","RenderSystemMixin"]"""
         inputs.property("mixins_client", clientMixins)
         inputs.property("mixin_java", mixinJava)
         filesMatching("*.mixins.json") {

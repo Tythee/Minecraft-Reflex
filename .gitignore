@@ -29,9 +29,11 @@ bin/
 
 *.DS_Store
 
-# loom
+# loom / compat test mods & isolated run dirs
 
 run/
+run-compat/
+compat-mods/
 
 # java
 

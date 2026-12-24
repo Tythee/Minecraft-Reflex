@@ -64,7 +64,9 @@ public final class FrameWarpController {
     private final IrisDepthBridge.IrisDepthSnapshot irisSnapshot = new IrisDepthBridge.IrisDepthSnapshot();
     private SDL_Event.Buffer sdlPeepBuffer = null;
     private final double[] sdlPeepScratch = new double[2];
+    private final int[] srDepthRegionScratch = new int[4];
     private long lastWaitTimeoutWarnNs = 0L;
+    private boolean loggedSrSwapchainSyncFallback = false;
 
     // 解耦主循环与异步接收器协同状态
     private boolean decoupledAsyncActive = false;
@@ -483,7 +485,9 @@ public final class FrameWarpController {
             return GpuSurface.PresentMode.getSupportedVsyncMode(supported, vanillaVsync);
         }
         ModConfig.FrameWarpMode warpMode = ModConfig.INSTANCE.getFrameWarpMode();
-        if (warpMode == ModConfig.FrameWarpMode.OFF) {
+        if (warpMode == ModConfig.FrameWarpMode.OFF
+                || io.tythee.compat.SuperResolutionBridge.isVulkanPresentationActive()
+                || io.tythee.compat.SuperResolutionBridge.shouldBypassFrameWarp()) {
             return GpuSurface.PresentMode.getSupportedVsyncMode(supported, vanillaVsync);
         }
         boolean multiFrameAsync = ModConfig.INSTANCE.getFrameWarpTargetFps() > 0;
@@ -517,7 +521,9 @@ public final class FrameWarpController {
      * 若不一致则安全暂停接收器并触发 {@code mc.invalidateSurfaceConfiguration()}，让本帧原版流程无缝重建交换链。
      */
     private boolean syncSurfacePresentModeIfNeeded(Minecraft mc, boolean surfaceNeedsReconfig) {
-        if (mc == null || surfaceNeedsReconfig) {
+        if (mc == null || surfaceNeedsReconfig
+                || io.tythee.compat.SuperResolutionBridge.isVulkanPresentationActive()
+                || io.tythee.compat.SuperResolutionBridge.shouldBypassFrameWarp()) {
             return false;
         }
         GpuSurface surf = mc.windowSurface();
@@ -592,10 +598,33 @@ public final class FrameWarpController {
                 endFrameCleanup();
                 VulkanFrameWarpEngine.INSTANCE.releaseResolutionResources();
             }
+            FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+            FrameWarpState.INSTANCE.setSrScaledDepthActive(false);
+            FrameWarpState.INSTANCE.setAsyncSrSwapchainDegraded(false);
+            return false;
+        }
+        if (io.tythee.compat.SuperResolutionBridge.shouldBypassFrameWarp()) {
+            if (decoupledAsyncActive || AsyncWarpReceiver.INSTANCE.isEnabled()) {
+                deactivateAsyncReceiver(true);
+            }
+            FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+            FrameWarpState.INSTANCE.setSrScaledDepthActive(false);
+            FrameWarpState.INSTANCE.setAsyncSrSwapchainDegraded(false);
+            FrameWarpState.INSTANCE.recordBypass("sr-framegen");
             return false;
         }
 
         VulkanSwapchainAccess vkSurf = unwrapVulkanSurface(mc);
+        boolean srTookSwapchain = VulkanFrameWarpEngine.INSTANCE.isAvailable()
+                && (vkSurf == null)
+                && io.tythee.compat.SuperResolutionBridge.isVulkanPresentationActive();
+        FrameWarpState.INSTANCE.setAsyncSrSwapchainDegraded(srTookSwapchain);
+        if (srTookSwapchain && !loggedSrSwapchainSyncFallback) {
+            loggedSrSwapchainSyncFallback = true;
+            ReflexClient.LOGGER.info(
+                    "[Reflex Compat] SuperResolution 已接管 Vulkan 呈现交换链，异步重投影已自动降级为同步帧尾重投影"
+                            + "（未启用 SR 帧生成时，将 SR 呈现后端改为 OpenGL 并重启即可恢复异步重投影）");
+        }
         boolean canAsync = VulkanFrameWarpEngine.INSTANCE.isAvailable()
                 && !AsyncWarpReceiver.INSTANCE.isFaulted()
                 && !surfaceNeedsReconfig
@@ -1005,7 +1034,19 @@ public final class FrameWarpController {
         if (cfgMode == ModConfig.FrameWarpMode.OFF) {
             overscan.abortAndRestoreProjection(state);
             invalidateHistory();
+            FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+            FrameWarpState.INSTANCE.setSrScaledDepthActive(false);
+            FrameWarpState.INSTANCE.setAsyncSrSwapchainDegraded(false);
             FrameWarpState.INSTANCE.recordBypass("off");
+            return;
+        }
+        if (io.tythee.compat.SuperResolutionBridge.shouldBypassFrameWarp()) {
+            overscan.abortAndRestoreProjection(state);
+            invalidateHistory();
+            FrameWarpState.INSTANCE.setOverscanSrPaused(false);
+            FrameWarpState.INSTANCE.setSrScaledDepthActive(false);
+            FrameWarpState.INSTANCE.setAsyncSrSwapchainDegraded(false);
+            FrameWarpState.INSTANCE.recordBypass("sr-framegen");
             return;
         }
         if (!VulkanFrameWarpEngine.INSTANCE.isAvailable()) {
@@ -1256,9 +1297,24 @@ public final class FrameWarpController {
         irisActiveThisFrame = irisOn;
         int captureMode = (irisOn && irisSnapshot.noTranslucentsDepth != null && irisSnapshot.noHandDepth != null) ? 1 : 0;
 
+        int depthRx = 0;
+        int depthRy = 0;
+        int depthRw = mainDepth.getWidth(0);
+        int depthRh = mainDepth.getHeight(0);
+        boolean srScaledDepth = io.tythee.compat.SuperResolutionBridge.resolveActiveDepthRegion(
+                depthRw, depthRh, w, h, srDepthRegionScratch);
+        if (srScaledDepth) {
+            depthRx = srDepthRegionScratch[0];
+            depthRy = srDepthRegionScratch[1];
+            depthRw = srDepthRegionScratch[2];
+            depthRh = srDepthRegionScratch[3];
+        }
+        FrameWarpState.INSTANCE.setSrScaledDepthActive(srScaledDepth);
+
         int slot = asyncRenderFrameActive ? activeWriteSlot : -1;
         if (VulkanFrameWarpEngine.INSTANCE.recordCaptureDepthAndMask(
-                vce, mainDepth, irisSnapshot.noTranslucentsDepth, irisSnapshot.noHandDepth, captureMode, slot)) {
+                vce, mainDepth, irisSnapshot.noTranslucentsDepth, irisSnapshot.noHandDepth,
+                captureMode, slot, depthRx, depthRy, depthRw, depthRh)) {
             depthCaptured = true;
             if (captureMode == 1) {
                 handMaskCaptured = true;

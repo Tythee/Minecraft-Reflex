@@ -60,6 +60,11 @@ public abstract class VulkanBackendQueueMixin {
         if (physDev == null || createInfo == null || pDevice == null) {
             return original.call(physDev, createInfo, allocator, pDevice);
         }
+        if (io.tythee.compat.SuperResolutionBridge.isVulkanPresentationRequestedAtStartup()) {
+            ReflexClient.LOGGER.info(
+                    "[Reflex Compat] 检测到 SuperResolution Vulkan 呈现后端已启用，跳过独立重投影队列预留与主队列优先级调整");
+            return original.call(physDev, createInfo, allocator, pDevice);
+        }
         VkDeviceQueueCreateInfo.Buffer origQcis = createInfo.pQueueCreateInfos();
         int qciCount = createInfo.queueCreateInfoCount();
         if (origQcis == null || qciCount <= 0) {

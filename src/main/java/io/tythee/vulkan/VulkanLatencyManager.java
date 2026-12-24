@@ -54,6 +54,7 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
     private volatile String faultReason = null;
     private volatile boolean dxgiSurfaceActive = false;
     private volatile boolean asyncWarpActive = false;
+    private volatile boolean yieldedToSr = false;
     private volatile boolean configDirty = true;
 
     private volatile long currentFrameId = 0L;
@@ -93,6 +94,7 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
         this.faultReason = null;
         this.dxgiSurfaceActive = false;
         this.asyncWarpActive = false;
+        this.yieldedToSr = false;
         this.configDirty = true;
         this.currentFrameId = 0L;
         this.lastSyncedFpsLimit = 0;
@@ -152,6 +154,7 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
         this.activeDeviceOwner = null;
         this.dxgiSurfaceActive = false;
         this.asyncWarpActive = false;
+        this.yieldedToSr = false;
         this.activeSwapchain = 0L;
         this.activePresentMode = -1;
         this.presentWaitSupported = false;
@@ -320,7 +323,8 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
         boolean presentIdAttachedByBackend = false;
 
         NativeLatencyBackend b = this.backend;
-        if (b != null && !faulted && b.isReady()) {
+        boolean srYield = checkAndTrackSrLatencyYield();
+        if (b != null && !faulted && !srYield && b.isReady()) {
             try {
                 syncModeIfNeeded(b);
                 b.beforeQueuePresent(presentInfo, frameIdSnap, stack);
@@ -406,6 +410,9 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
     }
 
     public void onDxgiPresentStart() {
+        if (checkAndTrackSrLatencyYield()) {
+            return;
+        }
         NativeLatencyBackend b = this.backend;
         if (b == null || faulted || !b.isReady() || b.requiresVulkanSwapchain()) {
             return;
@@ -498,6 +505,9 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
         }
         this.asyncWarpActive = active;
         this.configDirty = true;
+        if (checkAndTrackSrLatencyYield()) {
+            return;
+        }
         NativeLatencyBackend b = this.backend;
         if (b != null && !faulted && b.isReady()) {
             try {
@@ -514,10 +524,23 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
 
     // ==================== NativeLatencyBridge.Hooks 实现 ====================
 
+    private boolean checkAndTrackSrLatencyYield() {
+        boolean yield = io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing();
+        if (this.yieldedToSr != yield) {
+            this.yieldedToSr = yield;
+            if (!yield) {
+                // SuperResolution 退出低延迟/帧生成接管后，标记配置脏位以便下一帧自动恢复原厂状态机
+                this.configDirty = true;
+            }
+        }
+        return yield;
+    }
+
     private boolean shouldDriverPace() {
         return ModConfig.INSTANCE.isReflexEnabled()
                 && !ModConfig.INSTANCE.isSoftwareBackendForced()
-                && !this.asyncWarpActive;
+                && !this.asyncWarpActive
+                && !checkAndTrackSrLatencyYield();
     }
 
     private int resolveNativeFpsLimit() {
@@ -567,7 +590,7 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
 
     @Override
     public boolean isNativeReady() {
-        if (this.asyncWarpActive) {
+        if (this.asyncWarpActive || checkAndTrackSrLatencyYield()) {
             return false;
         }
         NativeLatencyBackend b = this.backend;
@@ -893,7 +916,11 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
     @Override
     public void onSoftwareFrameStart(long frameId) {
         this.currentFrameId = frameId;
-        // 即使处于软件模式，如果原生后端仍附着在 Swapchain 上，也及时同步禁用状态避免驱动侧残留休眠模式
+        // 即使处于软件模式，如果原生后端仍附着在 Swapchain 上，也及时同步禁用状态避免驱动侧残留休眠模式；
+        // 但若已让位给 SuperResolution 低延迟/帧生成，则不向驱动下发 updateSleepMode 以免覆盖 SR 的状态机。
+        if (checkAndTrackSrLatencyYield()) {
+            return;
+        }
         NativeLatencyBackend b = this.backend;
         if (b != null && !faulted && b.isReady() && configDirty) {
             try {
@@ -1070,6 +1097,9 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
 
     @Override
     public String getStatusNoticeForF3() {
+        if (io.tythee.compat.SuperResolutionBridge.shouldYieldLatencyPacing()) {
+            return null;
+        }
         NativeLatencyBackend b = this.backend;
         if (b == null) {
             return null;
@@ -1085,6 +1115,10 @@ public final class VulkanLatencyManager implements NativeLatencyBridge.Hooks, Vu
 
     @Override
     public String getInternalsTag() {
+        String srYield = io.tythee.compat.SuperResolutionBridge.getLatencyYieldReason();
+        if (srYield != null) {
+            return "backend:yielded(" + srYield + ")";
+        }
         if (this.asyncWarpActive) {
             return "backend:async-warp";
         }

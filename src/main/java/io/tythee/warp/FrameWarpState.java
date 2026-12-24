@@ -22,6 +22,9 @@ public final class FrameWarpState {
     private volatile String faultReason = null;
     private volatile boolean overscanOomDegraded = false;
     private volatile String overscanOomDetail = null;
+    private volatile boolean overscanSrPaused = false;
+    private volatile boolean srScaledDepthActive = false;
+    private volatile boolean asyncSrSwapchainDegraded = false;
 
     private volatile float lastDeltaYawDeg = 0.0f;
     private volatile float lastDeltaPitchDeg = 0.0f;
@@ -66,6 +69,9 @@ public final class FrameWarpState {
         this.faultReason = null;
         this.overscanOomDegraded = false;
         this.overscanOomDetail = null;
+        this.overscanSrPaused = false;
+        this.srScaledDepthActive = false;
+        this.asyncSrSwapchainDegraded = false;
     }
 
     public void setOverscanOomDegraded(int worldW, int worldH) {
@@ -80,6 +86,30 @@ public final class FrameWarpState {
 
     public boolean isOverscanOomDegraded() {
         return overscanOomDegraded;
+    }
+
+    public void setOverscanSrPaused(boolean paused) {
+        this.overscanSrPaused = paused;
+    }
+
+    public boolean isOverscanSrPaused() {
+        return overscanSrPaused;
+    }
+
+    public void setSrScaledDepthActive(boolean active) {
+        this.srScaledDepthActive = active;
+    }
+
+    public boolean isSrScaledDepthActive() {
+        return srScaledDepthActive;
+    }
+
+    public void setAsyncSrSwapchainDegraded(boolean degraded) {
+        this.asyncSrSwapchainDegraded = degraded;
+    }
+
+    public boolean isAsyncSrSwapchainDegraded() {
+        return asyncSrSwapchainDegraded;
     }
 
     public void recordBypass(String reason) {
@@ -493,6 +523,14 @@ public final class FrameWarpState {
                     ? ("Overscan auto-disabled (VRAM limit at " + overscanOomDetail + "; lower % to retry)")
                     : "Overscan auto-disabled (VRAM limit; lower % to retry)";
         }
+        if (asyncSrSwapchainDegraded) {
+            return overscanSrPaused
+                    ? "异步重投影已降级为同步，超视场已暂停 §7(SR 接管了交换链，呈现后端改 OpenGL 重启可恢复)"
+                    : "异步重投影已降级为同步 §7(SR 接管了交换链，SR 呈现后端改 OpenGL 重启可恢复)";
+        }
+        if (overscanSrPaused) {
+            return "Overscan auto-paused (SuperResolution active)";
+        }
         return null;
     }
 
@@ -509,7 +547,10 @@ public final class FrameWarpState {
         String handTag = handLayered ? "layer" : (irisDepthActive ? "iris-mask" : "mask");
         String osTag = (overscanXPercent > 0 || overscanYPercent > 0)
                 ? (" os:" + io.tythee.config.ModConfig.formatOverscanPercent(overscanXPercent, overscanYPercent))
-                : (overscanOomDegraded ? " os:oom-off" : "");
+                : (overscanOomDegraded ? " os:oom-off" : (overscanSrPaused ? " os:sr-off" : ""));
+        if (srScaledDepthActive) {
+            osTag = osTag + " srDepth:on";
+        }
         if (asyncReceiverActive) {
             String tgtTag = (targetOutputFps > 0) ? Integer.toString(targetOutputFps) : "1:1";
             String vsTag = (presentModeCode >= 0) ? FrameWarpPacing.presentModeTag(presentModeCode) : "unk";
@@ -534,6 +575,9 @@ public final class FrameWarpState {
                     lastSavedLatencyMs,
                     decoupledTickOnlyCount,
                     asyncPresentedCount);
+        }
+        if (asyncSrSwapchainDegraded) {
+            osTag = osTag + " async:sr-vkpres";
         }
         return String.format(Locale.ROOT,
                 "warp{%s iris:%s hud:%s hist:%s hand:%s%s dYaw:%+.2f dPitch:%+.2f dPos:%.3f wait:%.2fms save:%.2fms n:%d}",
