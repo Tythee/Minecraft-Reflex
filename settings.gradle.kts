@@ -47,6 +47,7 @@ stonecutter {
         match("26.2", "fabric", "neoforge")
         match("26.3", "fabric", "neoforge")
         match("26.4", "fabric", "neoforge")
+        match("26.4.1", "fabric", "neoforge")
         // NeoForge 自 1.20.2 才存在; 1.17.1~1.20.1 的现代 Forge 走 ModDevGradle legacyforge (build.modernforge.gradle.kts)
         match("1.20.6", "fabric", "neoforge")
         match("1.20.1", "fabric")

@@ -214,16 +214,30 @@ jobs:
             loader_name: "Fabric"
             target: "26.4"
             jar_range: "26.4"
-            display_version: "26.4+"
+            display_version: "26.4"
             game_versions: |
               26.4
           - loader: "neoforge"
             loader_name: "NeoForge"
             target: "26.4"
             jar_range: "26.4"
-            display_version: "26.4+"
+            display_version: "26.4"
             game_versions: |
               26.4
+          - loader: "fabric"
+            loader_name: "Fabric"
+            target: "26.4.1"
+            jar_range: "26.4.1"
+            display_version: "26.4.1+"
+            game_versions: |
+              26.4.1
+          - loader: "neoforge"
+            loader_name: "NeoForge"
+            target: "26.4.1"
+            jar_range: "26.4.1"
+            display_version: "26.4.1+"
+            game_versions: |
+              26.4.1
           # ==== 向下补齐的兼容组: 一个兼容组只出一个代表版本 ====
           # 1.21.2 起 Window#updateDisplay 收 TracyFrameCapture 形参, 故 1.21~1.21.1 与 1.21.2~1.21.4 分属两组
           - loader: "fabric"

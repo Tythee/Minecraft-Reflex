@@ -28,7 +28,50 @@ public final class FrameWarpPacing {
     /** 既无 Tick 计时器又无消费者节拍时的兜底切片（1 个标准 20Hz Tick = 50ms）。 */
     public static final long FALLBACK_DECOUPLED_SLICE_NS = 50_000_000L;
 
+    /** 空洞时域淡入窗口下限（10ms）：高世界帧率（>=60fps）下 2~3 拍快速收敛。 */
+    public static final long HOLE_FADE_MIN_DURATION_NS = 10_000_000L;
+    /** 空洞时域淡入窗口上限（40ms）：10fps 等低世界帧率下约 8~10 拍丝滑过渡，显著消除 10Hz 替换闪烁。 */
+    public static final long HOLE_FADE_MAX_DURATION_NS = 40_000_000L;
+    /** 未知世界帧间隔时的默认淡入窗口（18ms）。 */
+    public static final long HOLE_FADE_DEFAULT_DURATION_NS = 18_000_000L;
+    /** 相邻呈现间隔超过此阈值（120ms）视为卡顿/切屏，直接跳过旧历史淡入防止拖影。 */
+    public static final long HOLE_FADE_MAX_GAP_NS = 120_000_000L;
+
     private FrameWarpPacing() {
+    }
+
+    /**
+     * 计算新世界帧覆盖旧脱遮挡空洞时的自适应时域淡入总时长（纯 Java 8，可无头单测）：
+     * 取 {@code worldFrameIntervalNs * 0.35} 并钳制到 {@code [10ms, 40ms]}，
+     * 使 10fps 世界帧在 240Hz 下以 ~35ms（约 8~9 拍）平滑消融闪烁，60fps 下 10ms（2~3 拍）利落收敛。
+     */
+    public static long computeHoleFadeDurationNs(long worldFrameIntervalNs, long presentDtNs) {
+        if (worldFrameIntervalNs <= 0L) {
+            return HOLE_FADE_DEFAULT_DURATION_NS;
+        }
+        long scaled = Math.round((double) worldFrameIntervalNs * 0.35);
+        long clamped = Math.max(HOLE_FADE_MIN_DURATION_NS, Math.min(HOLE_FADE_MAX_DURATION_NS, scaled));
+        if (presentDtNs > 0L && presentDtNs < HOLE_FADE_MAX_GAP_NS) {
+            // 至少覆盖 ~2 拍呈现，避免单拍硬切
+            clamped = Math.max(clamped, Math.min(HOLE_FADE_MAX_DURATION_NS, presentDtNs * 2L));
+        }
+        return clamped;
+    }
+
+    /**
+     * 计算本拍空洞淡入衰减步长 {@code fadeStep ∈ [0.06, 1.0]}：
+     * 卡顿/间隔非法时返回 {@code 1.0}（本拍立即直出新帧不留残影）。
+     */
+    public static float computeHoleFadeStep(long presentDtNs, long worldFrameIntervalNs) {
+        if (presentDtNs <= 0L || presentDtNs >= HOLE_FADE_MAX_GAP_NS) {
+            return 1.0f;
+        }
+        long durationNs = computeHoleFadeDurationNs(worldFrameIntervalNs, presentDtNs);
+        double step = (double) presentDtNs / (double) Math.max(1L, durationNs);
+        if (!Double.isFinite(step) || step >= 1.0) {
+            return 1.0f;
+        }
+        return (float) Math.max(0.06, step);
     }
 
     /**

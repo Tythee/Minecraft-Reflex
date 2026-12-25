@@ -419,7 +419,8 @@ public final class FrameWarpController {
         if (mc.options.smoothCamera || !mc.options.getCameraType().isFirstPerson()) {
             return false;
         }
-        if (mc.getWindow() == null || mc.getWindow().isIconified()) {
+        if (mc.getWindow() == null || mc.getWindow().isIconified()
+                || mc.getWindow().getWidth() <= 0 || mc.getWindow().getHeight() <= 0) {
             return false;
         }
         Camera cam = mc.gameRenderer != null ? mc.gameRenderer.mainCamera() : null;
@@ -648,7 +649,7 @@ public final class FrameWarpController {
                 && isGameplayEligibleForAsync(mc);
 
         if (!canAsync) {
-            if (decoupledAsyncActive || AsyncWarpReceiver.INSTANCE.isEnabled()) {
+            if (decoupledAsyncActive || AsyncWarpReceiver.INSTANCE.isEnabledOrInCycle()) {
                 deactivateAsyncReceiver(surfaceNeedsReconfig || vkSurf == null || vkSurf.reflex$isOutOfDateOrSuboptimal());
             }
             return false;
@@ -980,8 +981,10 @@ public final class FrameWarpController {
      */
     public void onDecoupledTickOnlyIteration(Minecraft mc) {
         skipRenderThisIteration = false;
-        if (!isGameplayEligibleForAsync(mc)) {
-            deactivateAsyncReceiver(false);
+        VulkanSwapchainAccess vkSurf = unwrapVulkanSurface(mc);
+        boolean badSurface = (vkSurf == null || vkSurf.reflex$isOutOfDateOrSuboptimal());
+        if (badSurface || !isGameplayEligibleForAsync(mc)) {
+            deactivateAsyncReceiver(badSurface);
             return;
         }
         try {
@@ -1113,9 +1116,15 @@ public final class FrameWarpController {
             return;
         }
 
-        // 核对超视场布局与当前窗口尺寸是否一致；若期间发生缩放则安全退回无超视场并恢复名义投影
+        // 核对窗口是否已最小化或退化为零尺寸，以及超视场布局与当前窗口尺寸是否一致
         int curWinW = mc.getWindow().getWidth();
         int curWinH = mc.getWindow().getHeight();
+        if (mc.getWindow().isIconified() || curWinW <= 0 || curWinH <= 0) {
+            overscan.abortAndRestoreProjection(state);
+            invalidateHistory();
+            FrameWarpState.INSTANCE.recordBypass("iconified");
+            return;
+        }
         if (overscan.isPlanned() && (curWinW != overscan.getDisplayW() || curWinH != overscan.getDisplayH())) {
             overscan.abortAndRestoreProjection(state);
         }
@@ -1701,12 +1710,16 @@ public final class FrameWarpController {
             VulkanSwapchainAccess vkSurf = unwrapVulkanSurface(mc);
             VulkanCommandEncoder vce = currentVulkanEncoder();
             long sem = (vce instanceof VulkanSplitSubmitAccess s) ? s.reflex$getSubmitSemaphore() : 0L;
-            if (vkSurf != null && sem != 0L && !vkSurf.reflex$isOutOfDateOrSuboptimal()) {
+            if (vkSurf != null && sem != 0L
+                    && !vkSurf.reflex$isOutOfDateOrSuboptimal()
+                    && isGameplayEligibleForAsync(mc)) {
                 if (!AsyncWarpReceiver.INSTANCE.isEnabled()) {
                     AsyncWarpReceiver.INSTANCE.resume(vkSurf, sem);
                 } else {
                     AsyncWarpReceiver.INSTANCE.notifyWorkAvailable();
                 }
+            } else if (decoupledAsyncActive || AsyncWarpReceiver.INSTANCE.isEnabledOrInCycle()) {
+                deactivateAsyncReceiver(vkSurf == null || vkSurf.reflex$isOutOfDateOrSuboptimal());
             }
         }
     }

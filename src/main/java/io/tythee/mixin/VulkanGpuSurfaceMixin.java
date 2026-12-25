@@ -7,6 +7,7 @@ import com.mojang.renderpearl.backend.vulkan.VulkanGpuSurface;
 /*import com.mojang.blaze3d.vulkan.VulkanGpuSurface;
 *///?}
 //? if gte_26_3 {
+import com.mojang.renderpearl.api.device.SurfaceException;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import io.tythee.ReflexClient;
 import io.tythee.warp.AsyncWarpReceiver;
@@ -14,6 +15,7 @@ import io.tythee.warp.VulkanDedicatedQueueRegistry;
 import io.tythee.warp.VulkanQueueLock;
 import io.tythee.warp.VulkanSwapchainAccess;
 import it.unimi.dsi.fastutil.longs.LongList;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 //?}
 import io.tythee.vulkan.VulkanLatencyManager;
 import org.lwjgl.system.MemoryStack;
@@ -80,6 +82,13 @@ public abstract class VulkanGpuSurfaceMixin implements VulkanSwapchainAccess {
     @Shadow
     private boolean swapchainOutOfDate;
 
+    @Shadow
+    private SurfaceException eatenException;
+
+    @org.spongepowered.asm.mixin.Unique
+    private final VulkanSwapchainAccess.AsyncInvalidation reflex$asyncInvalidation =
+            new VulkanSwapchainAccess.AsyncInvalidation();
+
     @org.spongepowered.asm.mixin.Unique
     private volatile int reflex$presentMode = -1;
 
@@ -123,7 +132,11 @@ public abstract class VulkanGpuSurfaceMixin implements VulkanSwapchainAccess {
 
     @Override
     public boolean reflex$isOutOfDateOrSuboptimal() {
-        return this.swapchainOutOfDate || this.swapchainSuboptimal || this.swapchain == 0L;
+        return this.swapchainOutOfDate
+                || this.swapchainSuboptimal
+                || this.eatenException != null
+                || this.swapchain == 0L
+                || this.reflex$asyncInvalidation.isSuboptimalOrOutOfDate();
     }
 
     @Override
@@ -149,13 +162,17 @@ public abstract class VulkanGpuSurfaceMixin implements VulkanSwapchainAccess {
 
     @Override
     public void reflex$markSuboptimal() {
-        this.swapchainSuboptimal = true;
+        this.reflex$asyncInvalidation.markSuboptimal();
     }
 
     @Override
     public void reflex$markOutOfDate() {
-        this.swapchainSuboptimal = true;
-        this.swapchainOutOfDate = true;
+        this.reflex$asyncInvalidation.markOutOfDate(null);
+    }
+
+    @Override
+    public void reflex$markOutOfDate(String reason) {
+        this.reflex$asyncInvalidation.markOutOfDate(reason);
     }
 //?} else {
 /*@Mixin(VulkanGpuSurface.class)
@@ -168,6 +185,8 @@ public abstract class VulkanGpuSurfaceMixin {
     private void reflex$beforeDestroySwapchain(CallbackInfo ci) {
         //? if gte_26_3 {
         AsyncWarpReceiver.INSTANCE.pauseAndDrain();
+        this.reflex$asyncInvalidation.clear();
+        this.eatenException = null;
         //?}
         if (this.swapchain != 0L) {
             VulkanLatencyManager.INSTANCE.onSwapchainDestroyed(this.swapchain);
@@ -178,7 +197,16 @@ public abstract class VulkanGpuSurfaceMixin {
     @Inject(method = "close", at = @At("HEAD"))
     private void reflex$beforeSurfaceClose(CallbackInfo ci) {
         AsyncWarpReceiver.INSTANCE.pauseAndDrain();
+        this.reflex$asyncInvalidation.clear();
+        this.eatenException = null;
         AsyncWarpReceiver.INSTANCE.unbindSurface((VulkanSwapchainAccess) this);
+    }
+
+    @Inject(method = "isSuboptimal", at = @At("RETURN"), cancellable = true)
+    private void reflex$afterIsSuboptimal(CallbackInfoReturnable<Boolean> cir) {
+        if (!Boolean.TRUE.equals(cir.getReturnValue()) && this.reflex$asyncInvalidation.isSuboptimalOrOutOfDate()) {
+            cir.setReturnValue(true);
+        }
     }
 
     @Inject(method = "acquireNextTexture", at = @At("HEAD"))
@@ -187,10 +215,32 @@ public abstract class VulkanGpuSurfaceMixin {
         if (AsyncWarpReceiver.INSTANCE.isEnabledOrInCycle()) {
             AsyncWarpReceiver.INSTANCE.pauseAndDrain();
         }
+        // 将异步线程观测到的交换链失效安全同步到 RenderPearl 主线程状态：
+        // 必须同时填充 eatenException，使 VulkanGpuSurface#acquireNextTexture 抛出可被 Minecraft#renderFrame
+        // 捕获并置位 surfaceIsInvalid 的 SurfaceException，避免窗口最小化跳过 configure() 时抛出致命 IllegalStateException。
+        String asyncOutOfDateReason = this.reflex$asyncInvalidation.consumeOutOfDateForMainAcquire();
+        if (asyncOutOfDateReason != null) {
+            this.swapchainSuboptimal = true;
+            this.swapchainOutOfDate = true;
+            if (this.eatenException == null) {
+                this.eatenException = new SurfaceException(asyncOutOfDateReason);
+            }
+        } else if (this.reflex$asyncInvalidation.consumeSuboptimalForMainAcquire()) {
+            this.swapchainSuboptimal = true;
+        }
+        // 兜底防线：若 swapchainOutOfDate 已置位或 swapchain 已销毁但 eatenException 为空，
+        // 同样补齐可恢复的 SurfaceException，防止最小化/切屏竞态触发未捕获的 IllegalStateException 崩溃。
+        if ((this.swapchainOutOfDate || this.swapchain == 0L) && this.eatenException == null) {
+            this.swapchainSuboptimal = true;
+            this.swapchainOutOfDate = true;
+            this.eatenException = new SurfaceException("Swapchain out of date or destroyed");
+        }
     }
 
     @Inject(method = "configure", at = @At("RETURN"))
     private void reflex$afterConfigure(CallbackInfo ci) {
+        this.reflex$asyncInvalidation.clear();
+        this.eatenException = null;
         AsyncWarpReceiver.INSTANCE.onSwapchainConfigured((VulkanSwapchainAccess) this);
     }
     //?}

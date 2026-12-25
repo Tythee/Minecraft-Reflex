@@ -17,6 +17,7 @@ import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.util.vma.Vma;
 import org.lwjgl.util.vma.VmaAllocationCreateInfo;
 import org.lwjgl.util.vma.VmaAllocationInfo;
+import org.lwjgl.vulkan.KHRSurface;
 import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.NVComputeOccupancyPriority;
@@ -76,6 +77,7 @@ public final class AsyncWarpReceiver {
     public static final AsyncWarpReceiver INSTANCE = new AsyncWarpReceiver();
 
     private static final int MAX_SWAPCHAIN_IMAGES = 12;
+    private static final int VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT = -1000255000;
     private static final int UBO_USED_BYTES = WarpComputeRecorder.UBO_USED_BYTES;
     private static final long ACQUIRE_TIMEOUT_NS = 16_000_000L; // 16ms 短超时，确保 pauseAndDrain 快速响应
     private static final long FENCE_TIMEOUT_NS = 500_000_000L;
@@ -93,6 +95,7 @@ public final class AsyncWarpReceiver {
     private volatile boolean inActiveCycle = false;
     private volatile boolean faulted = false;
     private volatile boolean swapchainNeedsReconfig = false;
+    private volatile boolean rxSemaphoresDirty = false;
     private volatile long watcherTargetSubmitIndex = 0L;
     /** F2 截图在图形队列读取 warpOutStorageImage 时设置的栅栏序号，完工前异步接收器绝不覆写 warpOut。 */
     private volatile long minSubmitIndexBeforeNextWrite = 0L;
@@ -137,9 +140,25 @@ public final class AsyncWarpReceiver {
     private final Matrix4f invNewVP = new Matrix4f();
     private final Vector3f deltaPosOldMinusNew = new Vector3f();
     private final Vector3f histDeltaPosOldMinusNew = new Vector3f();
+    private final Matrix4f prevNewVP = new Matrix4f();
+    private final Vector3f prevDeltaPosOldMinusNew = new Vector3f();
     private final double[] liveEvalPosScratch = new double[3];
     /** 接收器线程独占的 6DoF 无死区自适应 Tick 轨迹平滑播放头（零锁、零每帧分配）。 */
     private final TickTrajectoryBuffer.Playhead tickPlayhead = new TickTrajectoryBuffer.Playhead();
+
+    // 空洞时域淡入双槽乒乓状态（仅异步接收器线程读写，分辨率/世界/纪元切换或暂停时清零）
+    private int temporalWriteSlot = 0;
+    private boolean temporalHistoryValid = false;
+    private boolean prevTemporalUse6DoF = false;
+    private double prevTemporalCamX = 0.0;
+    private double prevTemporalCamY = 0.0;
+    private double prevTemporalCamZ = 0.0;
+    private long prevTemporalContinuityEpoch = 0L;
+    private int prevTemporalDstW = 0;
+    private int prevTemporalDstH = 0;
+    private long lastSeenWorldFrameSeq = 0L;
+    private long lastSeenWorldFrameNs = 0L;
+    private long smoothedWorldFrameIntervalNs = 0L;
 
     // 消费端呈现去重（直接比对上次实际呈现的帧序号与完整相机位姿）、目标帧率相位锁步与统一离散截止点节拍器
     private final FrameWarpPacing.AdaptivePacer pacer = new FrameWarpPacing.AdaptivePacer();
@@ -300,6 +319,13 @@ public final class AsyncWarpReceiver {
         this.publishedNextWarpStartNs = 0L;
         this.pacer.resetSession();
         this.poseAlignMonitor.resetWindow();
+        this.temporalHistoryValid = false;
+        this.prevTemporalUse6DoF = false;
+        this.prevTemporalDstW = 0;
+        this.prevTemporalDstH = 0;
+        this.lastSeenWorldFrameSeq = 0L;
+        this.lastSeenWorldFrameNs = 0L;
+        this.smoothedWorldFrameIntervalNs = 0L;
     }
 
     public void onSwapchainConfigured(VulkanSwapchainAccess surface) {
@@ -324,11 +350,14 @@ public final class AsyncWarpReceiver {
 
     /** 启用异步接收器（主线程调用）。 */
     public void resume(VulkanSwapchainAccess surface, long submitSemaphore) {
-        if (faulted || surface == null || submitSemaphore == 0L) {
+        if (faulted || surface == null || submitSemaphore == 0L || surface.reflex$isOutOfDateOrSuboptimal()) {
             return;
         }
         boolean transitionedFromPaused;
         synchronized (stateLock) {
+            if (surface.reflex$isOutOfDateOrSuboptimal()) {
+                return;
+            }
             transitionedFromPaused = !this.enabled;
             this.boundSurface = surface;
             this.boundSubmitSemaphore = submitSemaphore;
@@ -434,6 +463,7 @@ public final class AsyncWarpReceiver {
             this.boundSubmitSemaphore = 0L;
             this.faulted = false;
             this.swapchainNeedsReconfig = false;
+            this.rxSemaphoresDirty = false;
             this.minSubmitIndexBeforeNextWrite = 0L;
             resetPacingStateLocked();
         }
@@ -542,7 +572,7 @@ public final class AsyncWarpReceiver {
                 nextParkNanos = IDLE_PARK_FALLBACK_NS;
                 nextParkIsPacing = false;
                 boolean presented = runOneCycle();
-                if (!presented && running && !pauseRequested) {
+                if (!presented && running && !pauseRequested && !swapchainNeedsReconfig) {
                     long parkNs = nextParkNanos;
                     boolean pacingPark = nextParkIsPacing;
                     if (parkNs > 50_000L) {
@@ -881,9 +911,10 @@ public final class AsyncWarpReceiver {
                 if (acqRes == VK10.VK_TIMEOUT || acqRes == VK10.VK_NOT_READY) {
                     return false;
                 }
-                if (acqRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
-                    surface.reflex$markOutOfDate();
+                if (isRecoverableSwapchainError(acqRes)) {
+                    surface.reflex$markOutOfDate("Failed to acquire image asynchronously (VkResult=" + acqRes + ")");
                     swapchainNeedsReconfig = true;
+                    rxSemaphoresDirty = true;
                     return false;
                 }
                 if (acqRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
@@ -982,6 +1013,50 @@ public final class AsyncWarpReceiver {
                         histDeltaPosOldMinusNew);
             }
 
+            // 空洞时域淡入状态：仅在同分辨率、同连续性纪元且存在有效上一拍时激活，
+            // 并用 worldFrameChanged 严格门控“仅在新世界帧替换旧空洞时启动线性淡入”，彻底避免同帧内回扫物体残影。
+            boolean worldFrameChanged = (cur.frameSeq != lastSeenWorldFrameSeq);
+            if (worldFrameChanged) {
+                if (lastSeenWorldFrameNs > 0L) {
+                    long worldDt = warpStartNs - lastSeenWorldFrameNs;
+                    if (worldDt >= 2_000_000L && worldDt <= 250_000_000L) {
+                        smoothedWorldFrameIntervalNs = (smoothedWorldFrameIntervalNs <= 0L)
+                                ? worldDt
+                                : Math.round(smoothedWorldFrameIntervalNs * 0.7 + worldDt * 0.3);
+                    }
+                }
+                lastSeenWorldFrameSeq = cur.frameSeq;
+                lastSeenWorldFrameNs = warpStartNs;
+            }
+            long curCamEpoch = (poseValidForCur && livePose != null) ? livePose.continuityEpoch : cur.continuityEpoch;
+            double curCamX = poseValidForCur ? liveX : cur.camPosX;
+            double curCamY = poseValidForCur ? liveY : cur.camPosY;
+            double curCamZ = poseValidForCur ? liveZ : cur.camPosZ;
+            long presentDtNs = (lastPresentNs > 0L) ? Math.max(0L, warpStartNs - lastPresentNs) : 0L;
+            float holeFadeStep = FrameWarpPacing.computeHoleFadeStep(presentDtNs, smoothedWorldFrameIntervalNs);
+            boolean temporalFadeActive = temporalHistoryValid
+                    && prevTemporalDstW == cur.dstWidth
+                    && prevTemporalDstH == cur.dstHeight
+                    && prevTemporalContinuityEpoch == curCamEpoch
+                    && holeFadeStep < 0.999f;
+            boolean prevUse6DoFForFade = false;
+            prevDeltaPosOldMinusNew.zero();
+            if (temporalFadeActive) {
+                if (cur.mode6DoF && prevTemporalUse6DoF) {
+                    double dx = prevTemporalCamX - curCamX;
+                    double dy = prevTemporalCamY - curCamY;
+                    double dz = prevTemporalCamZ - curCamZ;
+                    if (Double.isFinite(dx) && Double.isFinite(dy) && Double.isFinite(dz)) {
+                        prevDeltaPosOldMinusNew.set((float) dx, (float) dy, (float) dz);
+                        prevUse6DoFForFade = true;
+                    }
+                }
+            } else {
+                prevNewVP.set(newVP);
+            }
+            int currTempSlot = temporalWriteSlot & 1;
+            int prevTempSlot = 1 - currTempSlot;
+
             // 独立硬件异步计算队列无 Graphics 引擎（不能调 vkCmdBlitImage）：
             // 由 Composite Compute 直接完成 Y-Flip + BGRA 通道对齐，再以零开销 vkCmdCopyImage 拷入交换链。
             boolean useComputeCopyPath = this.usingAsyncComputeQueue;
@@ -995,7 +1070,10 @@ public final class AsyncWarpReceiver {
                     useHistory,
                     useHistory && hist != null && hist.hasHandMask,
                     useComputeCopyPath,
-                    swizzleBgra);
+                    swizzleBgra,
+                    temporalFadeActive,
+                    prevUse6DoFForFade,
+                    worldFrameChanged);
 
             // 写入接收器独占 UBO（与同步回退路径共用同一 std140 编码器）
             WarpComputeRecorder.writeWarpParamsUbo(
@@ -1004,7 +1082,10 @@ public final class AsyncWarpReceiver {
                     cur.invOldVP, newVP, invNewVP, cur.oldVP,
                     useHistory && hist != null ? hist.invOldVP : cur.invOldVP,
                     useHistory && hist != null ? hist.oldVP : cur.oldVP,
-                    deltaPosOldMinusNew, histDeltaPosOldMinusNew);
+                    deltaPosOldMinusNew, histDeltaPosOldMinusNew,
+                    temporalFadeActive ? prevNewVP : newVP,
+                    prevDeltaPosOldMinusNew,
+                    holeFadeStep);
             Vma.vmaFlushAllocation(rxVma, rxUboAlloc, 0L, UBO_USED_BYTES);
 
             int curIdx = cur.index;
@@ -1021,12 +1102,23 @@ public final class AsyncWarpReceiver {
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 long hudView = cur.hasHud ? engine.getSnapHudView(curIdx) : engine.getSnapColorView(curIdx);
                 WarpComputeRecorder.updateWarpDescriptorSet(
-                        dev.vkDevice(), stack, rxDescriptorSet, rxUboBuffer, 0L, engine, curIdx, histIdx, hudView);
+                        dev.vkDevice(), stack, rxDescriptorSet, rxUboBuffer, 0L, engine,
+                        curIdx, histIdx, hudView, prevTempSlot, currTempSlot);
 
                 VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack)
                         .sType$Default()
                         .flags(VK10.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
                 checkVk(VK10.vkBeginCommandBuffer(rxCommandBuffer, beginInfo), "vkBeginCommandBuffer(rx)");
+
+                if (temporalFadeActive) {
+                    recordComputeBarrier(
+                            rxCommandBuffer, stack,
+                            KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                            KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                            KHRSynchronization2.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                            KHRSynchronization2.VK_ACCESS_2_SHADER_READ_BIT_KHR
+                                    | KHRSynchronization2.VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+                }
 
                 boolean recordTimestamps = (rxTimestampPool != VK10.VK_NULL_HANDLE && rxTimestampPeriodNs > 0.0);
                 if (recordTimestamps) {
@@ -1269,9 +1361,11 @@ public final class AsyncWarpReceiver {
                                 presRes, presentInfo, savedNativePNext);
                     }
                 }
-                if (presRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
-                    surface.reflex$markOutOfDate();
+                if (isRecoverableSwapchainError(presRes)) {
+                    surface.reflex$markOutOfDate("Failed to present image asynchronously (VkResult=" + presRes + ")");
                     swapchainNeedsReconfig = true;
+                    rxSemaphoresDirty = true;
+                    return false;
                 } else if (presRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
                     surface.reflex$markSuboptimal();
                     swapchainNeedsReconfig = true;
@@ -1351,6 +1445,18 @@ public final class AsyncWarpReceiver {
 
             lastPresentedFrameSeq = cur.frameSeq;
             lastPresentedPose = poseValidForCur ? livePose : null;
+
+            // 提交成功后推进双槽时域乒乓：记录本拍实际呈现的相机视角与位置供下一拍空洞线性淡入使用
+            prevNewVP.set(newVP);
+            prevTemporalCamX = curCamX;
+            prevTemporalCamY = curCamY;
+            prevTemporalCamZ = curCamZ;
+            prevTemporalContinuityEpoch = curCamEpoch;
+            prevTemporalUse6DoF = cur.mode6DoF;
+            prevTemporalDstW = cur.dstWidth;
+            prevTemporalDstH = cur.dstHeight;
+            temporalHistoryValid = true;
+            temporalWriteSlot = 1 - currTempSlot;
 
             double rxHz = (smoothedPresentIntervalNs > 100_000.0)
                     ? (1_000_000_000.0 / smoothedPresentIntervalNs) : 0.0;
@@ -1609,6 +1715,9 @@ public final class AsyncWarpReceiver {
         int desiredFamily = canUseAsyncCompute ? qInfo.warpFamilyIndex : gfxFamily;
 
         if (rxVkDevice == vkDev && rxCommandPool != VK10.VK_NULL_HANDLE && rxQueueFamilyIndex == desiredFamily) {
+            if (rxSemaphoresDirty) {
+                recreateReceiverSemaphores(vkDev);
+            }
             return;
         }
         destroyReceiverVulkanResources();
@@ -1733,9 +1842,9 @@ public final class AsyncWarpReceiver {
 
             VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(4, stack);
             poolSizes.get(0).type(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(1);
-            poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(7);
+            poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(8);
             poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(3);
-            poolSizes.get(3).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(3);
+            poolSizes.get(3).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(6);
 
             VkDescriptorPoolCreateInfo dpCi = VkDescriptorPoolCreateInfo.calloc(stack)
                     .sType$Default()
@@ -1755,7 +1864,7 @@ public final class AsyncWarpReceiver {
 
             VkBufferCreateInfo uboCi = VkBufferCreateInfo.calloc(stack)
                     .sType$Default()
-                    .size(512L)
+                    .size(WarpComputeRecorder.UBO_STRIDE_BYTES)
                     .usage(VK10.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
                     .sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE);
             VmaAllocationCreateInfo uboAllocCi = VmaAllocationCreateInfo.calloc(stack)
@@ -1841,6 +1950,46 @@ public final class AsyncWarpReceiver {
         this.usingAsyncComputeQueue = false;
         this.useNvComputeOccupancyPriority = false;
         this.rxQueueFamilyIndex = -1;
+        this.rxSemaphoresDirty = false;
+    }
+
+    /**
+     * 当 {@code vkQueuePresentKHR} 返回 {@code VK_ERROR_OUT_OF_DATE_KHR} 等可恢复错误时，
+     * 规范不保证呈递引擎已消费对应二值信号量；在下次复用前安全等待围栏并重建接收器信号量，
+     * 避免二次提交到未重置信号量引发驱动验证错误或卡死。
+     */
+    private void recreateReceiverSemaphores(VkDevice vkDev) {
+        if (vkDev == null) {
+            return;
+        }
+        waitRxFenceQuietly();
+        if (rxAcquireSemaphore != VK10.VK_NULL_HANDLE) {
+            try { VK10.vkDestroySemaphore(vkDev, rxAcquireSemaphore, null); } catch (Throwable ignored) {}
+            rxAcquireSemaphore = VK10.VK_NULL_HANDLE;
+        }
+        for (int i = 0; i < MAX_SWAPCHAIN_IMAGES; i++) {
+            if (rxPresentSemaphores[i] != VK10.VK_NULL_HANDLE) {
+                try { VK10.vkDestroySemaphore(vkDev, rxPresentSemaphores[i], null); } catch (Throwable ignored) {}
+                rxPresentSemaphores[i] = VK10.VK_NULL_HANDLE;
+            }
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkSemaphoreCreateInfo semCi = VkSemaphoreCreateInfo.calloc(stack).sType$Default();
+            LongBuffer pSem = stack.mallocLong(1);
+            checkVk(VK10.vkCreateSemaphore(vkDev, semCi, null, pSem), "vkCreateSemaphore(rxAcq:recreate)");
+            rxAcquireSemaphore = pSem.get(0);
+            for (int i = 0; i < MAX_SWAPCHAIN_IMAGES; i++) {
+                checkVk(VK10.vkCreateSemaphore(vkDev, semCi, null, pSem), "vkCreateSemaphore(rxPres:recreate)");
+                rxPresentSemaphores[i] = pSem.get(0);
+            }
+        }
+        this.rxSemaphoresDirty = false;
+    }
+
+    static boolean isRecoverableSwapchainError(int vkResult) {
+        return vkResult == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR
+                || vkResult == KHRSurface.VK_ERROR_SURFACE_LOST_KHR
+                || vkResult == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT;
     }
 
     private void tripFault(String reason, Throwable t) {

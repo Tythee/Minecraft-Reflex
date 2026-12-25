@@ -22,17 +22,17 @@ import java.nio.LongBuffer;
  * <p>作为 {@link VulkanFrameWarpEngine}（同步回退 / 中心裁切）与 {@link AsyncWarpReceiver}（独立异步接收线程）
  * 的唯一公共契约，集中维护：
  * <ul>
- *   <li>448 字节 std140 {@code WarpParams} 布局与标志位编码；</li>
- *   <li>15 槽位 Warp DescriptorSet 绑定；</li>
- *   <li>Splat → Init → Depth-Aware Push-Pull 金字塔 → Composite 完整计算 Pass 录制。</li>
+ *   <li>528 字节 std140 {@code WarpParams} 布局与标志位编码（含空洞时域淡入所需的上一拍视角矩阵与世界帧切换门控）；</li>
+ *   <li>18 槽位 Warp DescriptorSet 绑定（含半分辨率 JFA 双乒乓种子 {@code uJfaSeedA/B}、障碍深度 {@code uJfaBarrier}、洁净世界色 {@code uCleanWorld} 与双槽空洞时域淡入缓冲 {@code uPrevTemporal / uCurrTemporal}）；</li>
+ *   <li>Splat → Init → 6/8 轮半分辨率深度优先 JFA → Composite（去重深度隔离 2×2 种子查表 + 空洞时域淡入）完整计算 Pass 录制。</li>
  * </ul>
  * </p>
  */
 final class WarpComputeRecorder {
     static final int WORKGROUP_SIZE = 16;
-    /** std140 WarpParams 总长 448 字节（6×mat4 + 4×vec4/ivec4），按 512 字节步进满足所有 GPU 的 minUniformBufferOffsetAlignment (<=256)。 */
-    static final int UBO_STRIDE_BYTES = 512;
-    static final int UBO_USED_BYTES = 448;
+    /** std140 WarpParams 总长 528 字节（7×mat4 + 5×vec4/ivec4），按 768 字节步进满足所有 GPU 的 minUniformBufferOffsetAlignment (<=256)。 */
+    static final int UBO_STRIDE_BYTES = 768;
+    static final int UBO_USED_BYTES = 528;
 
     static final int FLAG_USE_6DOF = 1;
     static final int FLAG_HAS_HUD = 2;
@@ -42,6 +42,10 @@ final class WarpComputeRecorder {
     static final int FLAG_HAS_HIST_HAND_MASK = 32;
     static final int FLAG_FLIP_Y = 64;
     static final int FLAG_SWIZZLE_BGRA = 128;
+    static final int FLAG_TEMPORAL_FADE_ACTIVE = 256;
+    static final int FLAG_PREV_USE_6DOF = 512;
+    /** 本拍刚切换到新的世界帧：仅此时允许处于活动空洞态的像素启动淡入，彻底杜绝同帧内物体回扫产生残影。 */
+    static final int FLAG_WORLD_FRAME_CHANGED = 1024;
 
     @FunctionalInterface
     interface BarrierEmitter {
@@ -71,7 +75,8 @@ final class WarpComputeRecorder {
             boolean hasHandMask,
             boolean hasHistory,
             boolean hasHistHandMask) {
-        return packFlags(use6DoF, hasHud, isIdentity, hasHandMask, hasHistory, hasHistHandMask, false, false);
+        return packFlags(use6DoF, hasHud, isIdentity, hasHandMask, hasHistory, hasHistHandMask,
+                false, false, false, false, false);
     }
 
     static int packFlags(
@@ -83,6 +88,22 @@ final class WarpComputeRecorder {
             boolean hasHistHandMask,
             boolean flipY,
             boolean swizzleBgra) {
+        return packFlags(use6DoF, hasHud, isIdentity, hasHandMask, hasHistory, hasHistHandMask,
+                flipY, swizzleBgra, false, false, false);
+    }
+
+    static int packFlags(
+            boolean use6DoF,
+            boolean hasHud,
+            boolean isIdentity,
+            boolean hasHandMask,
+            boolean hasHistory,
+            boolean hasHistHandMask,
+            boolean flipY,
+            boolean swizzleBgra,
+            boolean temporalFadeActive,
+            boolean prevUse6DoF,
+            boolean worldFrameChanged) {
         int flags = 0;
         if (use6DoF) flags |= FLAG_USE_6DOF;
         if (hasHud) flags |= FLAG_HAS_HUD;
@@ -92,7 +113,37 @@ final class WarpComputeRecorder {
         if (hasHistory && hasHistHandMask) flags |= FLAG_HAS_HIST_HAND_MASK;
         if (flipY) flags |= FLAG_FLIP_Y;
         if (swizzleBgra) flags |= FLAG_SWIZZLE_BGRA;
+        if (temporalFadeActive) {
+            flags |= FLAG_TEMPORAL_FADE_ACTIVE;
+            if (prevUse6DoF) flags |= FLAG_PREV_USE_6DOF;
+            if (worldFrameChanged) flags |= FLAG_WORLD_FRAME_CHANGED;
+        }
         return flags;
+    }
+
+    /** 将 {@code WarpParams} 按严格 std140 布局写入指定堆外映射地址（同步回退重载，关闭时域淡入）。 */
+    static void writeWarpParamsUbo(
+            long mappedAddr,
+            int dstWidth,
+            int dstHeight,
+            int srcWidth,
+            int srcHeight,
+            int marginX,
+            int marginY,
+            int flags,
+            Matrix4fc invOldVP,
+            Matrix4fc newVP,
+            Matrix4fc invNewVP,
+            Matrix4fc oldVP,
+            Matrix4fc invHistVP,
+            Matrix4fc histVP,
+            Vector3fc deltaPosOldMinusNew,
+            Vector3fc histDeltaPosOldMinusNew) {
+        writeWarpParamsUbo(
+                mappedAddr, dstWidth, dstHeight, srcWidth, srcHeight, marginX, marginY, flags,
+                invOldVP, newVP, invNewVP, oldVP, invHistVP, histVP,
+                deltaPosOldMinusNew, histDeltaPosOldMinusNew,
+                newVP, null, 1.0f);
     }
 
     /** 将 {@code WarpParams} 按严格 std140 布局写入指定堆外映射地址（共 {@value #UBO_USED_BYTES} 字节）。 */
@@ -112,7 +163,10 @@ final class WarpComputeRecorder {
             Matrix4fc invHistVP,
             Matrix4fc histVP,
             Vector3fc deltaPosOldMinusNew,
-            Vector3fc histDeltaPosOldMinusNew) {
+            Vector3fc histDeltaPosOldMinusNew,
+            Matrix4fc prevNewVP,
+            Vector3fc prevDeltaPosOldMinusNew,
+            float holeFadeStep) {
         ByteBuffer uboBuf = MemoryUtil.memByteBuffer(mappedAddr, UBO_USED_BYTES);
         invOldVP.get(0, uboBuf);
         newVP.get(64, uboBuf);
@@ -136,9 +190,14 @@ final class WarpComputeRecorder {
         uboBuf.putInt(436, srcHeight);
         uboBuf.putInt(440, marginX);
         uboBuf.putInt(444, marginY);
+        (prevNewVP != null ? prevNewVP : newVP).get(448, uboBuf);
+        uboBuf.putFloat(512, prevDeltaPosOldMinusNew != null ? prevDeltaPosOldMinusNew.x() : 0.0f);
+        uboBuf.putFloat(516, prevDeltaPosOldMinusNew != null ? prevDeltaPosOldMinusNew.y() : 0.0f);
+        uboBuf.putFloat(520, prevDeltaPosOldMinusNew != null ? prevDeltaPosOldMinusNew.z() : 0.0f);
+        uboBuf.putFloat(524, Float.isFinite(holeFadeStep) ? Math.max(0.0f, Math.min(1.0f, holeFadeStep)) : 1.0f);
     }
 
-    /** 绑定 14 槽位 Warp DescriptorSet（UBO + 当前/历史世界快照 + HUD + 原子深度 SSBO + 输出 + 金字塔 L1 + 间接空洞调度缓冲）。 */
+    /** 绑定 17 槽位 Warp DescriptorSet（同步回退便捷重载，时域槽位默认指向 0/1）。 */
     static void updateWarpDescriptorSet(
             VkDevice vkDevice,
             MemoryStack stack,
@@ -149,6 +208,23 @@ final class WarpComputeRecorder {
             int curIdx,
             int histIdx,
             long hudVkView) {
+        updateWarpDescriptorSet(vkDevice, stack, descriptorSet, uboBuffer, uboOffset, engine,
+                curIdx, histIdx, hudVkView, 0, 1);
+    }
+
+    /** 绑定 17 槽位 Warp DescriptorSet（含洁净世界色缓冲与双槽时域淡入缓冲）。 */
+    static void updateWarpDescriptorSet(
+            VkDevice vkDevice,
+            MemoryStack stack,
+            long descriptorSet,
+            long uboBuffer,
+            long uboOffset,
+            VulkanFrameWarpEngine engine,
+            int curIdx,
+            int histIdx,
+            long hudVkView,
+            int prevTemporalSlot,
+            int currTemporalSlot) {
         VkDescriptorBufferInfo.Buffer uboInfo = VkDescriptorBufferInfo.calloc(1, stack);
         uboInfo.buffer(uboBuffer).offset(uboOffset).range(UBO_USED_BYTES);
 
@@ -164,7 +240,7 @@ final class WarpComputeRecorder {
         long linearSampler = engine.getLinearSampler();
         long nearestSampler = engine.getNearestSampler();
 
-        VkDescriptorImageInfo.Buffer imgInfos = VkDescriptorImageInfo.calloc(10, stack);
+        VkDescriptorImageInfo.Buffer imgInfos = VkDescriptorImageInfo.calloc(14, stack);
         imgInfos.get(0).sampler(linearSampler).imageView(engine.getSnapColorView(curIdx)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
         imgInfos.get(1).sampler(nearestSampler).imageView(engine.getSnapDepthView(curIdx)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
         imgInfos.get(2).sampler(nearestSampler).imageView(engine.getSnapHandMaskView(curIdx)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
@@ -173,10 +249,14 @@ final class WarpComputeRecorder {
         imgInfos.get(5).sampler(linearSampler).imageView(engine.getSnapColorView(histIdx)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
         imgInfos.get(6).sampler(nearestSampler).imageView(engine.getSnapDepthView(histIdx)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
         imgInfos.get(7).sampler(nearestSampler).imageView(engine.getSnapHandMaskView(histIdx)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-        imgInfos.get(8).sampler(VK10.VK_NULL_HANDLE).imageView(engine.getPyrColorView(0)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-        imgInfos.get(9).sampler(VK10.VK_NULL_HANDLE).imageView(engine.getPyrDepthView(0)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        imgInfos.get(8).sampler(VK10.VK_NULL_HANDLE).imageView(engine.getJfaSeedView(0)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        imgInfos.get(9).sampler(VK10.VK_NULL_HANDLE).imageView(engine.getJfaSeedView(1)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        imgInfos.get(10).sampler(VK10.VK_NULL_HANDLE).imageView(engine.getCleanWorldView()).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        imgInfos.get(11).sampler(nearestSampler).imageView(engine.getTemporalView(prevTemporalSlot)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        imgInfos.get(12).sampler(VK10.VK_NULL_HANDLE).imageView(engine.getTemporalView(currTemporalSlot)).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        imgInfos.get(13).sampler(VK10.VK_NULL_HANDLE).imageView(engine.getJfaBarrierView()).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
 
-        VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(14, stack);
+        VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(18, stack);
         writes.get(0).sType$Default().dstSet(descriptorSet).dstBinding(0).descriptorCount(1)
                 .descriptorType(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).pBufferInfo(uboInfo);
         for (int i = 0; i < 4; i++) {
@@ -203,15 +283,27 @@ final class WarpComputeRecorder {
         }
         writes.get(13).sType$Default().dstSet(descriptorSet).dstBinding(13).descriptorCount(1)
                 .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(holeSsboInfo);
+        writes.get(14).sType$Default().dstSet(descriptorSet).dstBinding(14).descriptorCount(1)
+                .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(10), 1));
+        writes.get(15).sType$Default().dstSet(descriptorSet).dstBinding(15).descriptorCount(1)
+                .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(11), 1));
+        writes.get(16).sType$Default().dstSet(descriptorSet).dstBinding(16).descriptorCount(1)
+                .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(12), 1));
+        writes.get(17).sType$Default().dstSet(descriptorSet).dstBinding(17).descriptorCount(1)
+                .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(13), 1));
         VK10.vkUpdateDescriptorSets(vkDevice, writes, null);
     }
 
     /**
      * 录制完整 Frame Warp Compute 管线：
      * <ul>
-     *   <li>恒等帧（{@code isIdentity == true}）：单次 Composite 中心裁切 + HUD 直出，零空洞缓冲清零与零金字塔；</li>
-     *   <li>非恒等帧：可选 6DoF Splat → 单 Pass 直出 {@code WARP_INIT}（同时片上归约 L1 与检测内部遮挡空洞）→
-     *       全 GPU 间接调度的紧凑 4 级 Push-Pull 金字塔与稀疏补洞（无内部空洞时零工作组自动跳过，彻底省去 10+ 级冗余屏障与显存带宽）。</li>
+     *   <li>恒等帧（{@code isIdentity == true}）：单次 Composite 中心裁切 + HUD 直出，零空洞缓冲清零与零 JFA；</li>
+     *   <li>非恒等帧：可选 6DoF Splat → 单 Pass 直出 {@code WARP_INIT}（同时片上归约半分辨率 JFA 种子/障碍并检测内部遮挡空洞）→
+     *       全 GPU 间接调度的 6/8 轮半分辨率深度优先 JFA 与稀疏补洞（无内部空洞时零工作组自动跳过）。</li>
      * </ul>
      */
     static void recordWarpComputePasses(
@@ -258,71 +350,39 @@ final class WarpComputeRecorder {
             barrier.emit(cb, stack, true, true, false);
         }
 
-        // Pass 1: 单 Pass 直出有效世界/手部/离屏边缘 + HUD，片上归约写出半分辨率 L1 并按需填充间接空洞调度表
+        // Pass 1: 单 Pass 直出有效世界/手部/离屏边缘 + HUD，片上归约写出半分辨率 JFA 种子与屏障，并按需填充间接空洞调度表
         VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, engine.getWarpInitPipeline());
         VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, warpLayout, 0, setBuf, null);
         VK10.vkCmdDispatch(cb, dstGx, dstGy, 1);
         barrier.emit(cb, stack, false, true, true);
 
-        // Pass 2 & 3: 仅当存在真实内部遮挡空洞时由 GPU 间接调度执行 2 次融合 Pull + 3 次 Push + 1 次稀疏回填
-        if (engine.getPyrLevels() >= VulkanFrameWarpEngine.PYR_LEVEL_COUNT) {
-            long pullLayout = engine.getPyrPullPipelineLayout();
-            long pushLayout = engine.getPyrPushPipelineLayout();
+        // Pass 2: 仅当存在真实内部遮挡空洞时由 GPU 间接调度执行半分辨率深度优先 JFA（<=1440p 6 轮 32→1，4K 8 轮 64→1+1，偶数轮结果收敛回 uJfaSeedA）
+        int jfaW = engine.getJfaWidth();
+        int jfaH = engine.getJfaHeight();
+        if (jfaW > 0 && jfaH > 0) {
+            long jfaLayout = engine.getJfaPipelineLayout();
+            float depthPenaltyScale = 22000.0f * (Math.max(720, dstHeight) / 1440.0f);
+            int depthPenaltyBits = Float.floatToRawIntBits(depthPenaltyScale);
             IntBuffer pc = stack.mallocInt(4);
-            LongBuffer pyrSetBuf = stack.mallocLong(1);
-
-            int w1 = engine.getPyrWidth(0); int h1 = engine.getPyrHeight(0);
-            int w3 = engine.getPyrWidth(1); int h3 = engine.getPyrHeight(1);
-            int w5 = engine.getPyrWidth(2); int h5 = engine.getPyrHeight(2);
-            int w9 = engine.getPyrWidth(3); int h9 = engine.getPyrHeight(3);
-
-            // Pull Pass 0: L1 -> L3 (mid) & L5 (top)  [cmds[0] @ offset 16]
-            VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, engine.getPyrPullPipeline());
-            pyrSetBuf.put(0, engine.getPyrPullSet(0));
-            VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pullLayout, 0, pyrSetBuf, null);
-            pc.put(0, w1).put(1, h1).put(2, 1).put(3, 0);
-            VK10.vkCmdPushConstants(cb, pullLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
-            VK10.vkCmdDispatchIndirect(cb, holeBuf, 16L);
-            barrier.emit(cb, stack, false, true, false);
-
-            // Pull Pass 1: L5 -> L9 (top)             [cmds[1] @ offset 32]
-            pyrSetBuf.put(0, engine.getPyrPullSet(1));
-            VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pullLayout, 0, pyrSetBuf, null);
-            pc.put(0, w5).put(1, h5).put(2, 0).put(3, 0);
-            VK10.vkCmdPushConstants(cb, pullLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
-            VK10.vkCmdDispatchIndirect(cb, holeBuf, 32L);
-            barrier.emit(cb, stack, false, true, false);
-
-            // Push Pass 0: L9 -> L5                   [cmds[2] @ offset 48]
-            VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, engine.getPyrPushPipeline());
-            pyrSetBuf.put(0, engine.getPyrPushSet(0));
-            VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pushLayout, 0, pyrSetBuf, null);
-            pc.put(0, w9).put(1, h9).put(2, w5).put(3, h5);
-            VK10.vkCmdPushConstants(cb, pushLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
-            VK10.vkCmdDispatchIndirect(cb, holeBuf, 48L);
-            barrier.emit(cb, stack, false, true, false);
-
-            // Push Pass 1: L5 -> L3                   [cmds[3] @ offset 64]
-            pyrSetBuf.put(0, engine.getPyrPushSet(1));
-            VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pushLayout, 0, pyrSetBuf, null);
-            pc.put(0, w5).put(1, h5).put(2, w3).put(3, h3);
-            VK10.vkCmdPushConstants(cb, pushLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
-            VK10.vkCmdDispatchIndirect(cb, holeBuf, 64L);
-            barrier.emit(cb, stack, false, true, false);
-
-            // Push Pass 2: L3 -> L1                   [cmds[4] @ offset 80]
-            pyrSetBuf.put(0, engine.getPyrPushSet(2));
-            VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pushLayout, 0, pyrSetBuf, null);
-            pc.put(0, w3).put(1, h3).put(2, w1).put(3, h1);
-            VK10.vkCmdPushConstants(cb, pushLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
-            VK10.vkCmdDispatchIndirect(cb, holeBuf, 80L);
-            barrier.emit(cb, stack, false, true, false);
+            LongBuffer jfaSetBuf = stack.mallocLong(1);
+            VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, engine.getJfaStepPipeline());
+            int[] steps = (dstHeight > 1600)
+                    ? VulkanFrameWarpEngine.JFA_STEPS_HALF_4K
+                    : VulkanFrameWarpEngine.JFA_STEPS_HALF_STD;
+            for (int pass = 0; pass < steps.length; pass++) {
+                jfaSetBuf.put(0, engine.getJfaStepSet(pass));
+                VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, jfaLayout, 0, jfaSetBuf, null);
+                pc.put(0, jfaW).put(1, jfaH).put(2, steps[pass]).put(3, depthPenaltyBits);
+                VK10.vkCmdPushConstants(cb, jfaLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
+                VK10.vkCmdDispatchIndirect(cb, holeBuf, 16L);
+                barrier.emit(cb, stack, false, true, false);
+            }
         }
 
-        // Pass 4: 稀疏空洞回填（仅修补 uWarpOut.a == 0 的像素；无空洞时 cmds[5] 为 0 直接跳过） [cmds[5] @ offset 96]
+        // Pass 3: 稀疏空洞回填（仅修补 uWarpOut.a == 0 的像素；无空洞时 cmds[1] 为 0 直接跳过） [cmds[1] @ offset 32]
         VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, engine.getCompositePipeline());
         VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, warpLayout, 0, setBuf, null);
-        VK10.vkCmdDispatchIndirect(cb, holeBuf, 96L);
+        VK10.vkCmdDispatchIndirect(cb, holeBuf, 32L);
     }
 }
 //?}

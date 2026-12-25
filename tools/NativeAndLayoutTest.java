@@ -950,14 +950,13 @@ public class NativeAndLayoutTest {
         check(String.format(Locale.ROOT, "N9c 6DoF Reversed-Z 正反重投影闭环误差=%.6f (<1e-4)", roundTripErr),
                 matsOk && nz > 0.0f && nz < 1.0f && roundTripErr < 1e-4f);
 
-        // N9d: Shaderc 编译全部 7 个 Vulkan Compute Shader 并校验 SPIR-V 魔数 (0x07230203)
+        // N9d: Shaderc 编译全部 6 个 Vulkan Compute Shader 并校验 SPIR-V 魔数 (0x07230203)
         Method mCompile = shaderCls.getMethod("compileComputeToSpirv", String.class, String.class);
         String[] names = {
                 "CAPTURE_MASK_GLSL",
                 "WARP_SPLAT_DEPTH_GLSL",
                 "WARP_INIT_GLSL",
-                "WARP_PYRAMID_PULL_GLSL",
-                "WARP_PYRAMID_PUSH_GLSL",
+                "WARP_JFA_STEP_GLSL",
                 "WARP_COMPOSITE_GLSL",
                 "WARP_UNFLIP_INPLACE_GLSL"
         };
@@ -980,7 +979,7 @@ public class NativeAndLayoutTest {
                 mFree.invoke(null, spv);
             }
         }
-        check("N9d LWJGL Shaderc 编译 7 个 Vulkan Compute Shader (含深度感知 Push-Pull 金字塔与截图正向还原) 为合法 SPIR-V (总计 " + totalSpirvBytes + " bytes)",
+        check("N9d LWJGL Shaderc 编译 6 个 Vulkan Compute Shader (含深度优先 JFA+1 补洞与截图正向还原) 为合法 SPIR-V (总计 " + totalSpirvBytes + " bytes)",
                 allSpirvOk && totalSpirvBytes > 2000);
 
         // N9e: FrameWarpState 诊断输出与 F3 徽章格式（含两阶段 GPU 等待时长、历史帧缓存与手部分层标记）
@@ -2312,7 +2311,7 @@ public class NativeAndLayoutTest {
                         fov70Os, osUnscaleOk, turnEdgeU, osMailboxOk, osBadge, osAsymBadge),
                 osLayoutOk && osFovOk && osUnscaleOk && osGeomOk && osMailboxOk && osConfigAndStateOk);
 
-        // N9o: 模块化重构验证 —— WarpComputeRecorder std140 UBO 448B 精确偏移编码 + 标志位打包 + OverscanManager 帧尾清理隔离
+        // N9o: 模块化重构验证 —— WarpComputeRecorder std140 UBO 528B 精确偏移编码 + 标志位打包 + OverscanManager 帧尾清理隔离
         Class<?> recCls = Class.forName("io.tythee.warp.WarpComputeRecorder");
         Method mPackFlags = recCls.getDeclaredMethod("packFlags",
                 boolean.class, boolean.class, boolean.class, boolean.class, boolean.class, boolean.class);
@@ -2330,7 +2329,7 @@ public class NativeAndLayoutTest {
                 Class.forName("org.joml.Vector3fc"), Class.forName("org.joml.Vector3fc"));
         mWriteUbo.setAccessible(true);
 
-        long uboAddr = (Long) mUboAlloc.invoke(null, 512L);
+        long uboAddr = (Long) mUboAlloc.invoke(null, 768L);
         boolean uboLayoutOk = false;
         try {
             Object dPos = vec3fCls.getConstructor(float.class, float.class, float.class).newInstance(1.25f, -0.5f, 2.75f);
@@ -2338,7 +2337,7 @@ public class NativeAndLayoutTest {
             mWriteUbo.invoke(null, uboAddr,
                     2560, 1440, 3072, 1728, 256, 144, flagsAll,
                     osInvNomVP, osNomVP, osInvTurnVP, osOldVP, osInvNomVP, osOldVP, dPos, hPos);
-            java.nio.ByteBuffer bb = (java.nio.ByteBuffer) mUboBuf.invoke(null, uboAddr, 448);
+            java.nio.ByteBuffer bb = (java.nio.ByteBuffer) mUboBuf.invoke(null, uboAddr, 528);
             uboLayoutOk = Math.abs(bb.getFloat(384) - 1.25f) < 1e-6f
                     && Math.abs(bb.getFloat(388) + 0.5f) < 1e-6f
                     && Math.abs(bb.getFloat(392) - 2.75f) < 1e-6f
@@ -2352,7 +2351,8 @@ public class NativeAndLayoutTest {
                     && bb.getInt(432) == 3072
                     && bb.getInt(436) == 1728
                     && bb.getInt(440) == 256
-                    && bb.getInt(444) == 144;
+                    && bb.getInt(444) == 144
+                    && Math.abs(bb.getFloat(524) - 1.0f) < 1e-6f;
         } finally {
             mUboFree.invoke(null, uboAddr);
         }
@@ -2382,7 +2382,7 @@ public class NativeAndLayoutTest {
         boolean osMgrOk = wEligible == 3072 && wNotEligible == 2560 && wAfterClear == 2560;
 
         check(String.format(Locale.ROOT,
-                        "N9o 共享录制器 UBO(448B=%s flags=%d/%d) + OverscanManager 清理隔离(%d->%d/%d)",
+                        "N9o 共享录制器 UBO(528B=%s flags=%d/%d) + OverscanManager 清理隔离(%d->%d/%d)",
                         uboLayoutOk, flagsAll, flagsNoHistMask, wEligible, wNotEligible, wAfterClear),
                 uboLayoutOk && flagsAll == (1 | 2 | 8 | 16 | 32) && flagsNoHistMask == (2 | 4) && osMgrOk);
 
@@ -2982,6 +2982,156 @@ public class NativeAndLayoutTest {
                         "N9u 无死区Tick缓冲与连续观测(light=%s spike=%s jitter=%s cont=%s slowTps=%s recover=%s yield=%s decCap=%s)",
                         lightBoundaryOk, isolatedSpikeOk, jitterBufOk, continuousStatsOk, slowTpsOk, recoverOk, yieldRuleOk, decoupledCapOk),
                 lightBoundaryOk && isolatedSpikeOk && jitterBufOk && slowTpsOk && recoverOk && yieldRuleOk && decoupledCapOk);
+
+        // N9v: 6DoF 极线定向背景外推方向几何验证（左右平移/前进/后退/退化零位移）+ 448B UBO 回归
+        Class<?> epiVec2fCls = Class.forName("org.joml.Vector2f");
+        Class<?> epiVec3fcCls = Class.forName("org.joml.Vector3fc");
+        Method mEpiDir = mathCls.getMethod("computeEpipolarBackgroundDirPx",
+                mat4fcCls, epiVec3fcCls, float.class, float.class, int.class, int.class, epiVec2fCls);
+        Object epiProj = mat4fCls.getConstructor().newInstance();
+        mat4fCls.getMethod("setPerspective", float.class, float.class, float.class, float.class, boolean.class)
+                .invoke(epiProj, (float) Math.toRadians(70.0), 16.0f / 9.0f, 0.05f, 256.0f, true);
+        Object dirOut = epiVec2fCls.getConstructor().newInstance();
+        Field fVx = epiVec2fCls.getField("x");
+        Field fVy = epiVec2fCls.getField("y");
+
+        // 1) 向右平移（deltaPos = posOld - posNew = (-1, 0, 0)）：前景向左移，空洞右侧为背景 -> +X
+        Object dStrafeRight = vec3fCls.getConstructor(float.class, float.class, float.class).newInstance(-1.0f, 0.0f, 0.0f);
+        boolean okRight = (Boolean) mEpiDir.invoke(null, epiProj, dStrafeRight, 0.2f, -0.1f, 2560, 1440, dirOut);
+        float epiRx = fVx.getFloat(dirOut), epiRy = fVy.getFloat(dirOut);
+        boolean strafeRightOk = okRight && epiRx > 0.99f && Math.abs(epiRy) < 1e-4f;
+
+        // 2) 向左平移（deltaPos = (+1, 0, 0)）：背景在空洞左侧 -> -X
+        Object dStrafeLeft = vec3fCls.getConstructor(float.class, float.class, float.class).newInstance(1.0f, 0.0f, 0.0f);
+        boolean okLeft = (Boolean) mEpiDir.invoke(null, epiProj, dStrafeLeft, -0.3f, 0.2f, 2560, 1440, dirOut);
+        float epiLx = fVx.getFloat(dirOut), epiLy = fVy.getFloat(dirOut);
+        boolean strafeLeftOk = okLeft && epiLx < -0.99f && Math.abs(epiLy) < 1e-4f;
+
+        // 3) 向前移动（相机朝 -Z，deltaPos = (0, 0, +1)，E_w < 0）：空洞在物体内侧，背景指向屏幕中心 -> (-x, -y)
+        Object dForward = vec3fCls.getConstructor(float.class, float.class, float.class).newInstance(0.0f, 0.0f, 1.0f);
+        boolean okFwd = (Boolean) mEpiDir.invoke(null, epiProj, dForward, 0.5f, 0.5f, 2560, 1440, dirOut);
+        float epiFx = fVx.getFloat(dirOut), epiFy = fVy.getFloat(dirOut);
+        boolean fwdOk = okFwd && epiFx < -0.5f && epiFy < -0.3f && Math.abs(Math.hypot(epiFx, epiFy) - 1.0) < 1e-5;
+
+        // 4) 向后移动（deltaPos = (0, 0, -1)，E_w > 0）：空洞在物体外侧，背景背离屏幕中心 -> (+x, +y)
+        Object dBackward = vec3fCls.getConstructor(float.class, float.class, float.class).newInstance(0.0f, 0.0f, -1.0f);
+        boolean okBack = (Boolean) mEpiDir.invoke(null, epiProj, dBackward, 0.5f, -0.5f, 2560, 1440, dirOut);
+        float epiBx = fVx.getFloat(dirOut), epiBy = fVy.getFloat(dirOut);
+        boolean backOk = okBack && epiBx > 0.5f && epiBy < -0.3f && Math.abs(Math.hypot(epiBx, epiBy) - 1.0) < 1e-5;
+
+        // 5) 零平移退化：返回 false，由着色器切入旋转方向或金字塔回退
+        Object dZero = vec3fCls.getConstructor(float.class, float.class, float.class).newInstance(0.0f, 0.0f, 0.0f);
+        boolean okZero = (Boolean) mEpiDir.invoke(null, epiProj, dZero, 0.2f, 0.3f, 2560, 1440, dirOut);
+        boolean zeroDegenerateOk = !okZero;
+
+        // 5b) 源端解遮挡方向对偶验证（右移背景边->前景在左 -X；前进背景边->前景在外侧 +X/+Y；纯旋转零位移返回 false）
+        Method mSrcFgDir = mathCls.getMethod("computeSourceEpipolarFgDirPx",
+                mat4fcCls, epiVec3fcCls, float.class, float.class, int.class, int.class, epiVec2fCls);
+        boolean okSrcRight = (Boolean) mSrcFgDir.invoke(null, epiProj, dStrafeRight, 0.2f, -0.1f, 2560, 1440, dirOut);
+        float srcFgRx = fVx.getFloat(dirOut), srcFgRy = fVy.getFloat(dirOut);
+        boolean okSrcFwd = (Boolean) mSrcFgDir.invoke(null, epiProj, dForward, 0.5f, 0.5f, 2560, 1440, dirOut);
+        float srcFgFx = fVx.getFloat(dirOut), srcFgFy = fVy.getFloat(dirOut);
+        boolean okSrcZero = (Boolean) mSrcFgDir.invoke(null, epiProj, dZero, 0.2f, 0.3f, 2560, 1440, dirOut);
+        boolean srcFgDualOk = okSrcRight && srcFgRx < -0.99f && Math.abs(srcFgRy) < 1e-4f
+                && okSrcFwd && srcFgFx > 0.5f && srcFgFy > 0.3f
+                && !okSrcZero;
+
+        // 6) 无残影空洞线性时域淡入（10fps 35ms 窗口 / 60fps 10ms 窗口 / 卡顿清零 / worldFrameChanged 标志位 / 528B UBO）
+        long dur10World240Rx = io.tythee.warp.FrameWarpPacing.computeHoleFadeDurationNs(100_000_000L, 4_166_667L);
+        long dur60World240Rx = io.tythee.warp.FrameWarpPacing.computeHoleFadeDurationNs(16_666_667L, 4_166_667L);
+        float step10 = io.tythee.warp.FrameWarpPacing.computeHoleFadeStep(4_166_667L, 100_000_000L);
+        float step60 = io.tythee.warp.FrameWarpPacing.computeHoleFadeStep(4_166_667L, 16_666_667L);
+        float stepStutter = io.tythee.warp.FrameWarpPacing.computeHoleFadeStep(150_000_000L, 100_000_000L);
+        boolean fadeMathOk = dur10World240Rx == 35_000_000L
+                && dur60World240Rx == io.tythee.warp.FrameWarpPacing.HOLE_FADE_MIN_DURATION_NS
+                && step10 > 0.10f && step10 < 0.15f
+                && step60 > 0.35f && step60 < 0.50f
+                && Math.abs(stepStutter - 1.0f) < 1e-6f;
+
+        Method mPackFlags11 = recCls.getDeclaredMethod("packFlags",
+                boolean.class, boolean.class, boolean.class, boolean.class, boolean.class,
+                boolean.class, boolean.class, boolean.class, boolean.class, boolean.class, boolean.class);
+        mPackFlags11.setAccessible(true);
+        int flagsWorldChanged = (Integer) mPackFlags11.invoke(
+                null, true, true, false, false, false, false, false, false, true, true, true);
+        int flagsSameWorld = (Integer) mPackFlags11.invoke(
+                null, true, true, false, false, false, false, false, false, true, true, false);
+        int flagsFadeOff = (Integer) mPackFlags11.invoke(
+                null, false, false, true, false, false, false, false, false, false, true, true);
+        boolean fadeFlagsOk = flagsWorldChanged == (1 | 2 | 256 | 512 | 1024)
+                && flagsSameWorld == (1 | 2 | 256 | 512)
+                && flagsFadeOff == 4;
+
+        Field fUboStride = recCls.getDeclaredField("UBO_STRIDE_BYTES");
+        Field fUboUsed = recCls.getDeclaredField("UBO_USED_BYTES");
+        fUboStride.setAccessible(true);
+        fUboUsed.setAccessible(true);
+        int uboStride = fUboStride.getInt(null);
+        int uboUsed = fUboUsed.getInt(null);
+        boolean uboSizeOk = uboStride == 768 && uboUsed == 528;
+
+        check(String.format(Locale.ROOT,
+                        "N9v 极线镜像补洞+定向去轮廓+空洞线性淡入(epi=%s/%s/%s/%s/%s srcDual=%s fade10=%.0fms/%.2f fade60=%.0fms/%.2f flags=%s ubo=%d/%dB)",
+                        strafeRightOk, strafeLeftOk, fwdOk, backOk, zeroDegenerateOk, srcFgDualOk,
+                        dur10World240Rx / 1e6, step10, dur60World240Rx / 1e6, step60, fadeFlagsOk, uboUsed, uboStride),
+                strafeRightOk && strafeLeftOk && fwdOk && backOk && zeroDegenerateOk && srcFgDualOk
+                        && fadeMathOk && fadeFlagsOk && uboSizeOk);
+
+        // N9w: Issue #26 最小化/异步交换链失效状态桥回归测试（AsyncInvalidation + 可恢复 Vulkan 交换链错误码分类）
+        Class<?> invCls = Class.forName("io.tythee.warp.VulkanSwapchainAccess$AsyncInvalidation");
+        Object inv = invCls.getConstructor().newInstance();
+        Method mMarkSub = invCls.getMethod("markSuboptimal");
+        Method mMarkOod = invCls.getMethod("markOutOfDate", String.class);
+        Method mIsSubOrOod = invCls.getMethod("isSuboptimalOrOutOfDate");
+        Method mIsOod = invCls.getMethod("isOutOfDate");
+        Method mConsumeOod = invCls.getMethod("consumeOutOfDateForMainAcquire");
+        Method mConsumeSub = invCls.getMethod("consumeSuboptimalForMainAcquire");
+        Method mClear = invCls.getMethod("clear");
+
+        // 1) 初始干净态 -> markSuboptimal 仅置位 suboptimal 且可被主线程单次消费
+        boolean invClean0 = !(Boolean) mIsSubOrOod.invoke(inv) && !(Boolean) mIsOod.invoke(inv)
+                && mConsumeOod.invoke(inv) == null && !(Boolean) mConsumeSub.invoke(inv);
+        mMarkSub.invoke(inv);
+        boolean invSubOk = (Boolean) mIsSubOrOod.invoke(inv)
+                && !(Boolean) mIsOod.invoke(inv)
+                && mConsumeOod.invoke(inv) == null
+                && (Boolean) mConsumeSub.invoke(inv)
+                && !(Boolean) mIsSubOrOod.invoke(inv);
+
+        // 2) 模拟窗口最小化竞态：异步线程标记 outOfDate -> 主线程跳过 configure() 后在 acquireNextTexture()
+        //    消费该原因并转成可恢复 SurfaceException（而非 IllegalStateException），消费后自动清空；
+        //    以及 configure()/destroySwapchain() 调用 clear() 后绝不残留陈旧异常
+        mMarkOod.invoke(inv, "Failed to present image asynchronously (VkResult=-1000001004)");
+        boolean invOodMarked = (Boolean) mIsSubOrOod.invoke(inv) && (Boolean) mIsOod.invoke(inv);
+        String consumedReason = (String) mConsumeOod.invoke(inv);
+        boolean invOodConsumed = "Failed to present image asynchronously (VkResult=-1000001004)".equals(consumedReason)
+                && !(Boolean) mIsSubOrOod.invoke(inv)
+                && !(Boolean) mIsOod.invoke(inv)
+                && mConsumeOod.invoke(inv) == null;
+        mMarkOod.invoke(inv, (Object) null);
+        String defaultReason = (String) mConsumeOod.invoke(inv);
+        boolean invDefaultReasonOk = defaultReason != null && !defaultReason.isEmpty();
+        mMarkOod.invoke(inv, "stale");
+        mClear.invoke(inv);
+        boolean invClearedOk = !(Boolean) mIsSubOrOod.invoke(inv)
+                && !(Boolean) mIsOod.invoke(inv)
+                && mConsumeOod.invoke(inv) == null;
+
+        // 3) AsyncWarpReceiver 可恢复交换链错误码分类：OUT_OF_DATE / SURFACE_LOST / FULL_SCREEN_EXCLUSIVE_MODE_LOST
+        Class<?> rxCls = Class.forName("io.tythee.warp.AsyncWarpReceiver");
+        Method mIsRecov = rxCls.getDeclaredMethod("isRecoverableSwapchainError", int.class);
+        mIsRecov.setAccessible(true);
+        boolean vkErrClassOk = (Boolean) mIsRecov.invoke(null, -1000001004)  // VK_ERROR_OUT_OF_DATE_KHR
+                && (Boolean) mIsRecov.invoke(null, -1000000000)              // VK_ERROR_SURFACE_LOST_KHR
+                && (Boolean) mIsRecov.invoke(null, -1000255000)              // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
+                && !(Boolean) mIsRecov.invoke(null, 0)                       // VK_SUCCESS
+                && !(Boolean) mIsRecov.invoke(null, 1000001003)              // VK_SUBOPTIMAL_KHR
+                && !(Boolean) mIsRecov.invoke(null, -4);                     // VK_ERROR_DEVICE_LOST
+
+        check(String.format(Locale.ROOT,
+                        "N9w 异步交换链失效同步与最小化保护(clean=%s sub=%s ood=%s/%s def=%s clr=%s vkErr=%s)",
+                        invClean0, invSubOk, invOodMarked, invOodConsumed, invDefaultReasonOk, invClearedOk, vkErrClassOk),
+                invClean0 && invSubOk && invOodMarked && invOodConsumed && invDefaultReasonOk && invClearedOk && vkErrClassOk);
     }
 
     // ==================== N10: SuperResolution 兼容性与协同策略 ====================

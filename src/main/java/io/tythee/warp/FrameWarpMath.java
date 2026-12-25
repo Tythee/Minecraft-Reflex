@@ -302,6 +302,71 @@ public final class FrameWarpMath {
     }
 
     /**
+     * 计算 6DoF 脱遮挡空洞在目标像素 {@code (ndcX, ndcY)} 处严格指向背景侧的归一化极线屏幕方向（单位像素向量）。
+     *
+     * <p>推导：旧相机视线 {@code P(t) = posOld + t·d} 在新帧裁剪空间投影为 {@code clip(t) = E + t·D}，其中
+     * {@code E = newVP · (posOld - posNew, 1)}。对深度递增 {@code dt > 0} 求导得
+     * {@code du/dt ∝ (u·E_w - E_x)}、{@code dv/dt ∝ (v·E_w - E_y)}，在 {@code E_w > 0 / < 0 / = 0} 全工况无奇点。</p>
+     */
+    public static boolean computeEpipolarBackgroundDirPx(
+            Matrix4fc newVP,
+            Vector3fc deltaPosOldMinusNew,
+            float ndcX,
+            float ndcY,
+            int dstWidth,
+            int dstHeight,
+            Vector2f outDirPx) {
+        if (newVP == null || deltaPosOldMinusNew == null || outDirPx == null || dstWidth <= 0 || dstHeight <= 0) {
+            return false;
+        }
+        Vector4f epi = new Vector4f(deltaPosOldMinusNew.x(), deltaPosOldMinusNew.y(), deltaPosOldMinusNew.z(), 1.0f);
+        newVP.transform(epi);
+        float dx = (ndcX * epi.w - epi.x) * (float) dstWidth;
+        float dy = (ndcY * epi.w - epi.y) * (float) dstHeight;
+        float len = (float) Math.hypot(dx, dy);
+        if (!Float.isFinite(len) || len <= 1e-4f) {
+            outDirPx.set(0.0f, 0.0f);
+            return false;
+        }
+        outDirPx.set(dx / len, dy / len);
+        return true;
+    }
+
+    /**
+     * 计算源图像中紧邻解遮挡边界的背景像素指向刚分离前景物体的归一化极线屏幕方向（单位像素向量），
+     * 与 {@code WARP_FRINGE_HELPERS_GLSL#isDetachedFringeTexel} 严格等价。
+     *
+     * <p>与 {@link #computeEpipolarBackgroundDirPx} 互为投影对偶：在旧相机中投影新相机中心
+     * {@code E_src = srcVP · (posNew - posOld, 1) = srcVP · (-deltaPosOldMinusNew, 1)}，
+     * 方向 {@code (u·E_w - E_x, v·E_w - E_y)} 严格从刚暴露的背景边指向刚刚移开的前景物体，
+     * 前导边与平行切向横梁因沿此方向无前景或法向点积 <= 0 而天然零误伤。</p>
+     */
+    public static boolean computeSourceEpipolarFgDirPx(
+            Matrix4fc srcVP,
+            Vector3fc deltaPosOldMinusNew,
+            float ndcX,
+            float ndcY,
+            int srcWidth,
+            int srcHeight,
+            Vector2f outDirPx) {
+        if (srcVP == null || deltaPosOldMinusNew == null || outDirPx == null || srcWidth <= 0 || srcHeight <= 0) {
+            return false;
+        }
+        Vector4f epi = new Vector4f(
+                -deltaPosOldMinusNew.x(), -deltaPosOldMinusNew.y(), -deltaPosOldMinusNew.z(), 1.0f);
+        srcVP.transform(epi);
+        float dx = (ndcX * epi.w - epi.x) * (float) srcWidth;
+        float dy = (ndcY * epi.w - epi.y) * (float) srcHeight;
+        float len = (float) Math.hypot(dx, dy);
+        if (!Float.isFinite(len) || len <= 1e-4f) {
+            outDirPx.set(0.0f, 0.0f);
+            return false;
+        }
+        outDirPx.set(dx / len, dy / len);
+        return true;
+    }
+
+    /**
      * 将原版 {@code GameRenderer#bobHurt / bobView}（及注入其中的相机 Mod）输出的相机空间局部仿射变换
      * {@code localPose} 代数归一到标准无平移相机参数 {@code (effCamPos, effViewRot)}：
      * <pre>
