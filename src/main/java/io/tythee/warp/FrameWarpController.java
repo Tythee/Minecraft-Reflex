@@ -125,6 +125,10 @@ public final class FrameWarpController {
     private boolean handLayeredThisFrame = false;
     private boolean hudRedirectActive = false;
     private boolean hudDrawnThisFrame = false;
+    private boolean srPendingGuidedDepthCapture = false;
+    private int srPendingCaptureMode = 0;
+    private int srPendingDepthW = 0;
+    private int srPendingDepthH = 0;
 
     private int frameWidth = 0;
     private int frameHeight = 0;
@@ -215,6 +219,10 @@ public final class FrameWarpController {
         handLayeredThisFrame = false;
         hudRedirectActive = false;
         hudDrawnThisFrame = false;
+        srPendingGuidedDepthCapture = false;
+        srPendingCaptureMode = 0;
+        srPendingDepthW = 0;
+        srPendingDepthH = 0;
         translationAllowed = false;
         curCamPosValid = false;
         curContinuityEpoch = 0L;
@@ -1348,7 +1356,22 @@ public final class FrameWarpController {
         FrameWarpState.INSTANCE.setSrScaledDepthActive(srScaledDepth);
 
         int slot = asyncRenderFrameActive ? activeWriteSlot : -1;
-        if (VulkanFrameWarpEngine.INSTANCE.recordCaptureDepthAndMask(
+        if (srScaledDepth && (depthRw < w || depthRh < h)) {
+            if (VulkanFrameWarpEngine.INSTANCE.recordCaptureSrRawDepth(
+                    vce, mainDepth, irisSnapshot.noTranslucentsDepth, irisSnapshot.noHandDepth,
+                    captureMode, slot, depthRx, depthRy, depthRw, depthRh)) {
+                depthCaptured = true;
+                srPendingGuidedDepthCapture = true;
+                srPendingCaptureMode = captureMode;
+                srPendingDepthW = depthRw;
+                srPendingDepthH = depthRh;
+                if (captureMode == 1) {
+                    handMaskCaptured = true;
+                }
+            } else {
+                frameEligible = false;
+            }
+        } else if (VulkanFrameWarpEngine.INSTANCE.recordCaptureDepthAndMask(
                 vce, mainDepth, irisSnapshot.noTranslucentsDepth, irisSnapshot.noHandDepth,
                 captureMode, slot, depthRx, depthRy, depthRw, depthRh)) {
             depthCaptured = true;
@@ -1459,6 +1482,17 @@ public final class FrameWarpController {
             restoreHandLayerToTargetIfNeeded(mainTarget);
             frameEligible = false;
             return;
+        }
+        if (srPendingGuidedDepthCapture) {
+            boolean preserveExistingHand = (srPendingCaptureMode == 0 && handMaskCaptured);
+            boolean upsampleOk = VulkanFrameWarpEngine.INSTANCE.recordUpsampleSrDepthAndMask(
+                    vce, slot, srPendingCaptureMode, srPendingDepthW, srPendingDepthH, preserveExistingHand);
+            srPendingGuidedDepthCapture = false;
+            if (!upsampleOk) {
+                restoreHandLayerToTargetIfNeeded(mainTarget);
+                frameEligible = false;
+                return;
+            }
         }
         colorCaptured = true;
 

@@ -950,14 +950,17 @@ public class NativeAndLayoutTest {
         check(String.format(Locale.ROOT, "N9c 6DoF Reversed-Z 正反重投影闭环误差=%.6f (<1e-4)", roundTripErr),
                 matsOk && nz > 0.0f && nz < 1.0f && roundTripErr < 1e-4f);
 
-        // N9d: Shaderc 编译全部 6 个 Vulkan Compute Shader 并校验 SPIR-V 魔数 (0x07230203)
+        // N9d: Shaderc 编译全部 9 个 Vulkan Compute Shader 并校验 SPIR-V 魔数 (0x07230203)
         Method mCompile = shaderCls.getMethod("compileComputeToSpirv", String.class, String.class);
         String[] names = {
                 "CAPTURE_MASK_GLSL",
+                "CAPTURE_SR_RAW_GLSL",
+                "CAPTURE_SR_GUIDED_GLSL",
                 "WARP_SPLAT_DEPTH_GLSL",
                 "WARP_INIT_GLSL",
                 "WARP_JFA_STEP_GLSL",
                 "WARP_COMPOSITE_GLSL",
+                "WARP_SILHOUETTE_AA_GLSL",
                 "WARP_UNFLIP_INPLACE_GLSL"
         };
         Class<?> memUtilCls = Class.forName("org.lwjgl.system.MemoryUtil");
@@ -979,7 +982,7 @@ public class NativeAndLayoutTest {
                 mFree.invoke(null, spv);
             }
         }
-        check("N9d LWJGL Shaderc 编译 6 个 Vulkan Compute Shader (含深度优先 JFA+1 补洞与截图正向还原) 为合法 SPIR-V (总计 " + totalSpirvBytes + " bytes)",
+        check("N9d LWJGL Shaderc 编译 9 个 Vulkan Compute Shader (含 SR 颜色引导联合双边深度上采样、深度优先 JFA+1 补洞、缩小足迹 RGSS、深度轮廓解析 AA 与截图正向还原) 为合法 SPIR-V (总计 " + totalSpirvBytes + " bytes)",
                 allSpirvOk && totalSpirvBytes > 2000);
 
         // N9e: FrameWarpState 诊断输出与 F3 徽章格式（含两阶段 GPU 等待时长、历史帧缓存与手部分层标记）

@@ -1,37 +1,27 @@
-## 中文更新说明 (v2.1.5)
+## 中文更新说明 (v2.1.6)
 
 ### 新增与改进
-- **新增 Minecraft `26.4.1` 完整支持（Fabric & NeoForge）**：
-  - 新增 `26.4.1` 构建与发布目标（Fabric API `0.170.1+26.4.1`、NeoForge `26.4.1.5-beta`），同步收窄 `26.4` 构建产物版本区间（Fabric `>=26.4 <26.4.1` / NeoForge `[26.4, 26.4.1)`）避免重叠；
-  - 完整适配 `26.4.1` 的 Vulkan 渲染管线、原生低延迟、软件 Frame Warp、双列 F3 面板与 DXGI Present 检测。
-- **Frame Warp 深度优先 JFA+1 补洞管线与自适应空洞时域淡入（MC `26.3 – 26.4.1` Vulkan）**：
-  - 以 **半分辨率深度优先 Jump Flooding Algorithm（JFA+1）** 替代原 4 级 Push-Pull 金字塔，并引入 **零空洞间接调度（Indirect Dispatch）**——无真实内部遮挡空洞时自动以 0 工作组跳过整套 JFA 与回填 Pass，降低高刷新率下重投影开销；
-  - 引入投影对偶极线前景分离与定向去轮廓保护，彻底消除绕物平移时的前景残影、草叶噪点与屋顶边缘残留线条；
-  - 新增按世界帧间隔自适应的空洞时域淡入（`10–40ms` 窗口），消除低世界帧率下新帧替换旧空洞时的闪烁感。
+- **Frame Warp 6DoF 原生重投影抗锯齿管线（MC `26.3 – 26.4.1` Vulkan）**：
+  - **连续表面各向异性超额 RGSS 抗走样**：在异步 6DoF 像素映射阶段（`WARP_INIT_GLSL`）按表面雅可比逐轴计算源像素压缩超额量，在发生缩小的方向上自动展开 4-tap 深度保护旋转网格超采样（RGSS），显著消除后退及斜向平移时的方块纹理闪烁与走样；未压缩区域无缝退化为单次硬件双线性采样，旋转与前进保持完全锐利；
+  - **深度轮廓解析覆盖率抗锯齿（Pass 4）**：新增独立异步计算 Pass（`WARP_SILHOUETTE_AA_GLSL`），在 HUD 合成前仅对 6DoF 深度断崖执行抗锯齿；利用 18×18 共享内存早退跳过 95%+ 连续表面像素，沿轮廓追踪最远 `64px` 单调阶梯并计算解析覆盖率，在近似线性光空间混合纯净前景与新背景，消除重投影斜边锯齿且完全不模糊纹理与 HUD 文本。
+- **SuperResolution 缩放深度两阶段颜色引导联合双边上采样（MC `26.3 – 26.4.1` Vulkan）**：
+  - 解决开启 SuperResolution 缩放渲染（如 `0.50x` DLSS / FSR / XeSS）时低分辨率深度放大形成 2×2 块状断崖与极浅角阶梯锯齿的问题；
+  - 在 `onAfterLevelRender` 紧凑提取低分辨率世界深度与 Iris 手部掩码（`CAPTURE_SR_RAW_GLSL`），在 `onAfterWorldPostEffects` 捕获高分辨率超分彩色后调度颜色引导联合双边上采样（`CAPTURE_SR_GUIDED_GLSL`）：连续表面直接执行 Reversed-Z 双线性深度重构，轮廓断崖处利用未跨边污染的引导色选择离散深度层并做同层插值，将深度轮廓精准对齐回 1px 高分辨率画面边缘。
 
-### 问题修复
-- **修复开启 Frame Warp 最小化窗口时导致游戏崩溃（#26）**：
-  - 修复异步重投影线程先于主线程收到 `VK_ERROR_OUT_OF_DATE_KHR` 后，主线程在 `VulkanGpuSurface.acquireNextTexture()` 触发 `IllegalStateException: Attempt to use out of date swapchain` 的问题；
-  - 新增跨线程交换链失效状态桥接（`VulkanSwapchainAccess.AsyncInvalidation`）并与 RenderPearl `eatenException` 契约严格同步，确保主线程安全走重建交换链路径；
-  - 完善 `OUT_OF_DATE` / `SURFACE_LOST` / `FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT` 可恢复错误的异步信号量重建，并在窗口最小化或零尺寸时及时暂停异步重投影循环；
-  - 新增 `N9v`（极线分离与空洞淡入）及 `N9w`（异步交换链失效同步与最小化保护）无头回归单测。
+### 测试与工程验证
+- 扩展无头校验单测 `N9d` 覆盖全部 9 个 Frame Warp Vulkan Compute Shader 的 SPIR-V 编译与管线布局验证。
 
 ---
 
-## English Changelog (v2.1.5)
+## English Changelog (v2.1.6)
 
 ### Additions & Improvements
-- **Added Full Minecraft `26.4.1` Support (Fabric & NeoForge)**:
-  - Added dedicated `26.4.1` build & release targets (Fabric API `0.170.1+26.4.1`, NeoForge `26.4.1.5-beta`), while narrowing `26.4` artifact version ranges (`>=26.4 <26.4.1` on Fabric, `[26.4, 26.4.1)` on NeoForge) to avoid overlap;
-  - Full parity for Vulkan native low-latency, Software Frame Warp, dual-column F3 layout, and DXGI Present detection on `26.4.1`.
-- **Depth-Priority JFA+1 Disocclusion Filling & Adaptive Temporal Hole Fade-In (MC `26.3 – 26.4.1` Vulkan)**:
-  - Replaced the 4-level Push-Pull pyramid with a **half-resolution Depth-Priority Jump Flooding Algorithm (JFA+1)** driven by **zero-hole Indirect Dispatch** — frames without internal disocclusion holes skip JFA and sparse fill passes automatically with 0 workgroups;
-  - Added dual epipolar foreground detachment and directional fringe suppression to eliminate foreground ghosting, grass pinholes, and roofline edge artifacts during parallax motion;
-  - Added adaptive temporal hole fade-in (`10–40ms` window scaled to world frame interval) to smooth out low-FPS disocclusion replacement flicker.
+- **Native 6DoF Async Reprojection Anti-Aliasing Pipeline (MC `26.3 – 26.4.1` Vulkan)**:
+  - **Per-Axis Excess Anisotropic RGSS for Continuous Surfaces**: Computes per-axis source footprint excess from the surface Jacobian in `WARP_INIT_GLSL`, smoothly engaging depth-guarded 4-tap rotated-grid supersampling (RGSS) strictly along minified axes to eliminate texture aliasing during backward/oblique translation, while collapsing cleanly to exact single bilinear sampling during rotation and forward motion;
+  - **Depth-Silhouette Analytic Coverage AA (Pass 4)**: Added `WARP_SILHOUETTE_AA_GLSL` ahead of HUD compositing to smooth 6DoF depth-cliff silhouettes without blurring textures or UI text. Uses 18×18 shared-memory early-out for continuous regions, traces monotonic occlusion steps up to `64px` with corner preservation, and blends foreground/background in approximate linear light while respecting temporal hole fade-in.
+- **Two-Stage Color-Guided Joint Bilateral Depth Upsampling for SuperResolution (MC `26.3 – 26.4.1` Vulkan)**:
+  - Eliminates 2×2 block depth cliffs and shallow-angle stair-stepping when combining 6DoF Frame Warp with scaled SuperResolution rendering (e.g., `0.50x` DLSS / FSR / XeSS);
+  - Compactly captures scaled world depth and Iris hand bits in `onAfterLevelRender` (`CAPTURE_SR_RAW_GLSL`), then runs color-guided joint bilateral reconstruction in `onAfterWorldPostEffects` (`CAPTURE_SR_GUIDED_GLSL`) against the upscaled world color: continuous surfaces use zero-color-tap Reversed-Z bilinear depth, while silhouette discontinuities select discrete depth layers via uncontaminated outer-quarter guide samples and apply same-layer interpolation to align depth silhouettes back to 1px high-resolution edges.
 
-### Bug Fixes
-- **Fixed Crash When Minimizing the Window With Frame Warp Enabled (#26)**:
-  - Fixed `IllegalStateException: Attempt to use out of date swapchain` at `VulkanGpuSurface.acquireNextTexture()` caused when the async warp receiver encountered `VK_ERROR_OUT_OF_DATE_KHR` ahead of the main thread;
-  - Added cross-thread swapchain invalidation bridging (`VulkanSwapchainAccess.AsyncInvalidation`) synchronized with RenderPearl's `eatenException` contract so the main thread cleanly recreates the swapchain;
-  - Added receiver semaphore recreation on recoverable swapchain errors (`OUT_OF_DATE` / `SURFACE_LOST` / `FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT`) and minimize / zero-extent guards across the async lifecycle;
-  - Added `N9v` (epipolar separation & hole fade-in) and `N9w` (async swapchain invalidation sync & minimize protection) headless regression tests.
+### Verification
+- Expanded headless validation test `N9d` to compile and validate SPIR-V across all 9 Frame Warp Vulkan Compute Shaders.

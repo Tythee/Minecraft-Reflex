@@ -383,6 +383,14 @@ final class WarpComputeRecorder {
         VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, engine.getCompositePipeline());
         VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, warpLayout, 0, setBuf, null);
         VK10.vkCmdDispatchIndirect(cb, holeBuf, 32L);
+
+        // Pass 4: 仅 6DoF 非恒等帧执行深度轮廓解析覆盖率抗锯齿（95%+ 连续表面经片上共享深度早退，HUD 前混合）
+        if (use6DoF) {
+            barrier.emit(cb, stack, false, true, false);
+            VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, engine.getSilhouetteAaPipeline());
+            VK10.vkCmdBindDescriptorSets(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, warpLayout, 0, setBuf, null);
+            VK10.vkCmdDispatch(cb, dstGx, dstGy, 1);
+        }
     }
 }
 //?}

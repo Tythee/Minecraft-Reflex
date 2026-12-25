@@ -67,7 +67,7 @@ public final class VulkanFrameWarpEngine {
     public static final VulkanFrameWarpEngine INSTANCE = new VulkanFrameWarpEngine();
 
     private static final int WORKGROUP_SIZE = WarpComputeRecorder.WORKGROUP_SIZE;
-    private static final int CAPTURE_RING_SIZE = 8;
+    private static final int CAPTURE_RING_SIZE = 16;
     private static final int WARP_RING_SIZE = 4;
     /** 半分辨率深度优先 JFA（Jump Flooding Algorithm）：双乒乓种子缓冲（RG32_UINT）；1440p 及以下 6 轮（32→1 覆盖 252px 洞宽），4K 8 轮（64→1+1 覆盖 512px 洞宽），均为偶数轮收敛回 A。 */
     static final int JFA_PINGPONG_COUNT = 2;
@@ -96,11 +96,14 @@ public final class VulkanFrameWarpEngine {
     private long captureSetLayout = VK10.VK_NULL_HANDLE;
     private long capturePipelineLayout = VK10.VK_NULL_HANDLE;
     private long capturePipeline = VK10.VK_NULL_HANDLE;
+    private long srRawCapturePipeline = VK10.VK_NULL_HANDLE;
+    private long srGuidedCapturePipeline = VK10.VK_NULL_HANDLE;
     private long warpSetLayout = VK10.VK_NULL_HANDLE;
     private long warpPipelineLayout = VK10.VK_NULL_HANDLE;
     private long splatPipeline = VK10.VK_NULL_HANDLE;
     private long warpInitPipeline = VK10.VK_NULL_HANDLE;
     private long compositePipeline = VK10.VK_NULL_HANDLE;
+    private long silhouetteAaPipeline = VK10.VK_NULL_HANDLE;
     private long jfaSetLayout = VK10.VK_NULL_HANDLE;
     private long jfaPipelineLayout = VK10.VK_NULL_HANDLE;
     private long jfaStepPipeline = VK10.VK_NULL_HANDLE;
@@ -142,6 +145,16 @@ public final class VulkanFrameWarpEngine {
     private final long[] snapHudImages = new long[SNAP_SLOT_COUNT];
     private final long[] snapHudAllocs = new long[SNAP_SLOT_COUNT];
     private final long[] snapHudViews = new long[SNAP_SLOT_COUNT];
+
+    // SuperResolution 缩放深度颜色引导联合双边上采样暂存（仅在开启 SR 缩放渲染时按需懒分配，仅图形队列使用）
+    private int srRawWidth = 0;
+    private int srRawHeight = 0;
+    private long srRawDepthImage = VK10.VK_NULL_HANDLE;
+    private long srRawDepthAlloc = 0L;
+    private long srRawDepthView = VK10.VK_NULL_HANDLE;
+    private long srRawHandImage = VK10.VK_NULL_HANDLE;
+    private long srRawHandAlloc = 0L;
+    private long srRawHandView = VK10.VK_NULL_HANDLE;
 
     private int jfaWidth = 0;
     private int jfaHeight = 0;
@@ -331,6 +344,7 @@ public final class VulkanFrameWarpEngine {
     long getSplatPipeline() { return splatPipeline; }
     long getWarpInitPipeline() { return warpInitPipeline; }
     long getCompositePipeline() { return compositePipeline; }
+    long getSilhouetteAaPipeline() { return silhouetteAaPipeline; }
     long getJfaPipelineLayout() { return jfaPipelineLayout; }
     long getJfaStepPipeline() { return jfaStepPipeline; }
     int getJfaWidth() { return jfaWidth; }
@@ -551,6 +565,259 @@ public final class VulkanFrameWarpEngine {
             tripFault("capture:" + t.getClass().getSimpleName(), t);
             return false;
         }
+    }
+
+    /**
+     * SuperResolution 缩放深度 Step A（{@code onAfterLevelRender}）：
+     * 以原始低分辨率 {@code (depthRw, depthRh)} 紧凑提取世界深度与 Iris 手部标记至暂存缓冲，
+     * 待 {@link #recordCaptureWorldColor} 捕获高分超分世界色后由 {@link #recordUpsampleSrDepthAndMask} 完成颜色引导联合双边上采样。
+     */
+    public synchronized boolean recordCaptureSrRawDepth(
+            VulkanCommandEncoder encoder,
+            GpuTexture mainDepth,
+            GpuTexture irisNoTransDepth,
+            GpuTexture irisNoHandDepth,
+            int mode,
+            int targetSlot,
+            int depthRx,
+            int depthRy,
+            int depthRw,
+            int depthRh) {
+        int slot = (targetSlot >= 0 && targetSlot < SNAP_SLOT_COUNT) ? targetSlot : curSnapSlot;
+        if (!pipelinesReady || faulted || encoder == null || !(mainDepth instanceof VulkanGpuTexture)
+                || srRawCapturePipeline == VK10.VK_NULL_HANDLE) {
+            return false;
+        }
+        int mainDepthW = mainDepth.getWidth(0);
+        int mainDepthH = mainDepth.getHeight(0);
+        if (depthRx < 0 || depthRy < 0 || depthRw <= 0 || depthRh <= 0
+                || (long) depthRx + (long) depthRw > mainDepthW
+                || (long) depthRy + (long) depthRh > mainDepthH) {
+            return false;
+        }
+        try {
+            if (!ensureSrRawResources(encoder, depthRw, depthRh)) {
+                return false;
+            }
+            VulkanGpuTexture mainDepthVk = (VulkanGpuTexture) mainDepth;
+            long mainDepthView = getOrCreateDepthImageView(mainDepthVk);
+
+            long irisNoTransView = mainDepthView;
+            long irisNoHandView = mainDepthView;
+            int effectiveMode = mode;
+            if (mode == 1) {
+                if (irisNoTransDepth instanceof VulkanGpuTexture && irisNoHandDepth instanceof VulkanGpuTexture
+                        && (long) depthRx + (long) depthRw <= irisNoTransDepth.getWidth(0)
+                        && (long) depthRy + (long) depthRh <= irisNoTransDepth.getHeight(0)
+                        && (long) depthRx + (long) depthRw <= irisNoHandDepth.getWidth(0)
+                        && (long) depthRy + (long) depthRh <= irisNoHandDepth.getHeight(0)) {
+                    irisNoTransView = getOrCreateDepthImageView((VulkanGpuTexture) irisNoTransDepth);
+                    irisNoHandView = getOrCreateDepthImageView((VulkanGpuTexture) irisNoHandDepth);
+                } else {
+                    effectiveMode = 0;
+                }
+            }
+
+            long set = captureSets[captureRingCursor];
+            captureRingCursor = (captureRingCursor + 1) % CAPTURE_RING_SIZE;
+
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                VkDescriptorImageInfo.Buffer imgInfos = VkDescriptorImageInfo.calloc(5, stack);
+                imgInfos.get(0).sampler(nearestSampler).imageView(mainDepthView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+                imgInfos.get(1).sampler(nearestSampler).imageView(irisNoTransView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+                imgInfos.get(2).sampler(nearestSampler).imageView(irisNoHandView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+                imgInfos.get(3).sampler(VK10.VK_NULL_HANDLE).imageView(srRawDepthView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+                imgInfos.get(4).sampler(VK10.VK_NULL_HANDLE).imageView(srRawHandView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+
+                VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(5, stack);
+                for (int i = 0; i < 3; i++) {
+                    writes.get(i).sType$Default().dstSet(set).dstBinding(i).descriptorCount(1)
+                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                            .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(i), 1));
+                }
+                for (int i = 3; i < 5; i++) {
+                    writes.get(i).sType$Default().dstSet(set).dstBinding(i).descriptorCount(1)
+                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                            .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(i), 1));
+                }
+                VK10.vkUpdateDescriptorSets(vkDevice, writes, null);
+
+                VkCommandBuffer cb = encoder.allocateAndBeginTransientCommandBuffer();
+                VulkanCommandEncoder.memoryBarrier(cb, stack);
+
+                // 原版模式预先清零本槽手部掩码，确保若随后执行 mode=2 后处理手部采集，不会混入上一帧旧掩码位
+                if (effectiveMode == 0 && snapHandMaskImages[slot] != VK10.VK_NULL_HANDLE) {
+                    org.lwjgl.vulkan.VkClearColorValue zeroClear = org.lwjgl.vulkan.VkClearColorValue.calloc(stack);
+                    org.lwjgl.vulkan.VkImageSubresourceRange clearRange = org.lwjgl.vulkan.VkImageSubresourceRange.calloc(stack)
+                            .aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+                            .baseMipLevel(0).levelCount(1)
+                            .baseArrayLayer(0).layerCount(1);
+                    VK10.vkCmdClearColorImage(cb, snapHandMaskImages[slot], VK10.VK_IMAGE_LAYOUT_GENERAL, zeroClear, clearRange);
+                }
+
+                VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, srRawCapturePipeline);
+                VK10.vkCmdBindDescriptorSets(
+                        cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, capturePipelineLayout,
+                        0, stack.longs(set), null);
+                IntBuffer pc = stack.ints(
+                        depthRw, depthRh, effectiveMode, 0,
+                        depthRx, depthRy, depthRw, depthRh);
+                VK10.vkCmdPushConstants(cb, capturePipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
+                VK10.vkCmdDispatch(cb, divUp(depthRw, WORKGROUP_SIZE), divUp(depthRh, WORKGROUP_SIZE), 1);
+
+                VulkanCommandEncoder.memoryBarrier(cb, stack);
+                checkVk(VK12.vkEndCommandBuffer(cb), "vkEndCommandBuffer(captureSrRaw)");
+                encoder.execute(cb);
+            }
+            return true;
+        } catch (Throwable t) {
+            tripFault("captureSrRaw:" + t.getClass().getSimpleName(), t);
+            return false;
+        }
+    }
+
+    /**
+     * SuperResolution 缩放深度 Step B（{@code onAfterWorldPostEffects}）：
+     * 利用刚刚快照完毕的高分超分世界色 {@code snapColorImages[slot]} 执行颜色引导联合双边深度上采样，
+     * 写出 1px 颜色对齐的 {@code snapDepthImages[slot]} 与 {@code snapHandMaskImages[slot]}。
+     */
+    public synchronized boolean recordUpsampleSrDepthAndMask(
+            VulkanCommandEncoder encoder,
+            int targetSlot,
+            int mode,
+            int depthRw,
+            int depthRh,
+            boolean preserveExistingHand) {
+        int slot = (targetSlot >= 0 && targetSlot < SNAP_SLOT_COUNT) ? targetSlot : curSnapSlot;
+        if (!pipelinesReady || faulted || encoder == null
+                || srGuidedCapturePipeline == VK10.VK_NULL_HANDLE
+                || srRawDepthView == VK10.VK_NULL_HANDLE
+                || srRawHandView == VK10.VK_NULL_HANDLE
+                || srRawWidth != depthRw || srRawHeight != depthRh
+                || snapColorViews[slot] == VK10.VK_NULL_HANDLE
+                || snapDepthViews[slot] == VK10.VK_NULL_HANDLE
+                || snapHandMaskViews[slot] == VK10.VK_NULL_HANDLE) {
+            return false;
+        }
+        try {
+            long set = captureSets[captureRingCursor];
+            captureRingCursor = (captureRingCursor + 1) % CAPTURE_RING_SIZE;
+
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                VkDescriptorImageInfo.Buffer imgInfos = VkDescriptorImageInfo.calloc(5, stack);
+                imgInfos.get(0).sampler(nearestSampler).imageView(srRawDepthView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+                imgInfos.get(1).sampler(nearestSampler).imageView(srRawHandView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+                imgInfos.get(2).sampler(linearSampler).imageView(snapColorViews[slot]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+                imgInfos.get(3).sampler(VK10.VK_NULL_HANDLE).imageView(snapDepthViews[slot]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+                imgInfos.get(4).sampler(VK10.VK_NULL_HANDLE).imageView(snapHandMaskViews[slot]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+
+                VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(5, stack);
+                for (int i = 0; i < 3; i++) {
+                    writes.get(i).sType$Default().dstSet(set).dstBinding(i).descriptorCount(1)
+                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                            .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(i), 1));
+                }
+                for (int i = 3; i < 5; i++) {
+                    writes.get(i).sType$Default().dstSet(set).dstBinding(i).descriptorCount(1)
+                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                            .pImageInfo(VkDescriptorImageInfo.create(imgInfos.address(i), 1));
+                }
+                VK10.vkUpdateDescriptorSets(vkDevice, writes, null);
+
+                VkCommandBuffer cb = encoder.allocateAndBeginTransientCommandBuffer();
+                VulkanCommandEncoder.memoryBarrier(cb, stack);
+
+                VK10.vkCmdBindPipeline(cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, srGuidedCapturePipeline);
+                VK10.vkCmdBindDescriptorSets(
+                        cb, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, capturePipelineLayout,
+                        0, stack.longs(set), null);
+                int flags = preserveExistingHand ? 1 : 0;
+                IntBuffer pc = stack.ints(
+                        srcWidth, srcHeight, mode, flags,
+                        depthRw, depthRh, 0, 0);
+                VK10.vkCmdPushConstants(cb, capturePipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
+                VK10.vkCmdDispatch(cb, divUp(srcWidth, WORKGROUP_SIZE), divUp(srcHeight, WORKGROUP_SIZE), 1);
+
+                VulkanCommandEncoder.memoryBarrier(cb, stack);
+                checkVk(VK12.vkEndCommandBuffer(cb), "vkEndCommandBuffer(upsampleSrDepth)");
+                encoder.execute(cb);
+            }
+            return true;
+        } catch (Throwable t) {
+            tripFault("upsampleSrDepth:" + t.getClass().getSimpleName(), t);
+            return false;
+        }
+    }
+
+    private boolean ensureSrRawResources(VulkanCommandEncoder encoder, int rw, int rh) {
+        if (srRawWidth == rw && srRawHeight == rh
+                && srRawDepthView != VK10.VK_NULL_HANDLE
+                && srRawHandView != VK10.VK_NULL_HANDLE) {
+            return true;
+        }
+        if (srRawDepthImage != VK10.VK_NULL_HANDLE || srRawHandImage != VK10.VK_NULL_HANDLE) {
+            device.graphicsQueue().waitIdle();
+            destroySrRawResources();
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long[] out = new long[2];
+            createVmaImage2D(stack, rw, rh, VK10.VK_FORMAT_R32_SFLOAT,
+                    VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT, out);
+            srRawDepthImage = out[0];
+            srRawDepthAlloc = out[1];
+            srRawDepthView = createImageView2D(stack, srRawDepthImage, VK10.VK_FORMAT_R32_SFLOAT, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
+
+            createVmaImage2D(stack, rw, rh, VK10.VK_FORMAT_R8_UINT,
+                    VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT, out);
+            srRawHandImage = out[0];
+            srRawHandAlloc = out[1];
+            srRawHandView = createImageView2D(stack, srRawHandImage, VK10.VK_FORMAT_R8_UINT, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
+
+            VkCommandBuffer cb = encoder.allocateAndBeginTransientCommandBuffer();
+            VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.calloc(2, stack);
+            long[] imgs = {srRawDepthImage, srRawHandImage};
+            for (int i = 0; i < 2; i++) {
+                barriers.get(i).sType$Default()
+                        .oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED)
+                        .newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
+                        .srcAccessMask(0)
+                        .dstAccessMask(VK10.VK_ACCESS_MEMORY_READ_BIT | VK10.VK_ACCESS_MEMORY_WRITE_BIT)
+                        .srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+                        .dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+                        .image(imgs[i]);
+                barriers.get(i).subresourceRange()
+                        .aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+                        .baseMipLevel(0).levelCount(1)
+                        .baseArrayLayer(0).layerCount(1);
+            }
+            VK10.vkCmdPipelineBarrier(
+                    cb,
+                    VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK10.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    0, null, null, barriers);
+            checkVk(VK12.vkEndCommandBuffer(cb), "vkEndCommandBuffer(initSrRawLayouts)");
+            encoder.execute(cb);
+
+            srRawWidth = rw;
+            srRawHeight = rh;
+            return true;
+        } catch (Throwable t) {
+            destroySrRawResources();
+            throw t;
+        }
+    }
+
+    private void destroySrRawResources() {
+        if (vkDevice != null) {
+            destroyView(srRawDepthView); srRawDepthView = VK10.VK_NULL_HANDLE;
+            destroyView(srRawHandView); srRawHandView = VK10.VK_NULL_HANDLE;
+        }
+        if (vma != 0L) {
+            destroyImage(srRawDepthImage, srRawDepthAlloc); srRawDepthImage = 0L; srRawDepthAlloc = 0L;
+            destroyImage(srRawHandImage, srRawHandAlloc); srRawHandImage = 0L; srRawHandAlloc = 0L;
+        }
+        srRawWidth = 0;
+        srRawHeight = 0;
     }
 
     /**
@@ -997,12 +1264,15 @@ public final class VulkanFrameWarpEngine {
             unflipPc.stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT).offset(0).size(16);
             unflipPipelineLayout = createPipelineLayout(stack, unflipSetLayout, unflipPc);
 
-            // 编译 Compute Pipeline（Capture + Splat + Init + JFA Step + Composite + Unflip）
+            // 编译 Compute Pipeline（Capture + SR Raw/Guided Capture + Splat + Init + JFA Step + Composite + Silhouette AA + Unflip）
             capturePipeline = createComputePipeline("reflex_capture_mask.comp", FrameWarpShaders.CAPTURE_MASK_GLSL, capturePipelineLayout);
+            srRawCapturePipeline = createComputePipeline("reflex_capture_sr_raw.comp", FrameWarpShaders.CAPTURE_SR_RAW_GLSL, capturePipelineLayout);
+            srGuidedCapturePipeline = createComputePipeline("reflex_capture_sr_guided.comp", FrameWarpShaders.CAPTURE_SR_GUIDED_GLSL, capturePipelineLayout);
             splatPipeline = createComputePipeline("reflex_warp_splat.comp", FrameWarpShaders.WARP_SPLAT_DEPTH_GLSL, warpPipelineLayout);
             warpInitPipeline = createComputePipeline("reflex_warp_init.comp", FrameWarpShaders.WARP_INIT_GLSL, warpPipelineLayout);
             jfaStepPipeline = createComputePipeline("reflex_warp_jfa.comp", FrameWarpShaders.WARP_JFA_STEP_GLSL, jfaPipelineLayout);
             compositePipeline = createComputePipeline("reflex_warp_composite.comp", FrameWarpShaders.WARP_COMPOSITE_GLSL, warpPipelineLayout);
+            silhouetteAaPipeline = createComputePipeline("reflex_warp_silhouette_aa.comp", FrameWarpShaders.WARP_SILHOUETTE_AA_GLSL, warpPipelineLayout);
             unflipPipeline = createComputePipeline("reflex_warp_unflip.comp", FrameWarpShaders.WARP_UNFLIP_INPLACE_GLSL, unflipPipelineLayout);
 
             // Descriptor Pool & Ring Sets
@@ -1081,7 +1351,7 @@ public final class VulkanFrameWarpEngine {
                 snapDepthViews[s] = createImageView2D(stack, snapDepthImages[s], VK10.VK_FORMAT_R32_SFLOAT, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
 
                 createVmaImage2D(stack, worldSrcW, worldSrcH, VK10.VK_FORMAT_R8_UINT,
-                        VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT, out);
+                        VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT, out);
                 snapHandMaskImages[s] = out[0];
                 snapHandMaskAllocs[s] = out[1];
                 snapHandMaskViews[s] = createImageView2D(stack, snapHandMaskImages[s], VK10.VK_FORMAT_R8_UINT, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
@@ -1500,6 +1770,7 @@ public final class VulkanFrameWarpEngine {
             destroyBuffer(histDepthAtomicBuffer, histDepthAtomicAlloc); histDepthAtomicBuffer = 0L; histDepthAtomicAlloc = 0L;
             destroyBuffer(holeIndirectBuffer, holeIndirectAlloc); holeIndirectBuffer = 0L; holeIndirectAlloc = 0L;
         }
+        destroySrRawResources();
         clearExternalDepthViewCache();
         warpOutputValid = false;
         warpOutputFlippedY = false;
@@ -1535,10 +1806,13 @@ public final class VulkanFrameWarpEngine {
         }
         if (vkDevice != null) {
             if (capturePipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, capturePipeline, null); capturePipeline = 0L; }
+            if (srRawCapturePipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, srRawCapturePipeline, null); srRawCapturePipeline = 0L; }
+            if (srGuidedCapturePipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, srGuidedCapturePipeline, null); srGuidedCapturePipeline = 0L; }
             if (splatPipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, splatPipeline, null); splatPipeline = 0L; }
             if (warpInitPipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, warpInitPipeline, null); warpInitPipeline = 0L; }
             if (jfaStepPipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, jfaStepPipeline, null); jfaStepPipeline = 0L; }
             if (compositePipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, compositePipeline, null); compositePipeline = 0L; }
+            if (silhouetteAaPipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, silhouetteAaPipeline, null); silhouetteAaPipeline = 0L; }
             if (unflipPipeline != 0L) { VK10.vkDestroyPipeline(vkDevice, unflipPipeline, null); unflipPipeline = 0L; }
             if (capturePipelineLayout != 0L) { VK10.vkDestroyPipelineLayout(vkDevice, capturePipelineLayout, null); capturePipelineLayout = 0L; }
             if (warpPipelineLayout != 0L) { VK10.vkDestroyPipelineLayout(vkDevice, warpPipelineLayout, null); warpPipelineLayout = 0L; }
